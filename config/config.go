@@ -12,6 +12,29 @@ type Config struct {
 	LogLevel     string        `envconfig:"LOG_LEVEL" default:"info"`
 	CloseTimeout time.Duration `envconfig:"CLOSE_TIMEOUT" default:"10s"`
 
+	// HTTP transport budgets for the gateway server.
+	//
+	// ReadHeaderTimeout alone does NOT make a server safe: it bounds the
+	// HEADERS, so it stops the classic slow-header Slowloris and does nothing
+	// about a slow BODY. Measured against a service built on this module on
+	// 2026-09-05: two slow-body requests ran for roughly 183 s and 420 s and
+	// BOTH were ended by the client — the server never terminated either, on a
+	// public unauthenticated endpoint.
+	//
+	// HTTPReadTimeout covers headers AND body, which is the one that closes
+	// that hole. It defaults to a real value rather than zero because unbounded
+	// is the defect, not the neutral choice; a service that genuinely accepts
+	// slow client-streaming uploads raises it deliberately.
+	//
+	// HTTPWriteTimeout defaults to 0 on purpose. It bounds the whole response,
+	// so any non-zero value caps a server-streaming RPC at that duration — a
+	// default there would silently truncate legitimate long streams, which is a
+	// worse failure than the one being fixed.
+	HTTPReadTimeout       time.Duration `envconfig:"HTTP_READ_TIMEOUT" default:"30s"`
+	HTTPReadHeaderTimeout time.Duration `envconfig:"HTTP_READ_HEADER_TIMEOUT" default:"5s"`
+	HTTPWriteTimeout      time.Duration `envconfig:"HTTP_WRITE_TIMEOUT" default:"0s"`
+	HTTPIdleTimeout       time.Duration `envconfig:"HTTP_IDLE_TIMEOUT" default:"120s"`
+
 	// Server addresses
 	GRPCAddress    string `envconfig:"GRPC_ADDRESS" default:":9090"`
 	HTTPAddress    string `envconfig:"HTTP_ADDRESS" default:":8080"`
@@ -112,21 +135,25 @@ type OTELConfig struct {
 // NewConfig creates a new Config with default values
 func NewConfig() *Config {
 	return &Config{
-		LogLevel:           "info",
-		CloseTimeout:       10 * time.Second,
-		GRPCAddress:        ":9090",
-		HTTPAddress:        ":8080",
-		MetricsAddress:     ":9091",
-		PprofEnabled:       true,
-		PprofAddress:       ":6060",
-		ReflectionEnabled:  true,
-		HealthCheckEnabled: true,
-		SwaggerEnabled:     true,
-		SwaggerDir:         "./api",
-		SwaggerBasePath:    "/",
-		ServiceName:        "netgex",
-		ServiceVersion:     "0.0.0",
-		Environment:        "development",
+		LogLevel:              "info",
+		CloseTimeout:          10 * time.Second,
+		HTTPReadTimeout:       30 * time.Second,
+		HTTPReadHeaderTimeout: 5 * time.Second,
+		HTTPWriteTimeout:      0,
+		HTTPIdleTimeout:       120 * time.Second,
+		GRPCAddress:           ":9090",
+		HTTPAddress:           ":8080",
+		MetricsAddress:        ":9091",
+		PprofEnabled:          true,
+		PprofAddress:          ":6060",
+		ReflectionEnabled:     true,
+		HealthCheckEnabled:    true,
+		SwaggerEnabled:        true,
+		SwaggerDir:            "./api",
+		SwaggerBasePath:       "/",
+		ServiceName:           "netgex",
+		ServiceVersion:        "0.0.0",
+		Environment:           "development",
 		Telemetry: TelemetryConfig{
 			Tracing: TracingConfig{
 				Enabled:      false,

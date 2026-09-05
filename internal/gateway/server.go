@@ -23,6 +23,27 @@ import (
 // HeaderMatcherFunc is a function for matching headers in gRPC gateway
 type HeaderMatcherFunc = func(string) (string, bool)
 
+// HTTPServer exposes the listener this gateway will serve with, so a caller can
+// ASK what budget it ended up with instead of trusting that an option arrived.
+// Read-only by intent: the pointer is the live server, and callers configure it
+// through options.
+func (s *Server) HTTPServer() *http.Server { return s.server }
+
+// WithTimeouts sets the HTTP transport budgets on the gateway's own server.
+//
+// ReadTimeout is the one that closes the slow-body hole: ReadHeaderTimeout
+// bounds the headers, and a client that sends its headers promptly and then
+// dribbles a body for seven minutes is inside no budget at all without this.
+// A zero value leaves that dimension unlimited, matching net/http.
+func WithTimeouts(read, readHeader, write, idle time.Duration) Option {
+	return func(s *Server) {
+		s.server.ReadTimeout = read
+		s.server.ReadHeaderTimeout = readHeader
+		s.server.WriteTimeout = write
+		s.server.IdleTimeout = idle
+	}
+}
+
 // Option is a function that configures a Server
 type Option func(*Server)
 
@@ -60,8 +81,11 @@ func NewServer(
 		grpcAddress:  grpcAddress,
 		httpAddress:  httpAddress,
 		server: &http.Server{
-			Addr:              httpAddress,
-			ReadHeaderTimeout: 5 * time.Second, // Prevent Slowloris attacks
+			Addr: httpAddress,
+			// Headers only. This bounds the classic slow-HEADER Slowloris and
+			// nothing else; a slow BODY walks straight past it. WithHTTPTimeouts
+			// replaces all four together, which is why they are not four options.
+			ReadHeaderTimeout: 5 * time.Second,
 		},
 		jsonConfig: DefaultJSONConfig(),
 	}

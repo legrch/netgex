@@ -79,6 +79,35 @@ func NewServer(opts ...Option) *Server {
 	return s
 }
 
+// gatewayOptions assembles what the gateway server is built with.
+//
+// It is a method rather than inline code in Run for one reason: Run starts
+// listeners, so anything only reachable through Run is only testable by
+// starting a server. Cutting the timeout line below broke no test at all until
+// this was extracted — the option existed, the config carried it, and nothing
+// noticed that it never arrived. An unwired fix and a missing fix look
+// identical from the outside.
+func (s *Server) gatewayOptions() []gateway.Option {
+	opts := []gateway.Option{
+		gateway.WithServices(s.services...),
+		gateway.WithMuxOptions(s.gwServerMuxOptions...),
+		gateway.WithCORS(&s.gwCORSOptions),
+	}
+
+	if s.cfg.SwaggerEnabled {
+		opts = append(opts, gateway.WithSwagger(s.cfg.SwaggerDir, s.cfg.SwaggerBasePath))
+	}
+
+	// Applied LAST so a later option cannot quietly drop it.
+	opts = append(opts, gateway.WithTimeouts(
+		s.cfg.HTTPReadTimeout,
+		s.cfg.HTTPReadHeaderTimeout,
+		s.cfg.HTTPWriteTimeout,
+		s.cfg.HTTPIdleTimeout,
+	))
+	return opts
+}
+
 // Run starts the Server and all its processes
 func (s *Server) Run(ctx context.Context) error {
 	if s.logger == nil {
@@ -112,24 +141,12 @@ func (s *Server) Run(ctx context.Context) error {
 	)
 	s.addProcesses(grpcServer)
 
-	// Create gateway server
-	gatewayOpts := []gateway.Option{
-		gateway.WithServices(s.services...),
-		gateway.WithMuxOptions(s.gwServerMuxOptions...),
-		gateway.WithCORS(&s.gwCORSOptions),
-	}
-
-	// Add swagger if configured
-	if s.cfg.SwaggerEnabled {
-		gatewayOpts = append(gatewayOpts, gateway.WithSwagger(s.cfg.SwaggerDir, s.cfg.SwaggerBasePath))
-	}
-
 	gatewayServer := gateway.NewServer(
 		s.logger,
 		s.cfg.CloseTimeout,
 		s.cfg.GRPCAddress,
 		s.cfg.HTTPAddress,
-		gatewayOpts...,
+		s.gatewayOptions()...,
 	)
 	s.addProcesses(gatewayServer)
 

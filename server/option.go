@@ -116,6 +116,27 @@ func WithCloseTimeout(timeout time.Duration) Option {
 	}
 }
 
+// WithHTTPTimeouts bounds how long the gateway's HTTP server will spend on one
+// request: reading it, writing it, and holding the connection idle afterwards.
+//
+// It takes all four together on purpose. They are one budget, and the failure
+// this exists to prevent came from setting a piece of it and believing the whole
+// was covered: a server with only ReadHeaderTimeout set bounds the HEADERS and
+// leaves the BODY unbounded, while its comment says it prevents Slowloris. Four
+// separate options would make that same half-configuration the easy thing to do.
+//
+// Zero means unlimited, as it does in net/http. That is the right value for
+// write when server-streaming RPCs are served — see config.Config for why the
+// default there is 0 and the default for read is not.
+func WithHTTPTimeouts(read, readHeader, write, idle time.Duration) Option {
+	return func(s *Server) {
+		s.cfg.HTTPReadTimeout = read
+		s.cfg.HTTPReadHeaderTimeout = readHeader
+		s.cfg.HTTPWriteTimeout = write
+		s.cfg.HTTPIdleTimeout = idle
+	}
+}
+
 // WithReflection enables or disables gRPC reflection
 func WithReflection(enabled bool) Option {
 	return func(s *Server) {

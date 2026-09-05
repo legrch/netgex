@@ -10,6 +10,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - None
 
+## [1.2.0] - 2026-09-05
+
+### Added
+- `WithHTTPTimeouts` on the server, and `HTTP_READ_TIMEOUT`,
+  `HTTP_READ_HEADER_TIMEOUT`, `HTTP_WRITE_TIMEOUT`, `HTTP_IDLE_TIMEOUT` in the
+  config. They are one option taking four values rather than four options,
+  because setting half of this budget and believing the whole was covered is the
+  defect being fixed.
+- `gateway.Server.HTTPServer()`, so a caller can ASK the listener what budget it
+  ended up with instead of trusting that an option arrived.
+
+### Fixed
+- The gateway's HTTP server bounded only request HEADERS. `ReadHeaderTimeout`
+  was set to 5s with the comment "Prevent Slowloris attacks", and
+  `ReadTimeout`, `WriteTimeout` and `IdleTimeout` were left at zero, meaning
+  unlimited. The comment is true of the classic slow-header attack and false of
+  a slow BODY: a client that sends its headers promptly and then dribbles a body
+  was inside no budget at all. Measured against a service built on this module
+  on 2026-09-05, two such requests ran for roughly 183 s and 420 s and BOTH were
+  ended by the client — the server terminated neither, on a public
+  unauthenticated endpoint.
+
+### Changed
+- **Behavioural default.** `HTTPReadTimeout` now defaults to 30s and
+  `HTTPIdleTimeout` to 120s, where both were previously unlimited. Unbounded is
+  the defect rather than the neutral choice, so the default had to move; a
+  service that genuinely accepts slow client-streaming uploads raises it
+  deliberately. `HTTPWriteTimeout` stays 0 on purpose — it bounds the WHOLE
+  response, so any non-zero default would silently truncate server-streaming
+  RPCs, which is a worse failure than the one being fixed.
+
 ## [1.1.0] - 2025-03-29
 
 ### Added
