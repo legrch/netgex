@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -131,10 +132,11 @@ func (s *Server) Run(ctx context.Context) error {
 
 	processes, healthServer := s.buildProcesses()
 
-	// Run PreRun for all processes
-	for _, p := range processes {
+	// Run PreRun for all processes. When one fails, those prepared before it are
+	// stopped again: preparing may have started providers, listeners or workers.
+	for i, p := range processes {
 		if err := p.PreRun(ctx); err != nil {
-			return fmt.Errorf("pre-run error: %w", err)
+			return errors.Join(fmt.Errorf("pre-run error: %w", err), s.shutdown(ctx, processes[:i], nil))
 		}
 	}
 
@@ -288,8 +290,9 @@ func (s *Server) buildProcesses() ([]Process, *health.Server) {
 	return append(diagnostics, processes...), healthServer
 }
 
-// shutdown stops the processes in reverse order and returns cause, or else the
-// first shutdown error.
+// shutdown stops the processes in reverse order and returns cause joined with
+// every shutdown error, so that errors.Is finds each of them. A later failure
+// must not hide an earlier one.
 //
 // Every process gets a context of its own, with a fresh CloseTimeout and the
 // values of ctx. The servers that drain first spend a good part of a shared
@@ -297,6 +300,8 @@ func (s *Server) buildProcesses() ([]Process, *health.Server) {
 // stopped last, such as the telemetry service that has to flush its spans and
 // metrics, would receive a context that had already expired.
 func (s *Server) shutdown(ctx context.Context, processes []Process, cause error) error {
+	errs := []error{cause}
+
 	// Shutdown all processes in reverse order
 	for i := len(processes) - 1; i >= 0; i-- {
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.CloseTimeout)
@@ -304,13 +309,11 @@ func (s *Server) shutdown(ctx context.Context, processes []Process, cause error)
 		cancel()
 		if err != nil {
 			s.logger.Error("shutdown error", "error", err)
-			if cause == nil {
-				cause = err
-			}
+			errs = append(errs, err)
 		}
 	}
 
-	return cause
+	return errors.Join(errs...)
 }
 
 // displaySplash prints the splash screen, unless it is disabled

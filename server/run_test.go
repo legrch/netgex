@@ -4,12 +4,19 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
+	grpcserver "github.com/legrch/netgex/internal/grpc"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
@@ -130,41 +137,152 @@ func TestServer_LateShutdownGetsALiveContext(t *testing.T) {
 	assert.NoError(t, receive(t, late.got), "the context had expired before the process was asked to stop")
 }
 
-// Run must not report a clean stop while a call it admitted is still being
-// served on a server that could not be stopped. A connection that never
-// finishes its handshake keeps gRPC from stopping, even by force.
-func TestServer_RunReportsAStopThatDidNotComplete(t *testing.T) {
-	entered, release, exited := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	stubborn := calls{func() error {
-		defer close(exited)
-		close(entered)
-		<-release
+// stallingCreds lets connections through until stall is set; from then on the
+// handshake of a connection is held open, as a client that stays silent holds
+// it, and started says so. A test waits for that signal instead of a pause.
+type stallingCreds struct {
+	credentials.TransportCredentials
+	stall   atomic.Bool
+	started chan struct{}
+}
+
+func newStallingCreds() *stallingCreds {
+	return &stallingCreds{TransportCredentials: insecure.NewCredentials(), started: make(chan struct{}, 8)}
+}
+
+func (c *stallingCreds) ServerHandshake(conn net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	if !c.stall.Load() {
+		return c.TransportCredentials.ServerHandshake(conn)
+	}
+	c.started <- struct{}{}
+	_, err := conn.Read(make([]byte, 1))
+	return nil, nil, err
+}
+
+// stuck is a service whose stream handler ignores its context and whose
+// gateway route never answers, so that neither server can drain.
+type stuck struct {
+	calls
+	grpcEntered, httpEntered chan struct{}
+	release                  chan struct{}
+	exited                   chan struct{}
+}
+
+func newStuck(t *testing.T) *stuck {
+	t.Helper()
+	s := &stuck{
+		grpcEntered: make(chan struct{}), httpEntered: make(chan struct{}),
+		release: make(chan struct{}), exited: make(chan struct{}),
+	}
+	s.calls = calls{func() error {
+		defer close(s.exited)
+		close(s.grpcEntered)
+		<-s.release
 		return nil
 	}}
-	r := start(t, WithCloseTimeout(300*time.Millisecond), WithServices(stubborn),
-		WithGRPCServerOptions(grpc.ConnectionTimeout(time.Minute)))
-	conn := dial(t, r.grpcAddress)
+	t.Cleanup(func() { close(s.release) })
+	return s
+}
+
+func (s *stuck) RegisterHTTP(_ context.Context, mux *runtime.ServeMux, _ string, _ []grpc.DialOption) error {
+	return mux.HandlePath(http.MethodGet, "/slow", func(http.ResponseWriter, *http.Request, map[string]string) {
+		close(s.httpEntered)
+		<-s.release
+	})
+}
+
+// startStuck runs a server that cannot be stopped: a call is in a handler that
+// ignores its context, and a connection holds its handshake open, which keeps
+// gRPC from stopping, even by force.
+func startStuck(t *testing.T, svc *stuck) *running {
+	t.Helper()
+	creds := newStallingCreds()
+	r := start(t, WithCloseTimeout(300*time.Millisecond), WithServices(svc),
+		WithGRPCServerOptions(grpc.Creds(creds), grpc.ConnectionTimeout(time.Minute)))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
-	stream, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, streamMethod)
+	stream, err := dial(t, r.grpcAddress).NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, streamMethod)
 	require.NoError(t, err)
 	require.NoError(t, stream.CloseSend())
-	receive(t, entered)
+	receive(t, svc.grpcEntered)
 
+	creds.stall.Store(true)
 	silent, err := net.Dial("tcp", r.grpcAddress)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = silent.Close() })
-	time.Sleep(100 * time.Millisecond)
+	receive(t, creds.started)
+	return r
+}
 
-	err = r.stop(t)
+// Run must not report a clean stop while a call it admitted is still being
+// served on a server that could not be stopped.
+func TestServer_RunReportsAStopThatDidNotComplete(t *testing.T) {
+	svc := newStuck(t)
+	r := startStuck(t, svc)
 
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "forced stop did not complete")
+	err := r.stop(t)
+
+	require.ErrorIs(t, err, grpcserver.ErrForcedStopIncomplete)
+	assert.Contains(t, err.Error(), "1 call still running")
 	select {
-	case <-exited:
+	case <-svc.exited:
 		t.Fatal("the handler had finished, so the stop was not the one that leaves a call running")
 	default:
 	}
+}
+
+// The first failure must not hide the next: a gateway that ran out of time to
+// drain, and then a gRPC server that could not be stopped, are both in the error.
+func TestServer_RunReportsEveryShutdownFailure(t *testing.T) {
+	svc := newStuck(t)
+	r := startStuck(t, svc)
+
+	go func() { _, _ = noKeepAlive.Get(r.httpURL + "/slow") }() //nolint:noctx // bounded by the client timeout
+	receive(t, svc.httpEntered)
+
+	err := r.stop(t)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded, "the gateway drain timeout is missing")
+	require.ErrorIs(t, err, grpcserver.ErrForcedStopIncomplete, "the incomplete gRPC stop is missing")
+}
+
+// prepared is a process that notes whether it has been stopped again.
+type prepared struct{ stopped chan struct{} }
+
+func (prepared) PreRun(context.Context) error { return nil }
+func (prepared) Run(ctx context.Context) error {
+	<-ctx.Done()
+	return nil
+}
+func (p prepared) Shutdown(context.Context) error {
+	close(p.stopped)
+	return nil
+}
+
+type unpreparable struct{ err error }
+
+func (u unpreparable) PreRun(context.Context) error { return u.err }
+func (unpreparable) Run(context.Context) error      { return nil }
+func (unpreparable) Shutdown(context.Context) error { return nil }
+
+// A process that was prepared before another one failed to prepare is stopped
+// again: preparing may have started providers or workers.
+func TestServer_FailedPreRunStopsThePreparedProcesses(t *testing.T) {
+	first := prepared{stopped: make(chan struct{})}
+	boom := errors.New("cannot prepare")
+	srv := NewServer(
+		WithLogger(quietLogger()),
+		WithGRPCAddress(freeAddress(t)),
+		WithHTTPAddress(freeAddress(t)),
+		WithMetricsAddress(freeAddress(t)),
+		WithPprofAddress(freeAddress(t)),
+		WithCloseTimeout(2*time.Second),
+		WithProcesses(first, unpreparable{boom}),
+	)
+
+	err := srv.Run(context.Background())
+
+	require.ErrorIs(t, err, boom)
+	receive(t, first.stopped)
 }
