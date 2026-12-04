@@ -147,7 +147,7 @@ func (s *Service) MetricsUnaryInterceptor() grpc.UnaryServerInterceptor {
 	)
 
 	// Register metrics
-	prometheus.MustRegister(
+	s.registry.MustRegister(
 		grpcRequestsTotal,
 		grpcRequestDuration,
 	)
@@ -193,7 +193,7 @@ func (s *Service) MetricsStreamInterceptor() grpc.StreamServerInterceptor {
 	)
 
 	// Register metrics
-	prometheus.MustRegister(
+	s.registry.MustRegister(
 		grpcStreamRequestsTotal,
 		grpcStreamDuration,
 	)

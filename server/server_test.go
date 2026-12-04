@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/legrch/netgex/config"
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -36,8 +35,7 @@ func (m *mockProcessWithExpectations) Shutdown(ctx context.Context) error {
 	return args.Error(0)
 }
 
-// fakeServer is a specially crafted mock Process that does nothing with metrics
-// to avoid the prometheus metrics registration conflicts during tests
+// fakeServer is a mock Process that does nothing
 type fakeServer struct {
 	preRunErr error
 }
@@ -223,12 +221,6 @@ func TestServer_Run_Success(t *testing.T) {
 	// Arrange
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-
-	// Unregister metrics to avoid duplication
-	prometheus.Unregister(prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Namespace: "app",
-		Name:      "version",
-	}, []string{"version"}))
 
 	process1 := new(mockProcessWithExpectations)
 	process1.On("PreRun", mock.Anything).Return(nil)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/legrch/netgex/config"
@@ -15,6 +16,7 @@ import (
 	"github.com/legrch/netgex/internal/gateway"
 	"github.com/legrch/netgex/internal/metrics"
 	"github.com/legrch/netgex/internal/pprof"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/cors"
 	"google.golang.org/grpc"
 
@@ -123,60 +125,20 @@ func (s *Server) Run(ctx context.Context) error {
 
 	s.logger.Info("starting application")
 
-	// Initialize telemetry if enabled
-	var telemetryService *telemetry.Service
-	if s.telemetryEnabled {
-		telemetryService = telemetry.NewService(s.logger, s.cfg)
-		s.addProcesses(telemetryService)
-		s.addGRPCUnaryInterceptors(telemetryService.GetUnaryInterceptors()...)
-		s.addGRPCStreamInterceptors(telemetryService.GetStreamInterceptors()...)
-	}
-
-	// Create gRPC server
-	grpcServer := grpcserver.NewServer(
-		s.logger,
-		s.cfg.CloseTimeout,
-		s.cfg.GRPCAddress,
-		grpcserver.WithServices(s.services...),
-		grpcserver.WithUnaryInterceptors(s.grpcUnaryServerInterceptors...),
-		grpcserver.WithStreamInterceptors(s.grpcStreamServerInterceptors...),
-		grpcserver.WithReflection(s.cfg.ReflectionEnabled),
-		grpcserver.WithHealthCheck(s.cfg.HealthCheckEnabled),
-		grpcserver.WithOptions(s.grpcServerOptions...),
-	)
-	s.addProcesses(grpcServer)
-
-	gatewayServer := gateway.NewServer(
-		s.logger,
-		s.cfg.CloseTimeout,
-		s.cfg.GRPCAddress,
-		s.cfg.HTTPAddress,
-		s.gatewayOptions()...,
-	)
-	s.addProcesses(gatewayServer)
-
-	// Initialize metrics server
-	metricsServer := metrics.NewServer(s.logger, s.cfg.MetricsAddress, s.cfg.CloseTimeout)
-	s.addProcesses(metricsServer)
-
-	// Initialize pprof server
-	if s.cfg.PprofEnabled {
-		pprofServer := pprof.NewServer(s.logger, s.cfg.PprofAddress)
-		s.addProcesses(pprofServer)
-	}
+	processes := s.buildProcesses()
 
 	// Run PreRun for all processes
-	for _, p := range s.processes {
+	for _, p := range processes {
 		if err := p.PreRun(ctx); err != nil {
 			return fmt.Errorf("pre-run error: %w", err)
 		}
 	}
 
 	// Create error channel
-	errCh := make(chan error, len(s.processes))
+	errCh := make(chan error, len(processes))
 
 	// Start all processes
-	for i, p := range s.processes {
+	for i, p := range processes {
 		process := p
 		index := i
 
@@ -203,35 +165,84 @@ func (s *Server) Run(ctx context.Context) error {
 		s.logger.Error("process error", "error", err)
 	}
 
-	// Create shutdown context
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), s.cfg.CloseTimeout)
-	defer cancel()
-
-	// Shutdown all processes in reverse order
-	for i := len(s.processes) - 1; i >= 0; i-- {
-		p := s.processes[i]
-		if shutdownErr := p.Shutdown(shutdownCtx); shutdownErr != nil {
-			s.logger.Error("shutdown error", "error", shutdownErr)
-			if err == nil {
-				err = shutdownErr
-			}
-		}
-	}
+	err = s.shutdown(processes, err)
 
 	s.logger.Info("application stopped")
 	return err
 }
 
-func (s *Server) addProcesses(processes ...Process) {
-	s.processes = append(s.processes, processes...)
+// buildProcesses assembles the processes of one run. Everything it creates,
+// including the Prometheus registry, belongs to that run only, so one program
+// can run more than one server.
+func (s *Server) buildProcesses() []Process {
+	processes := slices.Clone(s.processes)
+	unary := slices.Clone(s.grpcUnaryServerInterceptors)
+	stream := slices.Clone(s.grpcStreamServerInterceptors)
+	registry := prometheus.NewRegistry()
+
+	// Initialize telemetry if enabled
+	if s.telemetryEnabled {
+		telemetryService := telemetry.NewService(s.logger, s.cfg, registry)
+		processes = append(processes, telemetryService)
+		unary = append(unary, telemetryService.GetUnaryInterceptors()...)
+		stream = append(stream, telemetryService.GetStreamInterceptors()...)
+	}
+
+	// Create gRPC server
+	grpcServer := grpcserver.NewServer(
+		s.logger,
+		s.cfg.CloseTimeout,
+		s.cfg.GRPCAddress,
+		grpcserver.WithServices(s.services...),
+		grpcserver.WithUnaryInterceptors(unary...),
+		grpcserver.WithStreamInterceptors(stream...),
+		grpcserver.WithReflection(s.cfg.ReflectionEnabled),
+		grpcserver.WithHealthCheck(s.cfg.HealthCheckEnabled),
+		grpcserver.WithOptions(s.grpcServerOptions...),
+	)
+
+	gatewayServer := gateway.NewServer(
+		s.logger,
+		s.cfg.CloseTimeout,
+		s.cfg.GRPCAddress,
+		s.cfg.HTTPAddress,
+		s.gatewayOptions()...,
+	)
+
+	// Initialize metrics server
+	metricsServer := metrics.NewServer(s.logger, s.cfg.MetricsAddress, s.cfg.CloseTimeout, registry)
+	if tm := s.cfg.Telemetry.Metrics; s.telemetryEnabled && tm.Enabled && tm.Backend == "prometheus" {
+		metricsServer.Mount(tm.Path)
+	}
+
+	processes = append(processes, grpcServer, gatewayServer, metricsServer)
+
+	// Initialize pprof server
+	if s.cfg.PprofEnabled {
+		processes = append(processes, pprof.NewServer(s.logger, s.cfg.PprofAddress))
+	}
+
+	return processes
 }
 
-func (s *Server) addGRPCUnaryInterceptors(interceptors ...grpc.UnaryServerInterceptor) {
-	s.grpcUnaryServerInterceptors = append(s.grpcUnaryServerInterceptors, interceptors...)
-}
+// shutdown stops the processes in reverse order and returns cause, or else the
+// first shutdown error.
+func (s *Server) shutdown(processes []Process, cause error) error {
+	// Create shutdown context
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), s.cfg.CloseTimeout)
+	defer cancel()
 
-func (s *Server) addGRPCStreamInterceptors(interceptors ...grpc.StreamServerInterceptor) {
-	s.grpcStreamServerInterceptors = append(s.grpcStreamServerInterceptors, interceptors...)
+	// Shutdown all processes in reverse order
+	for i := len(processes) - 1; i >= 0; i-- {
+		if err := processes[i].Shutdown(shutdownCtx); err != nil {
+			s.logger.Error("shutdown error", "error", err)
+			if cause == nil {
+				cause = err
+			}
+		}
+	}
+
+	return cause
 }
 
 // displaySplash initializes and displays the splash screen

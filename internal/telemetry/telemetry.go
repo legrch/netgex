@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/legrch/netgex/config"
 )
 
@@ -12,6 +14,8 @@ import (
 type Service struct {
 	logger *slog.Logger
 	config *config.Config
+	// registry receives this server's Prometheus collectors
+	registry prometheus.Registerer
 	// tracer is `otlp.TracerProvider`, `jaeger.Tracer`, or none
 	tracer interface{ Shutdown(context.Context) error }
 	// meter is `otlp.MeterProvider`, or none
@@ -23,10 +27,11 @@ type Service struct {
 }
 
 // NewService creates a new telemetry service
-func NewService(logger *slog.Logger, config *config.Config) *Service {
+func NewService(logger *slog.Logger, config *config.Config, registry prometheus.Registerer) *Service {
 	return &Service{
-		logger: logger,
-		config: config,
+		logger:   logger,
+		config:   config,
+		registry: registry,
 	}
 }
 

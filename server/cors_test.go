@@ -20,15 +20,15 @@ func allowOriginHeader(t *testing.T, url, origin string) string {
 	return resp.Header.Get("Access-Control-Allow-Origin")
 }
 
-// The metrics collectors still live in the process-wide registry here, so this
-// file runs one server only.
 func TestServer_CORSOnlyWhenRequested(t *testing.T) {
 	r := start(t)
 	assert.Empty(t, allowOriginHeader(t, r.httpURL+"/health", "https://other.example"))
 	require.NoError(t, r.stop(t))
 }
 
-func TestServer_GatewayOptionsCarryCORSAllowlist(t *testing.T) {
-	s := NewServer(WithLogger(quietLogger()), WithGatewayCORS(cors.Options{AllowedOrigins: []string{"https://app.example"}}))
-	assert.True(t, s.gwCORSEnabled)
+func TestServer_CORSAllowlist(t *testing.T) {
+	r := start(t, WithGatewayCORS(cors.Options{AllowedOrigins: []string{"https://app.example"}}))
+	assert.Equal(t, "https://app.example", allowOriginHeader(t, r.httpURL+"/health", "https://app.example"))
+	assert.Empty(t, allowOriginHeader(t, r.httpURL+"/health", "https://other.example"))
+	require.NoError(t, r.stop(t))
 }
