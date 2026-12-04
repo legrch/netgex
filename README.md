@@ -14,6 +14,7 @@ This package offers a unified approach to create and manage various server compo
 - HTTP/REST gateway for gRPC services
 - Metrics servers for Prometheus
 - Profiling servers with pprof
+- Panic recovery and optional request logging for gRPC calls
 - Graceful shutdown management
 - Environment-based configuration
 - JSON marshaling customization
@@ -56,7 +57,11 @@ The server package uses environment variables for configuration:
 | `GRPC_ADDRESS` | gRPC server address | `:9090` |
 | `HTTP_ADDRESS` | HTTP/REST gateway address | `:8080` |
 | `METRICS_ADDRESS` | Metrics server address | `:9091` |
+| `PPROF_ENABLED` | Enable the pprof server | `true` |
 | `PPROF_ADDRESS` | pprof server address | `:6060` |
+| `GRPC_RECOVERY_DISABLED` | Let a panic in a gRPC call end the process | `false` |
+| `GRPC_REQUEST_LOGGING` | Log one line per gRPC call | `false` |
+| `SPLASH_DISABLED` | Do not print the startup banner | `false` |
 | `REFLECTION_ENABLED` | Enable gRPC reflection | `true` |
 | `HEALTH_CHECK_ENABLED` | Enable health checks | `true` |
 | `CLOSE_TIMEOUT` | Timeout for graceful shutdown | `10s` |
@@ -210,10 +215,16 @@ The server package provides the following configuration options:
 - `WithHTTPAddress(address string)` - Sets the HTTP server address
 - `WithMetricsAddress(address string)` - Sets the metrics server address
 - `WithPprofAddress(address string)` - Sets the pprof server address
+- `WithPprof(enabled bool)` - Enables or disables the pprof server
+- `WithSwagger(enabled bool)` - Enables or disables the Swagger UI
+- `WithSplash(enabled bool)` - Enables or disables the startup banner
 - `WithSwaggerDir(dir string)` - Sets the directory containing swagger files
 - `WithSwaggerBasePath(path string)` - Sets the base path for swagger UI
 - `WithReflection(enabled bool)` - Enables or disables gRPC reflection
 - `WithHealthCheck(enabled bool)` - Enables or disables health checks
+- `WithHealthServer(healthServer *health.Server)` - Serves health checks from a server the application can set statuses on
+- `WithRecovery(enabled bool)` - Enables or disables panic recovery (on by default)
+- `WithRequestLogging()` - Logs one line per gRPC call
 - `WithServices(registrars ...service.Registrar)` - Sets the service registrars
 - `WithProcesses(processes ...Process)` - Adds additional processes to the server
 
@@ -223,6 +234,26 @@ The server package provides the following configuration options:
 - `WithGRPCStreamInterceptors(interceptors ...grpc.StreamServerInterceptor)` - Sets the stream interceptors for the gRPC server
 - `WithGatewayMuxOptions(options ...runtime.ServeMuxOption)` - Sets the ServeMux options for the gateway server
 - `WithGatewayCORS(options cors.Options)` - Enables CORS with the specified options for the gateway
+
+The list options above, and `WithServices`, replace whatever an earlier call set.
+`WithAdditionalServices`, `WithAdditionalGRPCServerOptions`,
+`WithAdditionalGRPCUnaryInterceptors`, `WithAdditionalGRPCStreamInterceptors`
+and `WithAdditionalGatewayMuxOptions` append instead.
+
+### Panics, health and shutdown
+
+A panic in a gRPC call, in a handler or an interceptor, is answered with
+`codes.Internal`, logged with its stack and counted in
+`netgex_grpc_panics_total`. Alert on that counter: the process no longer restarts
+on such a bug. A `grpc.UnaryInterceptor` or `grpc.StreamInterceptor` passed as a
+server option runs outside this protection; use the interceptor options instead.
+
+When the server starts to stop, the gRPC health service turns `NOT_SERVING` and
+the context given to every process is canceled; then the servers drain within
+`CLOSE_TIMEOUT` and close whatever is left.
+
+The metrics server serves the default Prometheus registry, where applications
+register their collectors, together with netgex's own per-server metrics.
 
 ### JSON Options
 The gateway server supports customizable JSON marshaling through `runtime.ServeMuxOption`:

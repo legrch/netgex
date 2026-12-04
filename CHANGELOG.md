@@ -10,6 +10,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - None
 
+## [1.3.0] - 2026-12-04
+
+The API of 1.2.0 still compiles. Read "Changed" before upgrading: some defaults
+behave differently.
+
+### Added
+- Panic recovery for unary and streaming calls, on by default, with the
+  `netgex_grpc_panics_total{method}` counter. `WithRecovery(false)` or
+  `GRPC_RECOVERY_DISABLED=true` turns it off.
+- `WithRequestLogging()` / `GRPC_REQUEST_LOGGING`: one log line per call with
+  method, code and duration. Messages and metadata are never logged.
+- `WithHealthServer`, to set statuses on the gRPC health service.
+- `WithAdditionalServices`, `WithAdditionalGRPCServerOptions`,
+  `WithAdditionalGRPCUnaryInterceptors`, `WithAdditionalGRPCStreamInterceptors`
+  and `WithAdditionalGatewayMuxOptions`, which append where the older options
+  replace.
+- `WithPprof`, `WithSwagger` and `WithSplash`; `SPLASH_DISABLED`.
+
+### Changed
+- **A panic in a gRPC call no longer ends the process.** The caller gets
+  `codes.Internal`. If you relied on the restart, alert on
+  `netgex_grpc_panics_total` or turn recovery off.
+- **CORS headers are sent only with `WithGatewayCORS`.** Without it, earlier
+  versions answered every origin with `Access-Control-Allow-Origin: *`. To keep
+  that, pass `WithGatewayCORS(cors.Options{})`.
+- With telemetry and the Prometheus backend, the pprof port no longer serves
+  `/metrics`. A custom `METRICS_PATH` is served by the metrics server, next to
+  `/metrics`.
+- The context of every process, including those added with `WithProcesses`, is
+  canceled as soon as the server starts to stop, also when another process
+  failed.
+- The gRPC health service reports `NOT_SERVING` as soon as the server starts to
+  stop.
+
+### Fixed
+- A second server in one process panicked on duplicate metrics registration.
+- The gateway, metrics and pprof servers left connections open after a missed
+  shutdown deadline.
+- The gateway closed its backend connections when shutdown began, failing the
+  requests it was still draining.
+- The splash screen printed a broken Swagger link for a `host:port` HTTP
+  address, and listed pprof when it was disabled.
+
+### Removed
+- The `app_version` gauge, which was registered but never set.
+
 ## [1.2.0] - 2026-09-05
 
 ### Added
