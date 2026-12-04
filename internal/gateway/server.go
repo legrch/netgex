@@ -66,6 +66,11 @@ type Server struct {
 	swaggerDir            string
 	swaggerBasePath       string
 	jsonConfig            *JSONConfig
+	// drained is done once the HTTP drain is over. The backend gRPC connections
+	// end with it, not with the Run context, which is cancelled when shutdown
+	// begins and would cut the requests still in flight.
+	drained     context.Context
+	markDrained context.CancelFunc
 }
 
 // NewServer creates a new gRPC-Gateway server
@@ -90,6 +95,7 @@ func NewServer(
 		},
 		jsonConfig: DefaultJSONConfig(),
 	}
+	s.drained, s.markDrained = context.WithCancel(context.Background())
 
 	// Apply options
 	for _, opt := range opts {
@@ -188,9 +194,14 @@ func (s *Server) Run(ctx context.Context) error {
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 	}
 
+	// Generated handlers close their backend connection when this context is
+	// done, so it keeps the values of ctx and ends only after the drain.
+	backendCtx, closeBackends := context.WithCancel(context.WithoutCancel(ctx))
+	context.AfterFunc(s.drained, closeBackends)
+
 	// Register all service handlers
 	for _, registrar := range s.registrars {
-		if err := registrar.RegisterHTTP(ctx, gwmux, s.grpcAddress, opts); err != nil {
+		if err := registrar.RegisterHTTP(backendCtx, gwmux, s.grpcAddress, opts); err != nil {
 			return fmt.Errorf("failed to register gateway: %w", err)
 		}
 	}
@@ -234,6 +245,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	shutdownCtx, cancel := context.WithTimeout(ctx, s.closeTimeout)
 	defer cancel()
+
+	defer s.markDrained()
 
 	if err := s.server.Shutdown(shutdownCtx); err != nil {
 		// The drain ran out of time: cut the remaining connections rather
