@@ -35,3 +35,17 @@ func TestServer_RunsRepeatedlyInOneProcess(t *testing.T) {
 		require.NoError(t, r.stop(t))
 	}
 }
+
+// A custom METRICS_PATH is served by the metrics server, next to /metrics.
+func TestServer_CustomMetricsPath(t *testing.T) {
+	r := start(t, WithMetricsBackend("prometheus", ""), func(s *Server) {
+		s.cfg.Telemetry.Metrics.Path = "/custom-metrics"
+	})
+
+	for _, path := range []string{"/metrics", "/custom-metrics"} {
+		code, body := get(t, r.metricsURL+path)
+		assert.Equal(t, http.StatusOK, code, path)
+		assert.Contains(t, body, "go_goroutines", path)
+	}
+	require.NoError(t, r.stop(t))
+}

@@ -32,3 +32,10 @@ func TestServer_CORSAllowlist(t *testing.T) {
 	assert.Empty(t, allowOriginHeader(t, r.httpURL+"/health", "https://other.example"))
 	require.NoError(t, r.stop(t))
 }
+
+// A zero cors.Options is not "no CORS": it allows every origin.
+func TestServer_CORSZeroOptionsAllowEveryOrigin(t *testing.T) {
+	r := start(t, WithGatewayCORS(cors.Options{}))
+	assert.Equal(t, "*", allowOriginHeader(t, r.httpURL+"/health", "https://other.example"))
+	require.NoError(t, r.stop(t))
+}

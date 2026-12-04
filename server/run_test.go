@@ -51,8 +51,7 @@ func (o observer) Run(ctx context.Context) error {
 	return nil
 }
 
-// A process told to stop must find the server already reporting NOT_SERVING,
-// also when the caller cancels during startup.
+// A process told to stop must find the server already reporting NOT_SERVING.
 func TestServer_HealthTurnsBeforeProcessesStop(t *testing.T) {
 	healthServer := health.NewServer()
 	o := observer{health: healthServer, seen: make(chan healthpb.HealthCheckResponse_ServingStatus, 1)}
