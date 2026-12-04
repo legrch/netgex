@@ -1,7 +1,9 @@
 package server
 
 import (
+	"io"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,7 +24,16 @@ func TestServer_ProfileDoesNotDelayTheApplication(t *testing.T) {
 			_ = resp.Body.Close()
 		}
 	}()
-	time.Sleep(200 * time.Millisecond)
+	// The profile is under way once its handler is on a goroutine of the pprof server
+	require.Eventually(t, func() bool {
+		resp, err := http.Get("http://" + pprofAddress + "/debug/pprof/goroutine?debug=2") //nolint:noctx // the server ends it
+		if err != nil {
+			return false
+		}
+		defer func() { _ = resp.Body.Close() }()
+		dump, _ := io.ReadAll(resp.Body)
+		return strings.Contains(string(dump), "pprof.Profile(")
+	}, 5*time.Second, 20*time.Millisecond, "the profile did not start")
 	r.cancel()
 
 	for _, address := range []string{r.httpURL[len("http://"):], r.grpcAddress} {
