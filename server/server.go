@@ -91,7 +91,12 @@ func (s *Server) gatewayOptions() []gateway.Option {
 	opts := []gateway.Option{
 		gateway.WithServices(s.services...),
 		gateway.WithMuxOptions(s.gwServerMuxOptions...),
-		gateway.WithCORS(&s.gwCORSOptions),
+	}
+
+	// Only on request: a zero cors.Options does not mean "no CORS", it means
+	// every origin is allowed.
+	if s.gwCORSEnabled {
+		opts = append(opts, gateway.WithCORS(&s.gwCORSOptions))
 	}
 
 	if s.cfg.SwaggerEnabled {

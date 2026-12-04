@@ -1,0 +1,92 @@
+package server
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+// running is a real server on loopback ports, started for one test.
+type running struct {
+	httpURL     string
+	metricsURL  string
+	grpcAddress string
+	cancel      context.CancelFunc
+	done        chan error
+}
+
+func freeAddress(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := l.Addr().String()
+	require.NoError(t, l.Close())
+	return address
+}
+
+func quietLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// noKeepAlive opens a connection per request, so no idle connection of the test
+// client holds up a shutdown.
+var noKeepAlive = &http.Client{
+	Timeout:   5 * time.Second,
+	Transport: &http.Transport{DisableKeepAlives: true},
+}
+
+// start runs a server and returns once its gRPC, HTTP and metrics listeners
+// accept. Options given by the test are applied after the harness defaults.
+func start(t *testing.T, opts ...Option) *running {
+	t.Helper()
+
+	r := &running{grpcAddress: freeAddress(t), done: make(chan error, 1)}
+	httpAddress, metricsAddress := freeAddress(t), freeAddress(t)
+	r.httpURL = "http://" + httpAddress
+	r.metricsURL = "http://" + metricsAddress
+
+	base := []Option{
+		WithLogger(quietLogger()),
+		WithGRPCAddress(r.grpcAddress),
+		WithHTTPAddress(httpAddress),
+		WithMetricsAddress(metricsAddress),
+		WithPprofAddress(freeAddress(t)),
+		WithCloseTimeout(2 * time.Second),
+	}
+	srv := NewServer(append(base, opts...)...)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	r.cancel = cancel
+	go func() { r.done <- srv.Run(ctx) }()
+	t.Cleanup(cancel)
+
+	for _, address := range []string{r.grpcAddress, httpAddress, metricsAddress} {
+		require.Eventually(t, func() bool {
+			conn, err := net.DialTimeout("tcp", address, 100*time.Millisecond)
+			if err != nil {
+				return false
+			}
+			return conn.Close() == nil
+		}, 5*time.Second, 20*time.Millisecond, "listener %s did not come up", address)
+	}
+	return r
+}
+
+// stop cancels the server and returns what Run returned.
+func (r *running) stop(t *testing.T) error {
+	t.Helper()
+	r.cancel()
+	select {
+	case err := <-r.done:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("server did not stop")
+		return nil
+	}
+}
