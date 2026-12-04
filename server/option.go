@@ -2,6 +2,7 @@ package server
 
 import (
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
@@ -30,10 +31,20 @@ func WithConfig(config *config.Config) Option {
 	}
 }
 
-// WithServices sets the service implementations
+// WithServices sets the service implementations.
+// It replaces anything set by an earlier call; see WithAdditionalServices.
 func WithServices(services ...service.Registrar) Option {
 	return func(s *Server) {
 		s.services = services
+	}
+}
+
+// WithAdditionalServices adds service implementations to those already set,
+// in call order. A later WithServices discards them.
+func WithAdditionalServices(services ...service.Registrar) Option {
+	return func(s *Server) {
+		// Clip, so that appending never writes into a slice the caller owns
+		s.services = append(slices.Clip(s.services), services...)
 	}
 }
 
@@ -44,31 +55,73 @@ func WithProcesses(processes ...Process) Option {
 	}
 }
 
-// WithGRPCServerOptions sets additional options for the gRPC server
+// WithGRPCServerOptions sets additional options for the gRPC server.
+// It replaces anything set by an earlier call; see WithAdditionalGRPCServerOptions.
 func WithGRPCServerOptions(options ...grpc.ServerOption) Option {
 	return func(s *Server) {
 		s.grpcServerOptions = options
 	}
 }
 
-// WithGRPCUnaryInterceptors sets the unary interceptors for the gRPC server
+// WithAdditionalGRPCServerOptions adds gRPC server options to those already set,
+// in call order. A later WithGRPCServerOptions discards them.
+func WithAdditionalGRPCServerOptions(options ...grpc.ServerOption) Option {
+	return func(s *Server) {
+		// Clip, so that appending never writes into a slice the caller owns
+		s.grpcServerOptions = append(slices.Clip(s.grpcServerOptions), options...)
+	}
+}
+
+// WithGRPCUnaryInterceptors sets the unary interceptors for the gRPC server.
+// It replaces anything set by an earlier call; see WithAdditionalGRPCUnaryInterceptors.
 func WithGRPCUnaryInterceptors(interceptors ...grpc.UnaryServerInterceptor) Option {
 	return func(s *Server) {
 		s.grpcUnaryServerInterceptors = interceptors
 	}
 }
 
-// WithGRPCStreamInterceptors sets the stream interceptors for the gRPC server
+// WithAdditionalGRPCUnaryInterceptors adds unary interceptors after those
+// already set,
+// in call order. A later WithGRPCUnaryInterceptors discards them.
+func WithAdditionalGRPCUnaryInterceptors(interceptors ...grpc.UnaryServerInterceptor) Option {
+	return func(s *Server) {
+		// Clip, so that appending never writes into a slice the caller owns
+		s.grpcUnaryServerInterceptors = append(slices.Clip(s.grpcUnaryServerInterceptors), interceptors...)
+	}
+}
+
+// WithGRPCStreamInterceptors sets the stream interceptors for the gRPC server.
+// It replaces anything set by an earlier call; see WithAdditionalGRPCStreamInterceptors.
 func WithGRPCStreamInterceptors(interceptors ...grpc.StreamServerInterceptor) Option {
 	return func(s *Server) {
 		s.grpcStreamServerInterceptors = interceptors
 	}
 }
 
-// WithGatewayMuxOptions sets the ServeMux options for the gateway server
+// WithAdditionalGRPCStreamInterceptors adds stream interceptors after those
+// already set,
+// in call order. A later WithGRPCStreamInterceptors discards them.
+func WithAdditionalGRPCStreamInterceptors(interceptors ...grpc.StreamServerInterceptor) Option {
+	return func(s *Server) {
+		// Clip, so that appending never writes into a slice the caller owns
+		s.grpcStreamServerInterceptors = append(slices.Clip(s.grpcStreamServerInterceptors), interceptors...)
+	}
+}
+
+// WithGatewayMuxOptions sets the ServeMux options for the gateway server.
+// It replaces anything set by an earlier call; see WithAdditionalGatewayMuxOptions.
 func WithGatewayMuxOptions(options ...runtime.ServeMuxOption) Option {
 	return func(s *Server) {
 		s.gwServerMuxOptions = options
+	}
+}
+
+// WithAdditionalGatewayMuxOptions adds ServeMux options to those already set,
+// in call order. A later WithGatewayMuxOptions discards them.
+func WithAdditionalGatewayMuxOptions(options ...runtime.ServeMuxOption) Option {
+	return func(s *Server) {
+		// Clip, so that appending never writes into a slice the caller owns
+		s.gwServerMuxOptions = append(slices.Clip(s.gwServerMuxOptions), options...)
 	}
 }
 
