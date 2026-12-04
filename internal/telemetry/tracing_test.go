@@ -94,3 +94,16 @@ func TestService_CallSpansStayWithTheirServer(t *testing.T) {
 		})
 	}
 }
+
+// With OpenTelemetry traces turned off, a server has no exporter, so it must not
+// record its calls with whatever provider another server made global.
+func TestService_NoCallSpansWithoutAnExporter(t *testing.T) {
+	cfg := config.NewConfig()
+	cfg.Telemetry.Tracing.Enabled = true
+	cfg.Telemetry.OTEL.Enabled = true
+	cfg.Telemetry.OTEL.TracesEnabled = false
+	s := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), cfg, prometheus.NewRegistry())
+
+	assert.Empty(t, s.GetUnaryInterceptors())
+	assert.Empty(t, s.GetStreamInterceptors())
+}

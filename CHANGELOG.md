@@ -56,6 +56,8 @@ defaults behave differently.
   the global provider, which a second server in the same process replaces. Spans
   your code starts with `otel.Tracer` still use the global provider, which is
   that of the server that set up tracing last.
+- With OpenTelemetry enabled and its traces turned off, calls are no longer
+  recorded with the global provider, even if `TRACING_ENABLED` is set.
 - A second server in one process panicked on duplicate metrics registration.
 - The gateway, metrics and pprof servers left connections open after a missed
   shutdown deadline.

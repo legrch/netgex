@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -18,7 +17,7 @@ func (s *Service) GetUnaryInterceptors() []grpc.UnaryServerInterceptor {
 	var interceptors []grpc.UnaryServerInterceptor
 
 	// Add tracing interceptor if enabled
-	if s.config.Telemetry.Tracing.Enabled {
+	if s.tracesCalls() {
 		interceptors = append(interceptors, s.TracingUnaryInterceptor())
 	}
 
@@ -35,7 +34,7 @@ func (s *Service) GetStreamInterceptors() []grpc.StreamServerInterceptor {
 	var interceptors []grpc.StreamServerInterceptor
 
 	// Add tracing interceptor if enabled
-	if s.config.Telemetry.Tracing.Enabled {
+	if s.tracesCalls() {
 		interceptors = append(interceptors, s.TracingStreamInterceptor())
 	}
 
@@ -47,16 +46,19 @@ func (s *Service) GetStreamInterceptors() []grpc.StreamServerInterceptor {
 	return interceptors
 }
 
+// tracesCalls reports whether this server records spans for its calls. The
+// OpenTelemetry settings, when enabled, replace the tracing ones, so turning
+// OpenTelemetry traces off leaves the server without a trace exporter.
+func (s *Service) tracesCalls() bool {
+	cfg := s.config.Telemetry
+	return cfg.Tracing.Enabled && (!cfg.OTEL.Enabled || cfg.OTEL.TracesEnabled)
+}
+
 // rpcTracer returns the tracer for the spans of this server's calls. It comes
-// from the server's own provider, so that another server in the same process,
-// which replaces the global provider, does not receive them. A server without a
-// provider of its own uses the global one.
+// from the server's own provider, never from the global one, which another
+// server in the same process may have replaced.
 func (s *Service) rpcTracer() trace.Tracer {
-	provider := s.traces
-	if provider == nil {
-		provider = otel.GetTracerProvider()
-	}
-	return provider.Tracer("grpc.server")
+	return s.traces.Tracer("grpc.server")
 }
 
 // TracingUnaryInterceptor creates a gRPC unary interceptor for tracing

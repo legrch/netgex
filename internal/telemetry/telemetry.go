@@ -7,6 +7,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/legrch/netgex/config"
 )
@@ -19,7 +20,8 @@ type Service struct {
 	registry prometheus.Registerer
 	// tracer is `otlp.TracerProvider`, `jaeger.Tracer`, or none
 	tracer interface{ Shutdown(context.Context) error }
-	// traces is the provider this server exports its own spans with, or nil
+	// traces is the provider this server exports its own spans with; it records
+	// nothing until tracing is set up
 	traces trace.TracerProvider
 	// meter is `otlp.MeterProvider`, or none
 	meter interface{ Shutdown(context.Context) error }
@@ -35,6 +37,7 @@ func NewService(logger *slog.Logger, config *config.Config, registry prometheus.
 		logger:   logger,
 		config:   config,
 		registry: registry,
+		traces:   noop.NewTracerProvider(),
 	}
 }
 

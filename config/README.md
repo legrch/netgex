@@ -108,10 +108,6 @@ The configuration system supports the following environment variables:
 | `<PREFIX>_SWAGGER_BASE_PATH` | Base path for swagger UI             | `/`         |
 | `<PREFIX>_REFLECTION_ENABLED`| Enable gRPC reflection              | `true`      |
 | `<PREFIX>_HEALTH_CHECK_ENABLED` | Enable health checks            | `true`      |
-| `<PREFIX>_CORS_ENABLED`      | Enable CORS                          | `false`     |
-| `<PREFIX>_CORS_ALLOWED_ORIGINS` | CORS allowed origins             | `*`         |
-| `<PREFIX>_CORS_ALLOWED_METHODS` | CORS allowed methods             | `GET,POST,PUT,DELETE,OPTIONS` |
-| `<PREFIX>_CORS_ALLOWED_HEADERS` | CORS allowed headers             | `Origin,Accept,Content-Type,X-Requested-With,Authorization` |
 | `<PREFIX>_JSON_USE_PROTO_NAMES` | Use protobuf field names in JSON  | `true`      |
 | `<PREFIX>_JSON_EMIT_UNPOPULATED` | Include unpopulated fields in JSON | `true`   |
 | `<PREFIX>_JSON_USE_ENUM_NUMBERS` | Use enum numbers instead of names | `true`     |
@@ -123,13 +119,13 @@ Where `<PREFIX>` is the prefix you specify when calling `config.LoadFromEnv()`.
 
 ## CORS Configuration
 
-To enable CORS support:
+CORS has no environment variables. The gateway sends no CORS headers unless the
+server is built with `server.WithGatewayCORS`:
 
-```
-NETGEX_CORS_ENABLED=true
-NETGEX_CORS_ALLOWED_ORIGINS=https://example.com,https://api.example.com
-NETGEX_CORS_ALLOWED_METHODS=GET,POST,PUT,DELETE,OPTIONS
-NETGEX_CORS_ALLOWED_HEADERS=Origin,Authorization,Content-Type
+```go
+server.WithGatewayCORS(cors.Options{
+	AllowedOrigins: []string{"https://example.com"},
+})
 ```
 
 ## JSON Configuration
