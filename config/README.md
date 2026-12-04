@@ -86,6 +86,7 @@ given to `config.LoadFromEnv`, each is read as `<PREFIX>_NAME`, then as `NAME`.
 | `HEALTH_CHECK_ENABLED`     | Enable the gRPC health service                       | `true`        |
 | `GRPC_RECOVERY_DISABLED`   | Let a panic in a gRPC call end the process           | `false`       |
 | `GRPC_REQUEST_LOGGING`     | Log one line per gRPC call                           | `false`       |
+| `GRPC_CALL_SPANS_DISABLED` | Do not record a span for every gRPC call             | `false`       |
 | `SPLASH_DISABLED`          | Do not print the startup banner                      | `false`       |
 | `SWAGGER_ENABLED`          | Enable the Swagger UI                                | `true`        |
 | `SWAGGER_DIR`              | Directory containing swagger files                   | `./api`       |

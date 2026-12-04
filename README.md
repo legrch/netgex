@@ -62,6 +62,7 @@ server with `server.WithConfig`:
 | `PPROF_ADDRESS` | pprof server address | `:6060` |
 | `GRPC_RECOVERY_DISABLED` | Let a panic in a gRPC call end the process | `false` |
 | `GRPC_REQUEST_LOGGING` | Log one line per gRPC call | `false` |
+| `GRPC_CALL_SPANS_DISABLED` | Do not record a span for every gRPC call | `false` |
 | `SPLASH_DISABLED` | Do not print the startup banner | `false` |
 | `REFLECTION_ENABLED` | Enable gRPC reflection | `true` |
 | `HEALTH_CHECK_ENABLED` | Enable health checks | `true` |
@@ -225,6 +226,7 @@ The server package provides the following configuration options:
 - `WithHealthCheck(enabled bool)` - Enables or disables health checks
 - `WithHealthServer(healthServer *health.Server)` - Serves health checks from a server the application can set statuses on
 - `WithRecovery(enabled bool)` - Enables or disables panic recovery (on by default)
+- `WithCallSpans(enabled bool)` - Enables or disables the span recorded for every gRPC call when tracing is on (on by default; turn it off when otelgrpc records the calls)
 - `WithPanicHandler(handler func(ctx context.Context, method string, p any))` - Calls handler with every panic the recovery catches, to report it
 - `WithRequestLogging(enabled bool)` - Enables or disables one log line per handled gRPC call, with what the handler returned (off by default)
 - `WithServices(registrars ...service.Registrar)` - Sets the service registrars
@@ -281,13 +283,16 @@ context of its own that allows `CLOSE_TIMEOUT`, so a slow drain does not leave i
 an expired one. Give the platform's kill timeout room for twice `CLOSE_TIMEOUT`
 plus the same again for each slow process.
 
-The gRPC server returns nil from its shutdown only once it has stopped. When a
-forced stop cannot complete, `Run` returns `grpc: forced stop did not complete
-within 1s`: connections and calls may still be open, and the process should end.
-gRPC waits for pending handshakes before it closes anything, so a new connection
-gets `CLOSE_TIMEOUT`, and at least five seconds, to finish its handshake; gRPC's
-own default is two minutes. Pass `grpc.ConnectionTimeout` among the gRPC server
-options to change it.
+The gRPC server returns nil from its shutdown only once it has stopped and no
+call is running. After the drain period it forces the stop and waits a fixed one
+second for it, and for the handlers it cut off to return. When a handler that
+ignores its context is still running, or the transports are not closed, `Run`
+returns an error such as `grpc: forced stop did not complete within 1s: 1 call
+still running`, and the process should end. Errors from several shutdowns are
+joined, so `errors.Is` finds each. gRPC waits for pending handshakes before it
+closes anything, so a new connection gets `CLOSE_TIMEOUT`, and at least five
+seconds, to finish its handshake; gRPC's own default is two minutes. Pass
+`grpc.ConnectionTimeout` among the gRPC server options to change it.
 
 The metrics server serves the default Prometheus registry, where applications
 register their collectors, together with netgex's own per-server metrics.
@@ -300,7 +305,8 @@ them before it is reachable from outside:
 - The metrics server (`:9091`) and the pprof server (`:6060`) listen on all
   interfaces, and neither has authentication.
 - pprof is on by default. Its port serves the pprof handlers and nothing else, not
-  `http.DefaultServeMux`.
+  `http.DefaultServeMux`: expvar's `/debug/vars`, fgprof and statsviz are not
+  served there. Mount them yourself if you want them.
 - `WithPprof(false)` stops the pprof listener, but importing `net/http/pprof`, as
   netgex does, registers its handlers on `http.DefaultServeMux`, so any other
   server of your program that serves that mux still exposes them.
