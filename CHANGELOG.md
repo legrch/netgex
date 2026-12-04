@@ -12,8 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.3.0] - 2026-12-04
 
-The API of 1.2.0 still compiles. Read "Changed" before upgrading: some defaults
-behave differently.
+Code written against 1.2.0 still compiles, unless it writes `config.Config` as an
+unkeyed literal: the struct gained fields. Read "Changed" before upgrading: some
+defaults behave differently.
 
 ### Added
 - Panic recovery for unary and streaming calls, on by default, with the
@@ -38,11 +39,14 @@ behave differently.
 - With telemetry and the Prometheus backend, the pprof port no longer serves
   `/metrics`. A custom `METRICS_PATH` is served by the metrics server, next to
   `/metrics`.
-- The context of every process, including those added with `WithProcesses`, is
-  canceled as soon as the server starts to stop, also when another process
-  failed.
 - The gRPC health service reports `NOT_SERVING` as soon as the server starts to
   stop.
+- The context of every process, including those added with `WithProcesses`, is
+  canceled right after that, also when another process failed. It carries the
+  values of the context given to `Run`, but not its deadline.
+- The gRPC server drains within the shutdown deadline it shares with the other
+  servers instead of starting a `CLOSE_TIMEOUT` of its own, and no longer waits
+  for a handler that ignores its context.
 
 ### Fixed
 - A second server in one process panicked on duplicate metrics registration.

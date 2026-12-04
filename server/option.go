@@ -206,11 +206,13 @@ func WithHealthCheck(enabled bool) Option {
 }
 
 // WithRecovery enables or disables panic recovery for gRPC calls. It is on by
-// default and wraps the interceptors and handlers whatever the other options
-// install: a panic is logged with its stack, counted in
-// netgex_grpc_panics_total and answered with codes.Internal. Alert on that
-// counter, because the process no longer restarts on such a bug. Turn it off to
-// let a panic end the process.
+// default and wraps the handlers and interceptors: a panic is logged with its
+// value and stack, counted in netgex_grpc_panics_total and answered with
+// codes.Internal. Alert on that counter, because the process no longer restarts
+// on such a bug, and keep secrets and personal data out of panic values. The one
+// exception is a grpc.UnaryInterceptor or grpc.StreamInterceptor passed as a
+// server option, which gRPC runs outside every chain. Turn recovery off to let a
+// panic end the process.
 func WithRecovery(enabled bool) Option {
 	return func(s *Server) {
 		s.cfg.RecoveryDisabled = !enabled
@@ -219,7 +221,9 @@ func WithRecovery(enabled bool) Option {
 
 // WithRequestLogging logs one line per gRPC call through the server's logger:
 // "rpc" with the method, code and duration, at error level for Internal,
-// Unknown, DataLoss and Unavailable. Messages and metadata are never logged.
+// Unknown, DataLoss and Unavailable. Messages and metadata are never logged. A
+// grpc.UnaryInterceptor or grpc.StreamInterceptor passed as a server option
+// runs outside it: a call that interceptor refuses is not logged.
 func WithRequestLogging() Option {
 	return func(s *Server) {
 		s.cfg.RequestLogging = true

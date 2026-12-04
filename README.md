@@ -49,7 +49,8 @@ go get -u github.com/legrch/netgex
 
 ### Configuration
 
-The server package uses environment variables for configuration:
+`config.LoadFromEnv` reads these environment variables; pass its result to the
+server with `server.WithConfig`:
 
 | Variable | Description | Default |
 |----------|-------------|---------|
@@ -243,13 +244,14 @@ and `WithAdditionalGatewayMuxOptions` append instead.
 ### Panics, health and shutdown
 
 A panic in a gRPC call, in a handler or an interceptor, is answered with
-`codes.Internal`, logged with its stack and counted in
+`codes.Internal`, logged with its value and stack and counted in
 `netgex_grpc_panics_total`. Alert on that counter: the process no longer restarts
-on such a bug. A `grpc.UnaryInterceptor` or `grpc.StreamInterceptor` passed as a
-server option runs outside this protection; use the interceptor options instead.
+on such a bug. Keep secrets and personal data out of panic values. A
+`grpc.UnaryInterceptor` or `grpc.StreamInterceptor` passed as a server option runs
+outside both recovery and request logging; use the interceptor options instead.
 
-When the server starts to stop, the gRPC health service turns `NOT_SERVING` and
-the context given to every process is canceled; then the servers drain within
+When the server starts to stop, the gRPC health service turns `NOT_SERVING`,
+then the context given to every process is canceled; the servers drain within
 `CLOSE_TIMEOUT` and close whatever is left.
 
 The metrics server serves the default Prometheus registry, where applications
