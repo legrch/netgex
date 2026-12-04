@@ -31,6 +31,16 @@ func NewRecovery(logger *slog.Logger, registry prometheus.Registerer) *Recovery 
 	return &Recovery{logger: logger, panics: panics}
 }
 
+// Expect creates the counter of every method at zero, so that a first panic
+// shows up as an increase.
+func (r *Recovery) Expect(services map[string]grpc.ServiceInfo) {
+	for service, info := range services {
+		for _, method := range info.Methods {
+			r.panics.WithLabelValues("/" + service + "/" + method.Name)
+		}
+	}
+}
+
 // Unary returns the interceptor for unary calls.
 func (r *Recovery) Unary() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (resp any, err error) {

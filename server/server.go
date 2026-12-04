@@ -217,8 +217,10 @@ func (s *Server) buildProcesses() ([]Process, *health.Server) {
 	// Recovery goes at both ends of the chain: next to the handler, so that
 	// everything around it sees an ordinary Internal error, and outermost, for a
 	// panic in an interceptor
+	var registered func(map[string]grpc.ServiceInfo)
 	if !s.cfg.RecoveryDisabled {
 		recovery := interceptor.NewRecovery(s.logger, registry)
+		registered = recovery.Expect
 		unary = append(unary, recovery.Unary())
 		stream = append(stream, recovery.Stream())
 		outerUnary = append(outerUnary, recovery.Unary())
@@ -248,6 +250,7 @@ func (s *Server) buildProcesses() ([]Process, *health.Server) {
 		grpcserver.WithReflection(s.cfg.ReflectionEnabled),
 		grpcserver.WithHealthCheck(s.cfg.HealthCheckEnabled),
 		grpcserver.WithHealthServer(healthServer),
+		grpcserver.WithRegisteredHook(registered),
 		grpcserver.WithOptions(serverOptions...),
 	)
 

@@ -31,6 +31,7 @@ type Server struct {
 	reflectionEnabled  bool
 	healthCheckEnabled bool
 	healthServer       *health.Server
+	onRegistered       func(map[string]grpc.ServiceInfo)
 }
 
 // NewServer creates a new gRPC server
@@ -106,6 +107,14 @@ func WithHealthServer(healthServer *health.Server) Option {
 	}
 }
 
+// WithRegisteredHook sets a function PreRun calls with every service it has
+// registered
+func WithRegisteredHook(hook func(map[string]grpc.ServiceInfo)) Option {
+	return func(s *Server) {
+		s.onRegistered = hook
+	}
+}
+
 // PreRun prepares the gRPC server
 func (s *Server) PreRun(_ context.Context) error {
 	// Prepare server options
@@ -134,6 +143,10 @@ func (s *Server) PreRun(_ context.Context) error {
 	// Enable reflection if requested
 	if s.reflectionEnabled {
 		reflection.Register(srv)
+	}
+
+	if s.onRegistered != nil {
+		s.onRegistered(srv.GetServiceInfo())
 	}
 
 	// Store the server

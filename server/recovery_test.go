@@ -115,6 +115,11 @@ func TestServer_RecoversFromPanics(t *testing.T) {
 	r := start(t, WithLogger(logs.logger()), WithServices(calls{func() error { panic("secret detail") }}))
 	conn := dial(t, r.grpcAddress)
 
+	_, before := get(t, r.metricsURL+"/metrics")
+	for _, method := range []string{unaryMethod, streamMethod} {
+		assert.Contains(t, before, `netgex_grpc_panics_total{method="`+method+`"} 0`)
+	}
+
 	assertRecovered(t, callUnary(t, conn))
 	assertRecovered(t, callStream(t, conn))
 	assertRecovered(t, callUnary(t, conn))
