@@ -268,14 +268,16 @@ func (s *Server) buildProcesses() ([]Process, *health.Server) {
 		metricsServer.Mount(tm.Path)
 	}
 
-	processes = append(processes, grpcServer, gatewayServer, metricsServer)
+	processes = append(processes, grpcServer, gatewayServer)
 
-	// Initialize pprof server
+	// Processes stop in reverse order, so the diagnostic servers come first: a
+	// running profile must not spend the time the application has to drain
+	diagnostics := []Process{metricsServer}
 	if s.cfg.PprofEnabled {
-		processes = append(processes, pprof.NewServer(s.logger, s.cfg.PprofAddress))
+		diagnostics = append(diagnostics, pprof.NewServer(s.logger, s.cfg.PprofAddress))
 	}
 
-	return processes, healthServer
+	return append(diagnostics, processes...), healthServer
 }
 
 // shutdown stops the processes in reverse order and returns cause, or else the

@@ -78,11 +78,14 @@ func assertReturns(t *testing.T, within time.Duration, shutdown func() error) {
 	}
 }
 
-func TestServer_ShutdownHonorsTheContextDeadline(t *testing.T) {
-	s, _ := runStubborn(t, time.Minute)
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	assertReturns(t, 5*time.Second, func() error { return s.Shutdown(ctx) })
+func TestServer_ShutdownKeepsItsOwnDrainPeriod(t *testing.T) {
+	s, _ := runStubborn(t, 500*time.Millisecond)
+	expired, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	began := time.Now()
+	assertReturns(t, 5*time.Second, func() error { return s.Shutdown(expired) })
+	assert.GreaterOrEqual(t, time.Since(began), 500*time.Millisecond, "the drain period was cut short")
 }
 
 // With the client gone, GracefulStop waits for the handler while holding the
