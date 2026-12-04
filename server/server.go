@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/legrch/netgex/config"
@@ -48,7 +49,17 @@ func parseLogLevel(level string) slog.Level {
 	}
 }
 
-// Process is an interface for components that can be started and stopped
+// ErrForcedStopIncomplete is wrapped by the error Run returns when the gRPC
+// server could not be stopped by force in the second it waits for that: its
+// transports may still be open or a handler may still be running, typically one
+// that ignores its context. Test for it with errors.Is.
+var ErrForcedStopIncomplete = grpcserver.ErrForcedStopIncomplete
+
+// Process is an interface for components that can be started and stopped.
+//
+// PreRun is called first. If a later process fails to prepare, Run is never
+// called, and Shutdown is called without it on every process that has been
+// prepared: Shutdown must cope with a process that was prepared and never run.
 type Process interface {
 	PreRun(ctx context.Context) error
 	Run(ctx context.Context) error
@@ -136,11 +147,13 @@ func (s *Server) Run(ctx context.Context) error {
 	// stopped again: preparing may have started providers, listeners or workers.
 	for i, p := range processes {
 		if err := p.PreRun(ctx); err != nil {
-			return errors.Join(fmt.Errorf("pre-run error: %w", err), s.shutdown(ctx, processes[:i], nil))
+			s.logger.Error("pre-run error", "error", err)
+			errs := append([]error{fmt.Errorf("pre-run error: %w", err)}, s.shutdown(ctx, processes[:i])...)
+			return joinErrors(errs)
 		}
 	}
 
-	// Create error channel
+	// Create error channel, with room for every process: none blocks on it
 	errCh := make(chan error, len(processes))
 
 	// Processes watch a context of their own, with the caller's values. It ends
@@ -150,11 +163,14 @@ func (s *Server) Run(ctx context.Context) error {
 	defer cancelRun()
 
 	// Start all processes
+	var running sync.WaitGroup
 	for i, p := range processes {
 		process := p
 		index := i
 
+		running.Add(1)
 		go func() {
+			defer running.Done()
 			s.logger.Info("starting process", "index", index)
 			if err := process.Run(runCtx); err != nil {
 				errCh <- fmt.Errorf("process %d error: %w", index, err)
@@ -169,12 +185,13 @@ func (s *Server) Run(ctx context.Context) error {
 	s.displaySplash()
 
 	// Wait for context cancellation or error
-	var err error
+	var errs []error
 	select {
 	case <-ctx.Done():
 		s.logger.Info("context canceled, shutting down")
-	case err = <-errCh:
+	case err := <-errCh:
 		s.logger.Error("process error", "error", err)
+		errs = append(errs, err)
 	}
 
 	// Report NOT_SERVING before anything drains, so that no new work is sent
@@ -183,10 +200,63 @@ func (s *Server) Run(ctx context.Context) error {
 		healthServer.Shutdown()
 	}
 	cancelRun()
-	err = s.shutdown(ctx, processes, err)
+	shutdownErrs := s.shutdown(ctx, processes)
+
+	// A process that failed at the same moment, or while the others were
+	// stopping, has its error queued: it is as much a failure of the run as the
+	// one that was seen first
+	errs = append(errs, s.collectRunErrors(&running, errCh)...)
+	errs = append(errs, shutdownErrs...)
 
 	s.logger.Info("application stopped")
-	return err
+	return joinErrors(errs)
+}
+
+// collectRunErrors waits for the processes' Run to return, and returns what they
+// reported. Every Run ends once its process has been stopped, so the wait is
+// short; but a Run that does not return must not keep the server from
+// returning, and is waited for no longer than the close timeout.
+func (s *Server) collectRunErrors(running *sync.WaitGroup, errCh chan error) []error {
+	done := make(chan struct{})
+	go func() {
+		running.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(s.cfg.CloseTimeout):
+		s.logger.Warn("a process is still running after it was stopped", "waited", s.cfg.CloseTimeout)
+	}
+
+	var errs []error
+	for {
+		select {
+		case err := <-errCh:
+			s.logger.Error("process error", "error", err)
+			errs = append(errs, err)
+		default:
+			return errs
+		}
+	}
+}
+
+// joinErrors returns nil for no error, the error itself, unwrapped, for exactly
+// one, and errors.Join of them for more, so that errors.Is finds each of them.
+func joinErrors(errs []error) error {
+	var present []error
+	for _, err := range errs {
+		if err != nil {
+			present = append(present, err)
+		}
+	}
+	switch len(present) {
+	case 0:
+		return nil
+	case 1:
+		return present[0]
+	default:
+		return errors.Join(present...)
+	}
 }
 
 // buildProcesses assembles the processes of one run. Everything it creates,
@@ -290,17 +360,16 @@ func (s *Server) buildProcesses() ([]Process, *health.Server) {
 	return append(diagnostics, processes...), healthServer
 }
 
-// shutdown stops the processes in reverse order and returns cause joined with
-// every shutdown error, so that errors.Is finds each of them. A later failure
-// must not hide an earlier one.
+// shutdown stops the processes in reverse order and returns every error they
+// return, so that a later failure does not hide an earlier one.
 //
 // Every process gets a context of its own, with a fresh CloseTimeout and the
 // values of ctx. The servers that drain first spend a good part of a shared
 // budget, and the gRPC server keeps a drain period of its own besides: whatever
 // stopped last, such as the telemetry service that has to flush its spans and
 // metrics, would receive a context that had already expired.
-func (s *Server) shutdown(ctx context.Context, processes []Process, cause error) error {
-	errs := []error{cause}
+func (s *Server) shutdown(ctx context.Context, processes []Process) []error {
+	var errs []error
 
 	// Shutdown all processes in reverse order
 	for i := len(processes) - 1; i >= 0; i-- {
@@ -313,7 +382,7 @@ func (s *Server) shutdown(ctx context.Context, processes []Process, cause error)
 		}
 	}
 
-	return errors.Join(errs...)
+	return errs
 }
 
 // displaySplash prints the splash screen, unless it is disabled

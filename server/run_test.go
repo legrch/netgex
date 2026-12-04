@@ -13,7 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
-	grpcserver "github.com/legrch/netgex/internal/grpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -132,7 +131,7 @@ func TestServer_LateShutdownGetsALiveContext(t *testing.T) {
 	s := NewServer(WithLogger(quietLogger()), WithCloseTimeout(200*time.Millisecond))
 
 	// Processes stop last to first: the slow drain goes before the late one
-	require.NoError(t, s.shutdown(context.Background(), []Process{late, slowStop{took: 400 * time.Millisecond}}, nil))
+	require.Empty(t, s.shutdown(context.Background(), []Process{late, slowStop{took: 400 * time.Millisecond}}))
 
 	assert.NoError(t, receive(t, late.got), "the context had expired before the process was asked to stop")
 }
@@ -223,8 +222,8 @@ func TestServer_RunReportsAStopThatDidNotComplete(t *testing.T) {
 
 	err := r.stop(t)
 
-	require.ErrorIs(t, err, grpcserver.ErrForcedStopIncomplete)
-	assert.Contains(t, err.Error(), "1 call still running")
+	require.ErrorIs(t, err, ErrForcedStopIncomplete)
+	assert.Contains(t, err.Error(), "a handler may still be running")
 	select {
 	case <-svc.exited:
 		t.Fatal("the handler had finished, so the stop was not the one that leaves a call running")
@@ -244,7 +243,7 @@ func TestServer_RunReportsEveryShutdownFailure(t *testing.T) {
 	err := r.stop(t)
 
 	require.ErrorIs(t, err, context.DeadlineExceeded, "the gateway drain timeout is missing")
-	require.ErrorIs(t, err, grpcserver.ErrForcedStopIncomplete, "the incomplete gRPC stop is missing")
+	require.ErrorIs(t, err, ErrForcedStopIncomplete, "the incomplete gRPC stop is missing")
 }
 
 // prepared is a process that notes whether it has been stopped again.
@@ -284,5 +283,60 @@ func TestServer_FailedPreRunStopsThePreparedProcesses(t *testing.T) {
 	err := srv.Run(context.Background())
 
 	require.ErrorIs(t, err, boom)
+	assert.EqualError(t, err, "pre-run error: cannot prepare", "a clean cleanup must leave the error as it is")
 	receive(t, first.stopped)
+}
+
+// Every process that fails is reported, not only the one seen first: the others
+// have their error queued by the time the server has stopped.
+func TestServer_RunReportsEveryProcessFailure(t *testing.T) {
+	first, second := errors.New("first process failed"), errors.New("second process failed")
+	srv := NewServer(
+		WithLogger(quietLogger()),
+		WithGRPCAddress(freeAddress(t)),
+		WithHTTPAddress(freeAddress(t)),
+		WithMetricsAddress(freeAddress(t)),
+		WithPprofAddress(freeAddress(t)),
+		WithCloseTimeout(2*time.Second),
+		WithProcesses(failing{first}, failing{second}),
+	)
+
+	result := make(chan error, 1)
+	go func() { result <- srv.Run(context.Background()) }()
+
+	err := receive(t, result)
+	require.ErrorIs(t, err, first)
+	require.ErrorIs(t, err, second)
+}
+
+// With one failure there is nothing to join: the error is returned as it is.
+func TestServer_RunReturnsASingleFailureUnjoined(t *testing.T) {
+	boom := errors.New("boom")
+	srv := NewServer(
+		WithLogger(quietLogger()),
+		WithGRPCAddress(freeAddress(t)),
+		WithHTTPAddress(freeAddress(t)),
+		WithMetricsAddress(freeAddress(t)),
+		WithPprofAddress(freeAddress(t)),
+		WithCloseTimeout(2*time.Second),
+		WithProcesses(failing{boom}),
+	)
+
+	result := make(chan error, 1)
+	go func() { result <- srv.Run(context.Background()) }()
+
+	err := receive(t, result)
+	require.ErrorIs(t, err, boom)
+	_, joined := err.(interface{ Unwrap() []error })
+	assert.False(t, joined, "one failure was wrapped in a join")
+}
+
+func TestJoinErrors(t *testing.T) {
+	a, b := errors.New("a"), errors.New("b")
+	assert.NoError(t, joinErrors(nil))
+	assert.NoError(t, joinErrors([]error{nil, nil}))
+	assert.Same(t, a, joinErrors([]error{nil, a}))
+	joined := joinErrors([]error{a, nil, b})
+	assert.ErrorIs(t, joined, a)
+	assert.ErrorIs(t, joined, b)
 }
