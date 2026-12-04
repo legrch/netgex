@@ -7,8 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 
-	// #nosec G108 - pprof endpoints are intentionally exposed for debugging
-	_ "net/http/pprof" // Register pprof handlers
+	"net/http/pprof"
 	"time"
 )
 
@@ -18,16 +17,31 @@ type Server struct {
 	server *http.Server
 }
 
-// NewServer creates a new pprof server
+// NewServer creates a new pprof server. It serves the pprof handlers and
+// nothing else: not http.DefaultServeMux, where an application may have
+// registered routes that must not appear on a diagnostic port.
 func NewServer(logger *slog.Logger, address string) *Server {
 	return &Server{
 		logger: logger,
 		server: &http.Server{
 			Addr:              address,
-			Handler:           http.DefaultServeMux, // DefaultServeMux has pprof handlers registered
-			ReadHeaderTimeout: 5 * time.Second,      // Prevent Slowloris attacks
+			Handler:           handler(),
+			ReadHeaderTimeout: 5 * time.Second, // Prevent Slowloris attacks
 		},
 	}
+}
+
+// handler routes what net/http/pprof serves on its own mux: the index, which
+// also serves the named profiles such as heap and goroutine, and the four
+// handlers with a route of their own.
+func handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	return mux
 }
 
 // PreRun prepares the pprof server

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"testing"
@@ -97,4 +98,40 @@ func TestServer_Integration(t *testing.T) {
 	// Cleanup
 	err = server.Shutdown(ctx)
 	assert.NoError(t, err)
+}
+
+// The pprof port serves the pprof handlers only. What an application registered
+// on http.DefaultServeMux, such as /metrics, must not show up on it.
+func TestServer_DoesNotServeTheDefaultMux(t *testing.T) {
+	http.DefaultServeMux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "private")
+	})
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := l.Addr().String()
+	require.NoError(t, l.Close())
+
+	server := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), address)
+	go func() { _ = server.Run(context.Background()) }()
+	t.Cleanup(func() { _ = server.Shutdown(context.Background()) })
+
+	get := func(path string) int {
+		var resp *http.Response
+		require.Eventually(t, func() bool {
+			var err error
+			resp, err = http.Get("http://" + address + path) //nolint:noctx // bounded by the test
+			return err == nil
+		}, 5*time.Second, 20*time.Millisecond)
+		defer func() { _ = resp.Body.Close() }()
+		return resp.StatusCode
+	}
+
+	assert.Equal(t, http.StatusNotFound, get("/metrics"))
+	for _, path := range []string{
+		"/debug/pprof/", "/debug/pprof/heap", "/debug/pprof/goroutine", "/debug/pprof/cmdline",
+		"/debug/pprof/symbol", "/debug/pprof/allocs",
+	} {
+		assert.Equal(t, http.StatusOK, get(path), path)
+	}
 }
