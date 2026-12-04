@@ -140,9 +140,10 @@ func (s *Server) Run(ctx context.Context) error {
 	// Create error channel
 	errCh := make(chan error, len(processes))
 
-	// Processes watch this context, which ends as soon as the server starts to
-	// stop, whether the caller asked for it or one of them failed.
-	runCtx, cancelRun := context.WithCancel(ctx)
+	// Processes watch a context of their own, with the caller's values. It ends
+	// when the server starts to stop, whether the caller asked for that or a
+	// process failed, and only after health has turned NOT_SERVING.
+	runCtx, cancelRun := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelRun()
 
 	// Start all processes
