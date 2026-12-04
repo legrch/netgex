@@ -50,6 +50,8 @@ type Config struct {
 	// it is recovered, logged, counted and answered with codes.Internal. The
 	// field is a negative so that a Config built by hand keeps the protection.
 	RecoveryDisabled bool `envconfig:"GRPC_RECOVERY_DISABLED" default:"false"`
+	// RequestLogging writes one log line per gRPC call
+	RequestLogging bool `envconfig:"GRPC_REQUEST_LOGGING" default:"false"`
 
 	// Swagger configuration
 	SwaggerEnabled  bool   `envconfig:"SWAGGER_ENABLED" default:"true"`

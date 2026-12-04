@@ -163,6 +163,15 @@ func WithRecovery(enabled bool) Option {
 	}
 }
 
+// WithRequestLogging logs one line per gRPC call through the server's logger:
+// "rpc" with the method, code and duration, at error level for Internal,
+// Unknown, DataLoss and Unavailable. Messages and metadata are never logged.
+func WithRequestLogging() Option {
+	return func(s *Server) {
+		s.cfg.RequestLogging = true
+	}
+}
+
 // WithSwaggerDir sets the directory containing swagger files
 func WithSwaggerDir(dir string) Option {
 	return func(s *Server) {

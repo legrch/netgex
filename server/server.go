@@ -199,6 +199,12 @@ func (s *Server) buildProcesses() []Process {
 		stream = append(stream, telemetryService.GetStreamInterceptors()...)
 	}
 
+	// Logging is outermost, so it records the code the caller receives
+	if s.cfg.RequestLogging {
+		outerUnary = append(outerUnary, interceptor.UnaryLogging(s.logger))
+		outerStream = append(outerStream, interceptor.StreamLogging(s.logger))
+	}
+
 	// Recovery goes at both ends of the chain: next to the handler, so that
 	// everything around it sees an ordinary Internal error, and outermost, for a
 	// panic in an interceptor
