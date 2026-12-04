@@ -7,6 +7,7 @@ import (
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/rs/cors"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
 
 	"github.com/legrch/netgex/config"
 	"github.com/legrch/netgex/service"
@@ -169,6 +170,17 @@ func WithRecovery(enabled bool) Option {
 func WithRequestLogging() Option {
 	return func(s *Server) {
 		s.cfg.RequestLogging = true
+	}
+}
+
+// WithHealthServer enables health checks served by the given health service,
+// which netgex registers, so the application can set statuses on it. When the
+// server starts to stop, netgex calls its Shutdown method: every status turns
+// NOT_SERVING and stays so. Use a new one for every Run.
+func WithHealthServer(healthServer *health.Server) Option {
+	return func(s *Server) {
+		s.cfg.HealthCheckEnabled = true
+		s.healthServer = healthServer
 	}
 }
 

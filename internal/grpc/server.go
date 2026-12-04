@@ -30,6 +30,7 @@ type Server struct {
 	serverOptions      []grpc.ServerOption
 	reflectionEnabled  bool
 	healthCheckEnabled bool
+	healthServer       *health.Server
 }
 
 // NewServer creates a new gRPC server
@@ -97,6 +98,14 @@ func WithHealthCheck(enabled bool) Option {
 	}
 }
 
+// WithHealthServer sets the health service to register when health checks are
+// enabled, in place of one the server would create
+func WithHealthServer(healthServer *health.Server) Option {
+	return func(s *Server) {
+		s.healthServer = healthServer
+	}
+}
+
 // PreRun prepares the gRPC server
 func (s *Server) PreRun(_ context.Context) error {
 	// Prepare server options
@@ -110,7 +119,10 @@ func (s *Server) PreRun(_ context.Context) error {
 
 	// Register health check service if enabled
 	if s.healthCheckEnabled {
-		healthServer := health.NewServer()
+		healthServer := s.healthServer
+		if healthServer == nil {
+			healthServer = health.NewServer()
+		}
 		healthGrpc.RegisterHealthServer(srv, healthServer)
 	}
 

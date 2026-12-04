@@ -20,6 +20,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/cors"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
 
 	grpcserver "github.com/legrch/netgex/internal/grpc"
 )
@@ -66,6 +67,7 @@ type Server struct {
 	gwCORSEnabled                bool
 	gwCORSOptions                cors.Options
 	telemetryEnabled             bool
+	healthServer                 *health.Server
 }
 
 // NewServer creates a new Server with the given options
@@ -126,7 +128,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	s.logger.Info("starting application")
 
-	processes := s.buildProcesses()
+	processes, healthServer := s.buildProcesses()
 
 	// Run PreRun for all processes
 	for _, p := range processes {
@@ -171,6 +173,11 @@ func (s *Server) Run(ctx context.Context) error {
 		s.logger.Error("process error", "error", err)
 	}
 
+	// Report NOT_SERVING before anything drains, so that no new work is sent
+	// here in the meantime
+	if healthServer != nil {
+		healthServer.Shutdown()
+	}
 	cancelRun()
 	err = s.shutdown(processes, err)
 
@@ -180,8 +187,9 @@ func (s *Server) Run(ctx context.Context) error {
 
 // buildProcesses assembles the processes of one run. Everything it creates,
 // including the Prometheus registry, belongs to that run only, so one program
-// can run more than one server.
-func (s *Server) buildProcesses() []Process {
+// can run more than one server. The health service is nil when health checks
+// are disabled.
+func (s *Server) buildProcesses() ([]Process, *health.Server) {
 	processes := slices.Clone(s.processes)
 	unary := slices.Clone(s.grpcUnaryServerInterceptors)
 	stream := slices.Clone(s.grpcStreamServerInterceptors)
@@ -221,6 +229,13 @@ func (s *Server) buildProcesses() []Process {
 		grpc.ChainStreamInterceptor(outerStream...),
 	}, s.grpcServerOptions...)
 
+	var healthServer *health.Server
+	if s.cfg.HealthCheckEnabled {
+		if healthServer = s.healthServer; healthServer == nil {
+			healthServer = health.NewServer()
+		}
+	}
+
 	// Create gRPC server
 	grpcServer := grpcserver.NewServer(
 		s.logger,
@@ -231,6 +246,7 @@ func (s *Server) buildProcesses() []Process {
 		grpcserver.WithStreamInterceptors(stream...),
 		grpcserver.WithReflection(s.cfg.ReflectionEnabled),
 		grpcserver.WithHealthCheck(s.cfg.HealthCheckEnabled),
+		grpcserver.WithHealthServer(healthServer),
 		grpcserver.WithOptions(serverOptions...),
 	)
 
@@ -255,7 +271,7 @@ func (s *Server) buildProcesses() []Process {
 		processes = append(processes, pprof.NewServer(s.logger, s.cfg.PprofAddress))
 	}
 
-	return processes
+	return processes, healthServer
 }
 
 // shutdown stops the processes in reverse order and returns cause, or else the
