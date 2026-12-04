@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,8 +30,10 @@ func (c ctxRegistrar) RegisterHTTP(ctx context.Context, mux *runtime.ServeMux, e
 func TestServer_BackendContextOutlivesTheDrain(t *testing.T) {
 	hang := hangRegistrar{entered: make(chan struct{}), release: make(chan struct{})}
 	reg := ctxRegistrar{hangRegistrar: hang, got: make(chan context.Context, 1)}
+	release := sync.OnceFunc(func() { close(hang.release) })
+	defer release()
 	s, url, cancelRun := runGateway(t, 5*time.Second, reg)
-	backend := <-reg.got
+	backend := receive(t, reg.got)
 
 	status := make(chan int, 1)
 	go func() {
@@ -42,7 +45,7 @@ func TestServer_BackendContextOutlivesTheDrain(t *testing.T) {
 		_ = resp.Body.Close()
 		status <- resp.StatusCode
 	}()
-	<-hang.entered
+	receive(t, hang.entered)
 
 	cancelRun() // what a SIGTERM does
 	shutdown := make(chan error, 1)
@@ -51,9 +54,9 @@ func TestServer_BackendContextOutlivesTheDrain(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	require.NoError(t, backend.Err(), "backend context ended while a request was still in flight")
 
-	close(hang.release)
-	require.NoError(t, <-shutdown)
-	assert.Equal(t, http.StatusOK, <-status)
+	release()
+	require.NoError(t, receive(t, shutdown))
+	assert.Equal(t, http.StatusOK, receive(t, status))
 	assert.Eventually(t, func() bool { return backend.Err() != nil }, time.Second, 10*time.Millisecond,
 		"backend context must end once the drain is over")
 }

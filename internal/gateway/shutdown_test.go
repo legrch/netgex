@@ -35,6 +35,19 @@ func (h hangRegistrar) RegisterHTTP(_ context.Context, mux *runtime.ServeMux, _ 
 
 var _ service.Registrar = hangRegistrar{}
 
+// receive waits for a value, failing the test instead of hanging it.
+func receive[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatal("nothing arrived")
+		var zero T
+		return zero
+	}
+}
+
 func runGateway(t *testing.T, closeTimeout time.Duration, registrar service.Registrar) (*Server, string, context.CancelFunc) {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -68,7 +81,7 @@ func TestServer_ShutdownClosesConnectionsAfterDeadline(t *testing.T) {
 		}
 		clientErr <- err
 	}()
-	<-hang.entered
+	receive(t, hang.entered)
 
 	err := s.Shutdown(context.Background())
 	require.ErrorIs(t, err, context.DeadlineExceeded, "the missed deadline is still reported")

@@ -77,7 +77,7 @@ func TestServer_AdditionalInterceptorsRunInOrder(t *testing.T) {
 	)
 
 	assert.Equal(t, codes.NotFound, status.Code(callUnary(t, dial(t, r.grpcAddress))))
-	assert.Equal(t, "first", <-order)
-	assert.Equal(t, "second", <-order)
+	assert.Equal(t, "first", receive(t, order))
+	assert.Equal(t, "second", receive(t, order))
 	require.NoError(t, r.stop(t))
 }

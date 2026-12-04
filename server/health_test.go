@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -42,6 +43,8 @@ func TestServer_HealthServer(t *testing.T) {
 	slow := slowHTTP{entered: make(chan struct{}), release: make(chan struct{})}
 	r := start(t, WithHealthCheck(false), WithHealthServer(healthServer), WithServices(slow))
 	conn := dial(t, r.grpcAddress)
+	release := sync.OnceFunc(func() { close(slow.release) })
+	defer release()
 
 	assert.Equal(t, healthpb.HealthCheckResponse_SERVING, healthOf(t, conn, ""))
 	healthServer.SetServingStatus("database", healthpb.HealthCheckResponse_NOT_SERVING)
@@ -53,7 +56,7 @@ func TestServer_HealthServer(t *testing.T) {
 			_ = resp.Body.Close()
 		}
 	}()
-	<-slow.entered
+	receive(t, slow.entered)
 	r.cancel()
 
 	// The gateway is still draining, and gRPC already says not to send more
@@ -66,7 +69,7 @@ func TestServer_HealthServer(t *testing.T) {
 	default:
 	}
 
-	close(slow.release)
+	release()
 	require.NoError(t, r.stop(t))
 }
 

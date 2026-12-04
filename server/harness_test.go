@@ -34,6 +34,19 @@ func quietLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
+// receive waits for a value, failing the test instead of hanging it.
+func receive[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatal("nothing arrived")
+		var zero T
+		return zero
+	}
+}
+
 // noKeepAlive opens a connection per request, so no idle connection of the test
 // client holds up a shutdown.
 var noKeepAlive = &http.Client{

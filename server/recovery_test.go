@@ -160,6 +160,6 @@ func TestServer_RecoveryCanBeDisabled(t *testing.T) {
 	r := start(t, WithRecovery(false), WithServices(calls{func() error { panic("boom") }}), WithGRPCUnaryInterceptors(own))
 
 	assert.Equal(t, codes.Aborted, status.Code(callUnary(t, dial(t, r.grpcAddress))))
-	assert.Equal(t, "boom", <-reached)
+	assert.Equal(t, "boom", receive(t, reached))
 	require.NoError(t, r.stop(t))
 }
