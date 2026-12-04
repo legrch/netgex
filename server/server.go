@@ -137,6 +137,11 @@ func (s *Server) Run(ctx context.Context) error {
 	// Create error channel
 	errCh := make(chan error, len(processes))
 
+	// Processes watch this context, which ends as soon as the server starts to
+	// stop, whether the caller asked for it or one of them failed.
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
 	// Start all processes
 	for i, p := range processes {
 		process := p
@@ -144,7 +149,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 		go func() {
 			s.logger.Info("starting process", "index", index)
-			if err := process.Run(ctx); err != nil {
+			if err := process.Run(runCtx); err != nil {
 				errCh <- fmt.Errorf("process %d error: %w", index, err)
 			}
 		}()
@@ -165,6 +170,7 @@ func (s *Server) Run(ctx context.Context) error {
 		s.logger.Error("process error", "error", err)
 	}
 
+	cancelRun()
 	err = s.shutdown(processes, err)
 
 	s.logger.Info("application stopped")
