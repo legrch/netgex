@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -36,7 +37,8 @@ type Server struct {
 	onRegistered       func(map[string]grpc.ServiceInfo)
 	// refusing is closed once the drain period is over: a forced stop may not
 	// finish at once, and no call may start in the meantime
-	refusing chan struct{}
+	refusing   chan struct{}
+	refuseOnce sync.Once
 }
 
 // NewServer creates a new gRPC server
@@ -225,11 +227,11 @@ func (s *Server) Shutdown(_ context.Context) error {
 
 var errStopped = status.Error(codes.Unavailable, "server is shutting down")
 
-// refuse makes every later call fail. Shutdown is the only caller.
+// refuse makes every later call fail. It is safe to call more than once, from
+// any goroutine: closing a closed channel panics, and checking first leaves a
+// gap for two callers to pass the check together.
 func (s *Server) refuse() {
-	if !s.refused() {
-		close(s.refusing)
-	}
+	s.refuseOnce.Do(func() { close(s.refusing) })
 }
 
 func (s *Server) refused() bool {
