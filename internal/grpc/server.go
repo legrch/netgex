@@ -159,8 +159,13 @@ func (s *Server) Run(_ context.Context) error {
 	return nil
 }
 
-// Shutdown gracefully stops the gRPC server
-func (s *Server) Shutdown(_ context.Context) error {
+// forceStopGrace bounds the wait for a forced stop, which cannot finish while
+// GracefulStop is waiting for a handler that ignores its context.
+const forceStopGrace = time.Second
+
+// Shutdown stops the gRPC server, gracefully while both the close timeout and
+// ctx allow it
+func (s *Server) Shutdown(ctx context.Context) error {
 	s.logger.Info("shutting down gRPC server")
 
 	// Create a channel to signal completion
@@ -175,9 +180,22 @@ func (s *Server) Shutdown(_ context.Context) error {
 	select {
 	case <-stopped:
 		s.logger.Info("gRPC server stopped gracefully")
+		return nil
 	case <-time.After(s.closeTimeout):
-		s.logger.Warn("gRPC server shutdown timed out, forcing stop")
+	case <-ctx.Done():
+	}
+
+	s.logger.Warn("gRPC server shutdown timed out, forcing stop")
+	forced := make(chan struct{})
+	go func() {
 		s.server.Stop()
+		close(forced)
+	}()
+
+	select {
+	case <-forced:
+	case <-time.After(forceStopGrace):
+		s.logger.Warn("a gRPC handler is still running, not waiting for it")
 	}
 
 	return nil
