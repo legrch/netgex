@@ -2,6 +2,7 @@ package splash
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"runtime"
 	"strings"
@@ -123,11 +124,8 @@ func (s *Splash) String() string {
 
 		// Add Swagger information if enabled
 		if s.swaggerEnabled {
-			// Extract port from HTTP address
-			port := strings.TrimPrefix(s.httpAddress, ":")
-
 			// Create clickable link for terminal
-			swaggerURL := fmt.Sprintf("http://localhost:%s/swagger", port)
+			swaggerURL := fmt.Sprintf("http://%s/swagger", browsable(s.httpAddress))
 			clickableLink := fmt.Sprintf("\u001B]8;;%s\u0007%s\u001B]8;;\u0007", swaggerURL, swaggerURL)
 
 			splash = append(splash, fmt.Sprintf("   • Swagger UI: %s", clickableLink))
@@ -146,6 +144,18 @@ func (s *Splash) String() string {
 	}
 
 	return strings.Join(splash, "\n")
+}
+
+// browsable turns a listen address into one a browser can open.
+func browsable(address string) string {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return address
+	}
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		host = "localhost"
+	}
+	return net.JoinHostPort(host, port)
 }
 
 // Display prints the splash screen to stdout
