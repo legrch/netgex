@@ -41,7 +41,10 @@ func logCall(ctx context.Context, logger *slog.Logger, method string, start time
 		level = slog.LevelError
 	}
 
-	logger.Log(ctx, level, "rpc", "method", method, "code", code.String(), "duration", time.Since(start))
+	duration := time.Since(start)
+	writeSafely(func() {
+		logger.Log(ctx, level, "rpc", "method", method, "code", code.String(), "duration", duration)
+	})
 }
 
 // codeOf is the code gRPC will send for err.

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"runtime/debug"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -69,8 +70,22 @@ func (r *Recovery) Stream() grpc.StreamServerInterceptor {
 // gets a fixed message.
 func (r *Recovery) recovered(ctx context.Context, method string, p any) error {
 	r.panics.WithLabelValues(method).Inc()
-	r.logger.ErrorContext(ctx, "panic in handler",
-		"method", method, "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
+	stack := string(debug.Stack())
+	writeSafely(func() {
+		r.logger.ErrorContext(ctx, "panic in handler", "method", method, "panic", fmt.Sprint(p), "stack", stack)
+	})
 
 	return status.Error(codes.Internal, "internal error")
+}
+
+// writeSafely runs a log call on the goroutine of a call, where a panic in the
+// application's log handler would otherwise end the process. The record is lost,
+// which standard error reports.
+func writeSafely(write func()) {
+	defer func() {
+		if p := recover(); p != nil {
+			fmt.Fprintf(os.Stderr, "netgex: the log handler panicked: %v\n", p)
+		}
+	}()
+	write()
 }

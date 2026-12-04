@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"strings"
 	"sync"
@@ -167,4 +168,36 @@ func TestServer_RecoveryCanBeDisabled(t *testing.T) {
 	assert.Equal(t, codes.Aborted, status.Code(callUnary(t, dial(t, r.grpcAddress))))
 	assert.Equal(t, "boom", receive(t, reached))
 	require.NoError(t, r.stop(t))
+}
+
+// panickingLog is a log handler that panics on the records netgex writes about a
+// call.
+type panickingLog struct{ slog.Handler }
+
+func (h panickingLog) Handle(ctx context.Context, record slog.Record) error {
+	if record.Message == "rpc" || record.Message == "panic in handler" {
+		panic("the log handler failed")
+	}
+	return h.Handler.Handle(ctx, record)
+}
+
+// A broken log handler must not take the process down with it.
+func TestServer_SurvivesAPanickingLogHandler(t *testing.T) {
+	logger := slog.New(panickingLog{slog.NewTextHandler(io.Discard, nil)})
+
+	t.Run("recovery record", func(t *testing.T) {
+		r := start(t, WithLogger(logger), WithServices(calls{func() error { panic("boom") }}))
+		conn := dial(t, r.grpcAddress)
+		assertRecovered(t, callUnary(t, conn))
+		assertRecovered(t, callStream(t, conn))
+		require.NoError(t, r.stop(t))
+	})
+
+	t.Run("request record", func(t *testing.T) {
+		r := start(t, WithLogger(logger), WithRequestLogging(), WithServices(calls{func() error { return nil }}))
+		conn := dial(t, r.grpcAddress)
+		require.NoError(t, callUnary(t, conn))
+		require.ErrorIs(t, callStream(t, conn), io.EOF, "the stream ends cleanly")
+		require.NoError(t, r.stop(t))
+	})
 }

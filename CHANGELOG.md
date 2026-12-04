@@ -33,7 +33,8 @@ defaults behave differently.
 ### Changed
 - **A panic in a gRPC call no longer ends the process.** The caller gets
   `codes.Internal`. A `grpc.UnaryInterceptor` or `grpc.StreamInterceptor` passed
-  as a server option is outside this protection. If you relied on the restart, alert on
+  as a server option is outside this protection. A log handler that panics while
+  netgex writes about a call loses that record and nothing else. If you relied on the restart, alert on
   `netgex_grpc_panics_total` or turn recovery off.
 - **CORS headers are sent only with `WithGatewayCORS`.** Without it, earlier
   versions answered every origin with `Access-Control-Allow-Origin: *`. To keep
