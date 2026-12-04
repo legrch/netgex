@@ -294,13 +294,22 @@ func (s *Server) shutdown(processes []Process, cause error) error {
 	return cause
 }
 
-// displaySplash initializes and displays the splash screen
+// displaySplash prints the splash screen, unless it is disabled
 func (s *Server) displaySplash() {
+	if !s.cfg.SplashDisabled {
+		s.splashScreen().Display()
+	}
+}
+
+// splashScreen describes the server as configured
+func (s *Server) splashScreen() *splash.Splash {
 	splashOpts := []splash.SplashOption{
 		splash.WithGRPCAddress(s.cfg.GRPCAddress),
 		splash.WithHTTPAddress(s.cfg.HTTPAddress),
 		splash.WithMetricsAddress(s.cfg.MetricsAddress),
-		splash.WithPprofAddress(s.cfg.PprofAddress),
+	}
+	if s.cfg.PprofEnabled {
+		splashOpts = append(splashOpts, splash.WithPprofAddress(s.cfg.PprofAddress))
 	}
 
 	// Add features
@@ -362,7 +371,5 @@ func (s *Server) displaySplash() {
 		}
 	}
 
-	// Create and display splash
-	splash := splash.NewSplash(splashOpts...)
-	splash.Display()
+	return splash.NewSplash(splashOpts...)
 }

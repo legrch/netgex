@@ -54,10 +54,12 @@ func TestLoadFromEnv(t *testing.T) {
 
 				"TEST_GRPC_RECOVERY_DISABLED": "true",
 				"TEST_GRPC_REQUEST_LOGGING":   "true",
+				"TEST_SPLASH_DISABLED":        "true",
 			},
 			validate: func(t *testing.T, cfg *Config) {
 				assert.True(t, cfg.RecoveryDisabled)
 				assert.True(t, cfg.RequestLogging)
+				assert.True(t, cfg.SplashDisabled)
 				assert.Equal(t, "debug", cfg.LogLevel)
 				assert.Equal(t, 5*time.Second, cfg.CloseTimeout)
 				assert.Equal(t, ":50051", cfg.GRPCAddress)

@@ -52,6 +52,8 @@ type Config struct {
 	RecoveryDisabled bool `envconfig:"GRPC_RECOVERY_DISABLED" default:"false"`
 	// RequestLogging writes one log line per gRPC call
 	RequestLogging bool `envconfig:"GRPC_REQUEST_LOGGING" default:"false"`
+	// SplashDisabled stops the banner printed to stdout at startup
+	SplashDisabled bool `envconfig:"SPLASH_DISABLED" default:"false"`
 
 	// Swagger configuration
 	SwaggerEnabled  bool   `envconfig:"SWAGGER_ENABLED" default:"true"`

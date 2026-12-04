@@ -237,6 +237,29 @@ func WithHealthServer(healthServer *health.Server) Option {
 	}
 }
 
+// WithPprof enables or disables the pprof server. It is on by default.
+func WithPprof(enabled bool) Option {
+	return func(s *Server) {
+		s.cfg.PprofEnabled = enabled
+	}
+}
+
+// WithSwagger enables or disables the Swagger UI. It is on by default, and
+// WithSwaggerDir and WithSwaggerBasePath turn it back on.
+func WithSwagger(enabled bool) Option {
+	return func(s *Server) {
+		s.cfg.SwaggerEnabled = enabled
+	}
+}
+
+// WithSplash enables or disables the banner printed to stdout at startup. It is
+// on by default; turn it off where stdout carries structured logs.
+func WithSplash(enabled bool) Option {
+	return func(s *Server) {
+		s.cfg.SplashDisabled = !enabled
+	}
+}
+
 // WithSwaggerDir sets the directory containing swagger files
 func WithSwaggerDir(dir string) Option {
 	return func(s *Server) {
