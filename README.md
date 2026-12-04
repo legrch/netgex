@@ -263,7 +263,9 @@ catches, before the caller gets its answer:
 
 ```go
 server.WithPanicHandler(func(ctx context.Context, method string, p any) {
-	sentry.CaptureException(fmt.Errorf("panic in %s: %v", method, p))
+	// p may hold secrets or personal data: send its type, not its text. The
+	// handler runs on the panicking goroutine, so debug.Stack() is the panic's.
+	sentry.CaptureMessage(fmt.Sprintf("panic in %s: %T\n%s", method, p, debug.Stack()))
 })
 ```
 
@@ -273,8 +275,19 @@ you, and an interceptor of your own sees the panic. Without one, the process end
 When the server starts to stop, the gRPC health service turns `NOT_SERVING`,
 then the context given to every process is canceled. The gateway drains first,
 then the gRPC server, each for up to `CLOSE_TIMEOUT`, and whatever is left is
-closed; the metrics and pprof servers stop last. Give the platform's kill timeout
-room for about twice `CLOSE_TIMEOUT`.
+closed; the metrics and pprof servers stop last. Every other process, the
+telemetry service and those from `WithProcesses` included, is stopped with a
+context of its own that allows `CLOSE_TIMEOUT`, so a slow drain does not leave it
+an expired one. Give the platform's kill timeout room for twice `CLOSE_TIMEOUT`
+plus the same again for each slow process.
+
+The gRPC server returns nil from its shutdown only once it has stopped. When a
+forced stop cannot complete, `Run` returns `grpc: forced stop did not complete
+within 1s`: connections and calls may still be open, and the process should end.
+gRPC waits for pending handshakes before it closes anything, so a new connection
+gets `CLOSE_TIMEOUT`, and at least five seconds, to finish its handshake; gRPC's
+own default is two minutes. Pass `grpc.ConnectionTimeout` among the gRPC server
+options to change it.
 
 The metrics server serves the default Prometheus registry, where applications
 register their collectors, together with netgex's own per-server metrics.
@@ -286,11 +299,11 @@ them before it is reachable from outside:
 
 - The metrics server (`:9091`) and the pprof server (`:6060`) listen on all
   interfaces, and neither has authentication.
-- pprof is on by default. It serves `http.DefaultServeMux`, which `net/http/pprof`
-  fills with its handlers when it is imported.
-- `WithPprof(false)` stops the pprof listener, but the handlers stay registered on
-  the default mux, so any other server of your program that serves
-  `http.DefaultServeMux` still exposes them.
+- pprof is on by default. Its port serves the pprof handlers and nothing else, not
+  `http.DefaultServeMux`.
+- `WithPprof(false)` stops the pprof listener, but importing `net/http/pprof`, as
+  netgex does, registers its handlers on `http.DefaultServeMux`, so any other
+  server of your program that serves that mux still exposes them.
 - gRPC reflection and the Swagger UI are on by default too.
 
 Bind the diagnostic servers to loopback, or to a private interface, unless a

@@ -53,15 +53,19 @@ defaults behave differently.
   metrics server still serves both registries.
 - The metrics scrape now continues past a failing collector: it answers 200 with
   the data that gathered, and logs the error, where 1.2.0 answered 500.
-- The `method` label of call metrics and of `netgex_grpc_panics_total` holds only
-  methods the server serves. A call to any other method, which a client may name
-  freely, is counted under `unknown`.
+- The `method` label of call metrics and of `netgex_grpc_panics_total`, and the
+  name and `rpc.method` attribute of call spans, hold only methods the server
+  serves. A call to any other method, which a client may name freely, is recorded
+  as `unknown`.
 - **CORS headers are sent only with `WithGatewayCORS`.** Without it, earlier
   versions answered every origin with `Access-Control-Allow-Origin: *`. To keep
   that, pass `WithGatewayCORS(cors.Options{})`.
-- With telemetry and the Prometheus backend, the pprof port no longer serves
-  `/metrics`. A custom `METRICS_PATH` is served by the metrics server, next to
-  `/metrics`.
+- The pprof port serves the pprof handlers only, on a mux of its own, and no
+  longer `http.DefaultServeMux`. What the application registered there, such as a
+  `/metrics` handler, is not reachable on it. A custom `METRICS_PATH` is served by
+  the metrics server, next to `/metrics`. Importing `net/http/pprof` still
+  registers its handlers on the default mux: a server of your own that serves that
+  mux exposes them.
 - The gRPC health service reports `NOT_SERVING` as soon as the server starts to
   stop.
 - The context of every process, including those added with `WithProcesses`, is
@@ -72,12 +76,26 @@ defaults behave differently.
 - The gRPC server no longer waits for a handler that ignores its context once its
   drain period is over. From that moment new calls are refused with
   `codes.Unavailable`, also on a connection that is still open.
+- **A forced gRPC stop that does not complete is an error.** Shutdown, and so
+  `Run`, returns `grpc: forced stop did not complete within 1s` instead of nil
+  when the server could not be stopped by force: connections and calls that were
+  admitted may still be open. gRPC waits for pending handshakes before it closes
+  anything, so new connections now get `CLOSE_TIMEOUT`, at least five seconds,
+  to finish theirs, where gRPC's default is two minutes. A
+  `grpc.ConnectionTimeout` among `WithGRPCServerOptions` replaces that.
+- Every process stops with a context of its own that allows `CLOSE_TIMEOUT`,
+  instead of one shared by all. After a slow drain the telemetry service, and the
+  processes from `WithProcesses`, used to receive an expired context, and the
+  OpenTelemetry providers shut down without flushing.
 
 ### Fixed
 - The spans of a server's calls go to its own trace exporter. Before, they used
   the global provider, which a second server in the same process replaces. Spans
   your code starts with `otel.Tracer` still use the global provider, which is
   that of the server that set up tracing last.
+- With the unified OpenTelemetry configuration (`WithOTEL`), calls record spans
+  without `TRACING_ENABLED` also being set; before, the `examples/otel` setup
+  recorded none.
 - With OpenTelemetry enabled and its traces turned off, calls are no longer
   recorded with the global provider, even if `TRACING_ENABLED` is set.
 - A second server in one process panicked on duplicate metrics registration.
