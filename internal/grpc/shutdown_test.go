@@ -5,7 +5,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -102,7 +101,7 @@ func TestServer_ShutdownLeavesAStubbornHandlerBehind(t *testing.T) {
 }
 
 // counted is a unary method that counts how often it runs.
-type counted struct{ runs *atomic.Int32 }
+type counted struct{ runs chan struct{} }
 
 func (h counted) register(s *grpc.Server) {
 	s.RegisterService(&grpc.ServiceDesc{
@@ -117,7 +116,7 @@ func (h counted) register(s *grpc.Server) {
 					return nil, err
 				}
 				handler := func(context.Context, any) (any, error) {
-					h.runs.Add(1)
+					h.runs <- struct{}{}
 					return &emptypb.Empty{}, nil
 				}
 				if intercept == nil {
@@ -132,7 +131,7 @@ func (h counted) register(s *grpc.Server) {
 // A connection that never finishes its handshake keeps gRPC from stopping, even
 // by force. No call may reach a handler once Shutdown has returned.
 func TestServer_NoCallRunsAfterShutdown(t *testing.T) {
-	h := counted{runs: &atomic.Int32{}}
+	h := counted{runs: make(chan struct{}, 10)}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	address := l.Addr().String()
@@ -161,5 +160,5 @@ func TestServer_NoCallRunsAfterShutdown(t *testing.T) {
 	assertReturns(t, 5*time.Second, func() error { return s.Shutdown(context.Background()) })
 
 	assert.Equal(t, codes.Unavailable, status.Code(do()))
-	assert.Equal(t, int32(1), h.runs.Load(), "a call ran after Shutdown returned")
+	assert.Len(t, h.runs, 1, "a call ran after Shutdown returned")
 }

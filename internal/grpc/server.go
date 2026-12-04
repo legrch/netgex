@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -35,9 +34,9 @@ type Server struct {
 	healthCheckEnabled bool
 	healthServer       *health.Server
 	onRegistered       func(map[string]grpc.ServiceInfo)
-	// refusing turns true once the drain period is over: a forced stop may not
+	// refusing is closed once the drain period is over: a forced stop may not
 	// finish at once, and no call may start in the meantime
-	refusing atomic.Bool
+	refusing chan struct{}
 }
 
 // NewServer creates a new gRPC server
@@ -53,6 +52,7 @@ func NewServer(
 		address:            address,
 		reflectionEnabled:  false,
 		healthCheckEnabled: true, // Enable health checks by default
+		refusing:           make(chan struct{}),
 	}
 
 	// Apply options
@@ -207,7 +207,7 @@ func (s *Server) Shutdown(_ context.Context) error {
 	}
 
 	s.logger.Warn("gRPC server shutdown timed out, forcing stop")
-	s.refusing.Store(true)
+	s.refuse()
 	forced := make(chan struct{})
 	go func() {
 		s.server.Stop()
@@ -225,10 +225,26 @@ func (s *Server) Shutdown(_ context.Context) error {
 
 var errStopped = status.Error(codes.Unavailable, "server is shutting down")
 
+// refuse makes every later call fail. Shutdown is the only caller.
+func (s *Server) refuse() {
+	if !s.refused() {
+		close(s.refusing)
+	}
+}
+
+func (s *Server) refused() bool {
+	select {
+	case <-s.refusing:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) refuseUnary(
 	ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler,
 ) (any, error) {
-	if s.refusing.Load() {
+	if s.refused() {
 		return nil, errStopped
 	}
 	return handler(ctx, req)
@@ -237,7 +253,7 @@ func (s *Server) refuseUnary(
 func (s *Server) refuseStream(
 	srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler,
 ) error {
-	if s.refusing.Load() {
+	if s.refused() {
 		return errStopped
 	}
 	return handler(srv, stream)
