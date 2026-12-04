@@ -238,9 +238,11 @@ func WithRecovery(enabled bool) Option {
 // It is the place to report panics to an error tracker: an interceptor of your
 // own never sees them, because the recovery sits next to the handler.
 //
-// The function runs on the goroutine of the call, so keep it short. A panic in
-// it is dropped. It has no effect with WithRecovery(false). The panic value may
-// hold secrets or personal data; do not pass it on unfiltered.
+// The function runs on the goroutine of the panicking call, from inside the
+// recovery, so it can capture debug.Stack() and the stack is that of the panic.
+// Keep it short. A panic in it is logged as a warning and dropped. It has no
+// effect with WithRecovery(false). The panic value may hold secrets or personal
+// data; do not pass it on unfiltered.
 func WithPanicHandler(handler func(ctx context.Context, method string, p any)) Option {
 	return func(s *Server) {
 		s.panicHandler = handler

@@ -89,14 +89,29 @@ func (r *Recovery) recovered(ctx context.Context, method string, p any) error {
 		r.logger.ErrorContext(ctx, "panic in interceptor or handler", "method", method, "panic", fmt.Sprint(p), "stack", stack)
 	})
 	if r.onPanic != nil {
-		writeSafely(func() { r.onPanic(ctx, method, p) })
+		r.notify(ctx, method, p)
 	}
 
 	return status.Error(codes.Internal, "internal error")
 }
 
-// writeSafely runs a log call, or the application's panic handler, on the
-// goroutine of a call, where a panic in either would otherwise end the process.
+// notify calls the application's panic handler on the goroutine of the call. It
+// runs inside the deferred recover, so the stack of the panic is still there
+// for the handler to capture. A panic of the handler itself is logged, with its
+// own value rather than the one it was told about, and dropped.
+func (r *Recovery) notify(ctx context.Context, method string, p any) {
+	defer func() {
+		if failure := recover(); failure != nil {
+			writeSafely(func() {
+				r.logger.WarnContext(ctx, "the panic handler panicked", "method", method, "panic", fmt.Sprint(failure))
+			})
+		}
+	}()
+	r.onPanic(ctx, method, p)
+}
+
+// writeSafely runs a log call on the goroutine of a call, where a panic in the
+// application's log handler would otherwise end the process.
 // The record is dropped without a word: writing about it to another output would bring that
 // output's failures into the call, and a write to a closed standard error ends
 // the process.

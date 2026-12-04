@@ -255,6 +255,21 @@ func TestServer_PanicHandlerCoversInterceptorsAndSurvivesItself(t *testing.T) {
 	assert.Empty(t, called, "called more than once")
 }
 
+// The panic handler's own failure is not silent: the record names the method
+// and the new panic, and does not repeat the original value.
+func TestServer_PanicHandlerFailureIsLogged(t *testing.T) {
+	logs := &logBuffer{}
+	r := start(t, WithLogger(logs.logger()), WithServices(calls{func() error { panic("original") }}),
+		WithPanicHandler(func(context.Context, string, any) { panic("the handler failed") }))
+
+	assertRecovered(t, callUnary(t, dial(t, r.grpcAddress)))
+	require.NoError(t, r.stop(t))
+
+	for _, want := range []string{`msg="the panic handler panicked"`, "method=" + unaryMethod, `panic="the handler failed"`} {
+		assert.Contains(t, logs.String(), want)
+	}
+}
+
 func TestServer_RecoveryCanBeDisabled(t *testing.T) {
 	// The interceptor recovers by itself, so the process survives; it only gets
 	// the chance when netgex has not recovered first.
