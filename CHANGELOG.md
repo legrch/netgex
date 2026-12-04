@@ -20,9 +20,11 @@ defaults behave differently.
 - Panic recovery for unary and streaming calls, on by default, with the
   `netgex_grpc_panics_total{method}` counter. `WithRecovery(false)` or
   `GRPC_RECOVERY_DISABLED=true` turns it off.
-- `WithRequestLogging()` / `GRPC_REQUEST_LOGGING`: one log line per handled call
-  with method, the code the handler returned and duration. Messages and metadata
-  are never logged.
+- `WithRequestLogging(enabled bool)` / `GRPC_REQUEST_LOGGING`: one log line per
+  handled call with method, the code the handler returned and duration. Messages
+  and metadata are never logged.
+- `WithPanicHandler`, a function the built-in recovery calls with every panic it
+  recovers, so that reporting to an error tracker can coexist with it.
 - `WithHealthServer`, to set statuses on the gRPC health service.
 - `WithAdditionalServices`, `WithAdditionalGRPCServerOptions`,
   `WithAdditionalGRPCUnaryInterceptors`, `WithAdditionalGRPCStreamInterceptors`
@@ -36,6 +38,24 @@ defaults behave differently.
   as a server option is outside this protection. A log handler that panics while
   netgex writes about a call loses that record and nothing else. If you relied on the restart, alert on
   `netgex_grpc_panics_total` or turn recovery off.
+- **Interceptors of your own no longer see handler panics.** The built-in
+  recovery sits next to the handler, so an interceptor that recovers or reports
+  panics, such as go-grpc-middleware recovery sending to Sentry, receives the
+  `codes.Internal` error it returns instead of the panic. Report from
+  `WithPanicHandler`, which is called once per recovered panic, or pass
+  `WithRecovery(false)` to get the earlier flow back: then your interceptor sees
+  the panic, and without one the process ends. Goroutines a handler starts, and
+  the decoding of requests and encoding of responses, are outside recovery.
+- The telemetry series `<namespace>_grpc_requests_total`,
+  `<namespace>_grpc_request_duration_seconds` and `<namespace>_grpc_stream_*`
+  moved from the default Prometheus registry to the per-server registry. Code
+  that gathers `prometheus.DefaultGatherer` itself no longer sees them; the
+  metrics server still serves both registries.
+- The metrics scrape now continues past a failing collector: it answers 200 with
+  the data that gathered, and logs the error, where 1.2.0 answered 500.
+- The `method` label of call metrics and of `netgex_grpc_panics_total` holds only
+  methods the server serves. A call to any other method, which a client may name
+  freely, is counted under `unknown`.
 - **CORS headers are sent only with `WithGatewayCORS`.** Without it, earlier
   versions answered every origin with `Access-Control-Allow-Origin: *`. To keep
   that, pass `WithGatewayCORS(cors.Options{})`.

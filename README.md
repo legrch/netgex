@@ -37,7 +37,7 @@ This package offers a unified approach to create and manage various server compo
 ## Usage
 
 ### Prerequisites
-- Go 1.18+
+- Go 1.24+
 - Protocol buffer compiler (for gRPC services)
 - gRPC Gateway (for HTTP/REST support)
 
@@ -210,7 +210,7 @@ The server package provides the following configuration options:
 
 ### Basic Options
 - `WithLogger(logger *slog.Logger)` - Sets the logger for the server
-- `WithConfig(config *config.Config)` - Sets the configuration for the server
+- `WithConfig(config *config.Config)` - Replaces the configuration of the server: pass it first, before the switches below, or it discards them
 - `WithCloseTimeout(timeout time.Duration)` - Sets the timeout for graceful shutdown
 - `WithGRPCAddress(address string)` - Sets the gRPC server address
 - `WithHTTPAddress(address string)` - Sets the HTTP server address
@@ -225,7 +225,8 @@ The server package provides the following configuration options:
 - `WithHealthCheck(enabled bool)` - Enables or disables health checks
 - `WithHealthServer(healthServer *health.Server)` - Serves health checks from a server the application can set statuses on
 - `WithRecovery(enabled bool)` - Enables or disables panic recovery (on by default)
-- `WithRequestLogging()` - Logs one line per handled gRPC call, with what the handler returned
+- `WithPanicHandler(handler func(ctx context.Context, method string, p any))` - Calls handler with every panic the recovery catches, to report it
+- `WithRequestLogging(enabled bool)` - Enables or disables one log line per handled gRPC call, with what the handler returned (off by default)
 - `WithServices(registrars ...service.Registrar)` - Sets the service registrars
 - `WithProcesses(processes ...Process)` - Adds additional processes to the server
 
@@ -234,7 +235,7 @@ The server package provides the following configuration options:
 - `WithGRPCUnaryInterceptors(interceptors ...grpc.UnaryServerInterceptor)` - Sets the unary interceptors for the gRPC server
 - `WithGRPCStreamInterceptors(interceptors ...grpc.StreamServerInterceptor)` - Sets the stream interceptors for the gRPC server
 - `WithGatewayMuxOptions(options ...runtime.ServeMuxOption)` - Sets the ServeMux options for the gateway server
-- `WithGatewayCORS(options cors.Options)` - Enables CORS with the specified options for the gateway
+- `WithGatewayCORS(options cors.Options)` - Enables CORS with the specified options for the gateway; without it no CORS headers are sent, and a zero `cors.Options{}` allows every origin
 
 The list options above, and `WithServices`, replace whatever an earlier call set.
 `WithAdditionalServices`, `WithAdditionalGRPCServerOptions`,
@@ -250,6 +251,25 @@ on such a bug. Keep secrets and personal data out of panic values. A
 `grpc.UnaryInterceptor` or `grpc.StreamInterceptor` passed as a server option runs
 outside both recovery and request logging; use the interceptor options instead.
 
+What recovery does not cover: goroutines a handler starts, and the decoding of
+requests and encoding of responses, which gRPC does outside the handler. A panic
+there still ends the process.
+
+The built-in recovery sits next to the handler, so an interceptor of your own
+that recovers or reports panics, such as go-grpc-middleware recovery sending to
+Sentry, never sees a handler panic: it gets the `codes.Internal` error. To report
+panics, pass `WithPanicHandler`; it is called once for every panic the recovery
+catches, before the caller gets its answer:
+
+```go
+server.WithPanicHandler(func(ctx context.Context, method string, p any) {
+	sentry.CaptureException(fmt.Errorf("panic in %s: %v", method, p))
+})
+```
+
+`WithRecovery(false)` restores the flow of earlier versions: nothing recovers for
+you, and an interceptor of your own sees the panic. Without one, the process ends.
+
 When the server starts to stop, the gRPC health service turns `NOT_SERVING`,
 then the context given to every process is canceled. The gateway drains first,
 then the gRPC server, each for up to `CLOSE_TIMEOUT`, and whatever is left is
@@ -258,6 +278,28 @@ room for about twice `CLOSE_TIMEOUT`.
 
 The metrics server serves the default Prometheus registry, where applications
 register their collectors, together with netgex's own per-server metrics.
+
+### Security defaults
+
+The defaults favor a service that is easy to start, not one that is closed. Check
+them before it is reachable from outside:
+
+- The metrics server (`:9091`) and the pprof server (`:6060`) listen on all
+  interfaces, and neither has authentication.
+- pprof is on by default. It serves `http.DefaultServeMux`, which `net/http/pprof`
+  fills with its handlers when it is imported.
+- `WithPprof(false)` stops the pprof listener, but the handlers stay registered on
+  the default mux, so any other server of your program that serves
+  `http.DefaultServeMux` still exposes them.
+- gRPC reflection and the Swagger UI are on by default too.
+
+Bind the diagnostic servers to loopback, or to a private interface, unless a
+network policy keeps them away from untrusted clients:
+
+```go
+server.WithMetricsAddress("127.0.0.1:9091")
+server.WithPprofAddress("127.0.0.1:6060")
+```
 
 ### JSON Options
 The gateway server supports customizable JSON marshaling through `runtime.ServeMuxOption`:

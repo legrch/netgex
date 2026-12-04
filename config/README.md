@@ -1,121 +1,103 @@
 # Netgex Configuration Package
 
-This package provides a simplified configuration system for the Netgex server framework using the [kelseyhightower/envconfig](https://github.com/kelseyhightower/envconfig) library. It centralizes all configuration options in a single, easily accessible location.
+This package holds the configuration of a netgex server as one Go struct,
+`config.Config`, read from environment variables with
+[kelseyhightower/envconfig](https://github.com/kelseyhightower/envconfig).
 
 ## Features
 
-- Environment variable support with sensible defaults
+- Environment variable support with defaults
 - Type-safe configuration via Go structs with struct tags
-- JSON serialization support
-- Configuration for all Netgex server components
+- Settings for the gRPC, gateway, metrics and pprof servers, and for telemetry
 
 ## Usage
 
-### Basic Usage with Environment Variables
+### From environment variables
 
 ```go
 package main
 
 import (
-    "context"
-    "log/slog"
-    "os"
-    "github.com/legrch/netgex"
-    "github.com/legrch/netgex/config"
+	"context"
+	"log"
+	"log/slog"
+
+	"github.com/legrch/netgex/config"
+	"github.com/legrch/netgex/server"
 )
 
 func main() {
-    // Load configuration from environment variables with prefix "NETGEX"
-    cfg, err := config.LoadFromEnv("NETGEX")
-    if err != nil {
-        log.Fatalf("Failed to load config: %v", err)
-    }
-    
-    // Set logger (not loaded from env)
-    cfg.Logger = slog.Default()
-    
-    // Create server with config
-    server := server.NewServer(
-        server.WithConfig(cfg),
-    )
-    
-    // Run the server
-    server.Run(context.Background())
+	// Reads NETGEX_GRPC_ADDRESS and so on; a variable without the prefix, such
+	// as GRPC_ADDRESS, is read when the prefixed one is not set.
+	cfg, err := config.LoadFromEnv("NETGEX")
+	if err != nil {
+		log.Fatalf("Failed to load config: %v", err)
+	}
+
+	// The logger is not part of the configuration; it is an option.
+	srv := server.NewServer(
+		server.WithConfig(cfg), // first: it replaces the whole configuration
+		server.WithLogger(slog.Default()),
+	)
+
+	if err := srv.Run(context.Background()); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
 
-### Custom Configuration
+### In code
+
+Start from `config.NewConfig()`, which holds the defaults. A `config.Config`
+written as a literal has every field at its zero value: pprof, reflection, health
+checks and Swagger off, no addresses, a zero close timeout.
 
 ```go
-package main
+cfg := config.NewConfig()
+cfg.CloseTimeout = 15 * time.Second
+cfg.GRPCAddress = ":50051"
+cfg.PprofEnabled = false
 
-import (
-    "context"
-    "log/slog"
-    "os"
-    "time"
-    "github.com/legrch/netgex"
-    "github.com/legrch/netgex/config"
-)
-
-func main() {
-    // Create custom configuration
-    cfg := &config.Config{
-        Logger:            slog.Default(),
-        CloseTimeout:      15 * time.Second,
-        GRPCAddress:       ":9090",
-        HTTPAddress:       ":8080",
-        MetricsAddress:    ":9091",
-        PprofAddress:      ":6060",
-        SwaggerDir:        "./api",
-        SwaggerBasePath:   "/",
-        ReflectionEnabled: true,
-        HealthCheckEnabled: true,
-        AppName:           "MyService",
-        AppVersion:        "1.0.0",
-        JSONUseProtoNames: true,
-        JSONEmitUnpopulated: true,
-        JSONUseEnumNumbers: true,
-        JSONAllowPartial: true,
-        JSONMultiline: true,
-        JSONIndent: "  ",
-    }
-    
-    // Create server with config
-    server := server.NewServer(
-        server.WithConfig(cfg),
-    )
-    
-    // Run the server
-    server.Run(context.Background())
-}
+srv := server.NewServer(server.WithConfig(cfg))
 ```
+
+`server.WithConfig` replaces the configuration, including what options such as
+`server.WithGRPCAddress` set before it. Pass it first.
 
 ## Environment Variables
 
-The configuration system supports the following environment variables:
+These are the variables of `config.Config` itself. Where `<PREFIX>` is the prefix
+given to `config.LoadFromEnv`, each is read as `<PREFIX>_NAME`, then as `NAME`.
 
-| Variable                     | Description                          | Default     |
-|------------------------------|--------------------------------------|-------------|
-| `<PREFIX>_CLOSE_TIMEOUT`     | Timeout for graceful shutdown        | `10s`       |
-| `<PREFIX>_APP_NAME`          | Application name                     | `Service`   |
-| `<PREFIX>_APP_VERSION`       | Application version                  | `dev`       |
-| `<PREFIX>_GRPC_ADDRESS`      | gRPC server address                  | `:9090`     |
-| `<PREFIX>_HTTP_ADDRESS`      | HTTP/REST gateway address            | `:8080`     |
-| `<PREFIX>_METRICS_ADDRESS`   | Metrics server address               | `:9091`     |
-| `<PREFIX>_PPROF_ADDRESS`     | Pprof debug server address           | `:6060`     |
-| `<PREFIX>_SWAGGER_DIR`       | Directory containing swagger files   | `./api`     |
-| `<PREFIX>_SWAGGER_BASE_PATH` | Base path for swagger UI             | `/`         |
-| `<PREFIX>_REFLECTION_ENABLED`| Enable gRPC reflection              | `true`      |
-| `<PREFIX>_HEALTH_CHECK_ENABLED` | Enable health checks            | `true`      |
-| `<PREFIX>_JSON_USE_PROTO_NAMES` | Use protobuf field names in JSON  | `true`      |
-| `<PREFIX>_JSON_EMIT_UNPOPULATED` | Include unpopulated fields in JSON | `true`   |
-| `<PREFIX>_JSON_USE_ENUM_NUMBERS` | Use enum numbers instead of names | `true`     |
-| `<PREFIX>_JSON_ALLOW_PARTIAL` | Allow partial JSON messages         | `true`      |
-| `<PREFIX>_JSON_MULTILINE`    | Format JSON with multiple lines      | `true`      |
-| `<PREFIX>_JSON_INDENT`       | JSON indentation string              | `  ` (2 spaces) |
+| Variable                   | Description                                          | Default       |
+|----------------------------|------------------------------------------------------|---------------|
+| `LOG_LEVEL`                | Log level: `debug`, `info`, `warn`, `error`          | `info`        |
+| `CLOSE_TIMEOUT`            | Drain period of each server on shutdown              | `10s`         |
+| `GRPC_ADDRESS`             | gRPC server address                                  | `:9090`       |
+| `HTTP_ADDRESS`             | HTTP/REST gateway address                            | `:8080`       |
+| `METRICS_ADDRESS`          | Metrics server address                               | `:9091`       |
+| `PPROF_ENABLED`            | Run the pprof server                                 | `true`        |
+| `PPROF_ADDRESS`            | pprof server address                                 | `:6060`       |
+| `HTTP_READ_TIMEOUT`        | Gateway: whole request, headers and body             | `30s`         |
+| `HTTP_READ_HEADER_TIMEOUT` | Gateway: request headers                             | `5s`          |
+| `HTTP_WRITE_TIMEOUT`       | Gateway: whole response; `0` keeps streams alive     | `0s`          |
+| `HTTP_IDLE_TIMEOUT`        | Gateway: idle keep-alive connection                  | `120s`        |
+| `REFLECTION_ENABLED`       | Enable gRPC reflection                               | `true`        |
+| `HEALTH_CHECK_ENABLED`     | Enable the gRPC health service                       | `true`        |
+| `GRPC_RECOVERY_DISABLED`   | Let a panic in a gRPC call end the process           | `false`       |
+| `GRPC_REQUEST_LOGGING`     | Log one line per gRPC call                           | `false`       |
+| `SPLASH_DISABLED`          | Do not print the startup banner                      | `false`       |
+| `SWAGGER_ENABLED`          | Enable the Swagger UI                                | `true`        |
+| `SWAGGER_DIR`              | Directory containing swagger files                   | `./api`       |
+| `SWAGGER_BASE_PATH`        | Base path for the Swagger UI                         | `/`           |
+| `SERVICE_NAME`             | Service name used by telemetry                       | `netgex`      |
+| `SERVICE_VERSION`          | Service version used by telemetry                    | `0.0.0`       |
+| `ENVIRONMENT`              | Deployment environment used by telemetry             | `development` |
 
-Where `<PREFIX>` is the prefix you specify when calling `config.LoadFromEnv()`.
+The `Telemetry` field groups the tracing, metrics, logging, profiling and
+OpenTelemetry settings (`TRACING_*`, `METRICS_*`, `LOGGING_*`, `PROFILING_*`,
+`OTEL_*`). See `config.go` for every variable and [docs/telemetry.md](../docs/telemetry.md)
+for what they do.
 
 ## CORS Configuration
 
@@ -128,15 +110,10 @@ server.WithGatewayCORS(cors.Options{
 })
 ```
 
+A zero `cors.Options{}` allows every origin.
+
 ## JSON Configuration
 
-To customize JSON marshaling:
-
-```
-NETGEX_JSON_USE_PROTO_NAMES=true
-NETGEX_JSON_EMIT_UNPOPULATED=false
-NETGEX_JSON_USE_ENUM_NUMBERS=false
-NETGEX_JSON_ALLOW_PARTIAL=true
-NETGEX_JSON_MULTILINE=true
-NETGEX_JSON_INDENT="  "
-``` 
+The gateway's JSON marshaling is not part of `config.Config`. Pass
+`runtime.WithMarshalerOption` to `server.WithGatewayMuxOptions`; the main README
+shows an example.
