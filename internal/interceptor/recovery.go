@@ -11,34 +11,44 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/legrch/netgex/internal/rpcmethod"
 )
 
 // Recovery turns a panic into codes.Internal. gRPC runs handlers on goroutines
 // of its own, so without this one panicking call ends the whole process.
 type Recovery struct {
-	logger *slog.Logger
-	panics *prometheus.CounterVec
+	logger  *slog.Logger
+	panics  *prometheus.CounterVec
+	onPanic func(ctx context.Context, method string, p any)
+	// served is what the panic counter may be labeled with: a panic in a call to
+	// any other method counts as Unknown
+	served rpcmethod.Set
 }
 
-// NewRecovery creates a Recovery and registers its panic counter.
-func NewRecovery(logger *slog.Logger, registry prometheus.Registerer) *Recovery {
+// NewRecovery creates a Recovery and registers its panic counter. When onPanic
+// is not nil, it is called with every panic recovered, after it has been logged
+// and before the caller gets its answer.
+func NewRecovery(
+	logger *slog.Logger, registry prometheus.Registerer, onPanic func(ctx context.Context, method string, p any),
+) *Recovery {
 	panics := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "netgex_grpc_panics_total",
 		Help: "Panics recovered while serving gRPC calls.",
 	}, []string{"method"})
 	registry.MustRegister(panics)
 
-	return &Recovery{logger: logger, panics: panics}
+	return &Recovery{logger: logger, panics: panics, onPanic: onPanic}
 }
 
 // Expect creates the counter of every method at zero, so that a first panic
-// shows up as an increase.
+// shows up as an increase, and makes those methods the only ones the counter
+// is labeled with.
 func (r *Recovery) Expect(services map[string]grpc.ServiceInfo) {
-	for service, info := range services {
-		for _, method := range info.Methods {
-			r.panics.WithLabelValues("/" + service + "/" + method.Name)
-		}
+	for _, method := range r.served.Add(services) {
+		r.panics.WithLabelValues(method)
 	}
+	r.panics.WithLabelValues(rpcmethod.Unknown)
 }
 
 // Unary returns the interceptor for unary calls.
@@ -65,21 +75,29 @@ func (r *Recovery) Stream() grpc.StreamServerInterceptor {
 	}
 }
 
-// recovered records a panic. Its value and stack go to the log only; the caller
-// gets a fixed message.
+// recovered records a panic. Its value and stack go to the log and to the
+// application's own handler only; the caller gets a fixed message.
+//
+// This function runs inside a deferred recover, so it must not panic itself: it
+// would take the process down with the very call it was meant to save. The
+// counter is therefore labeled from the set of served methods and never with
+// the name of the call, which may hold bytes a label cannot.
 func (r *Recovery) recovered(ctx context.Context, method string, p any) error {
-	r.panics.WithLabelValues(method).Inc()
+	r.panics.WithLabelValues(r.served.Label(method)).Inc()
 	stack := string(debug.Stack())
 	writeSafely(func() {
-		r.logger.ErrorContext(ctx, "panic in handler", "method", method, "panic", fmt.Sprint(p), "stack", stack)
+		r.logger.ErrorContext(ctx, "panic in interceptor or handler", "method", method, "panic", fmt.Sprint(p), "stack", stack)
 	})
+	if r.onPanic != nil {
+		writeSafely(func() { r.onPanic(ctx, method, p) })
+	}
 
 	return status.Error(codes.Internal, "internal error")
 }
 
-// writeSafely runs a log call on the goroutine of a call, where a panic in the
-// application's log handler would otherwise end the process. The record is
-// dropped without a word: writing about it to another output would bring that
+// writeSafely runs a log call, or the application's panic handler, on the
+// goroutine of a call, where a panic in either would otherwise end the process.
+// The record is dropped without a word: writing about it to another output would bring that
 // output's failures into the call, and a write to a closed standard error ends
 // the process.
 func writeSafely(write func()) {

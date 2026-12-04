@@ -229,6 +229,20 @@ func TestConfigShortcuts(t *testing.T) {
 			},
 		},
 		{
+			name:   "WithRequestLogging on",
+			option: WithRequestLogging(true),
+			validate: func(t *testing.T, s *Server) {
+				assert.True(t, s.cfg.RequestLogging)
+			},
+		},
+		{
+			name:   "WithRequestLogging off",
+			option: func(s *Server) { s.cfg.RequestLogging = true; WithRequestLogging(false)(s) },
+			validate: func(t *testing.T, s *Server) {
+				assert.False(t, s.cfg.RequestLogging)
+			},
+		},
+		{
 			name:   "WithSwaggerDir",
 			option: WithSwaggerDir("/custom/swagger"),
 			validate: func(t *testing.T, s *Server) {

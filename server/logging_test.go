@@ -38,7 +38,7 @@ func TestServer_RequestLogging(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			logs := &logBuffer{}
-			r := start(t, WithLogger(logs.logger()), WithRequestLogging(), WithServices(calls{tt.handle}))
+			r := start(t, WithLogger(logs.logger()), WithRequestLogging(true), WithServices(calls{tt.handle}))
 			conn := dial(t, r.grpcAddress)
 
 			_ = callUnary(t, conn)

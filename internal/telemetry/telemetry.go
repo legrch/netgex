@@ -8,8 +8,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/grpc"
 
 	"github.com/legrch/netgex/config"
+	"github.com/legrch/netgex/internal/rpcmethod"
 )
 
 // Service represents the telemetry service which handles tracing, metrics, logging, and profiling
@@ -29,6 +31,9 @@ type Service struct {
 	profiler interface{ Stop() error }
 	// otelProvider is the unified OpenTelemetry provider if enabled
 	otelProvider interface{ Shutdown(context.Context) error }
+	// served is what call metrics may be labeled with; any other method is
+	// recorded as rpcmethod.Unknown
+	served rpcmethod.Set
 }
 
 // NewService creates a new telemetry service
@@ -39,6 +44,12 @@ func NewService(logger *slog.Logger, config *config.Config, registry prometheus.
 		registry: registry,
 		traces:   noop.NewTracerProvider(),
 	}
+}
+
+// Expect tells the service which methods the gRPC server serves. Call metrics
+// carry the name of a method only for these.
+func (s *Service) Expect(services map[string]grpc.ServiceInfo) {
+	s.served.Add(services)
 }
 
 // PreRun sets up telemetry before the server starts

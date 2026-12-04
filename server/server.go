@@ -68,6 +68,7 @@ type Server struct {
 	gwCORSOptions                cors.Options
 	telemetryEnabled             bool
 	healthServer                 *health.Server
+	panicHandler                 func(ctx context.Context, method string, p any)
 }
 
 // NewServer creates a new Server with the given options
@@ -200,9 +201,13 @@ func (s *Server) buildProcesses() ([]Process, *health.Server) {
 	var outerUnary []grpc.UnaryServerInterceptor
 	var outerStream []grpc.StreamServerInterceptor
 
+	// registered hooks learn which methods the gRPC server serves
+	var registered []func(map[string]grpc.ServiceInfo)
+
 	// Initialize telemetry if enabled
 	if s.telemetryEnabled {
 		telemetryService := telemetry.NewService(s.logger, s.cfg, registry)
+		registered = append(registered, telemetryService.Expect)
 		processes = append(processes, telemetryService)
 		unary = append(unary, telemetryService.GetUnaryInterceptors()...)
 		stream = append(stream, telemetryService.GetStreamInterceptors()...)
@@ -217,10 +222,9 @@ func (s *Server) buildProcesses() ([]Process, *health.Server) {
 	// Recovery goes at both ends of the chain: next to the handler, so that
 	// everything around it sees an ordinary Internal error, and outermost, for a
 	// panic in an interceptor
-	var registered func(map[string]grpc.ServiceInfo)
 	if !s.cfg.RecoveryDisabled {
-		recovery := interceptor.NewRecovery(s.logger, registry)
-		registered = recovery.Expect
+		recovery := interceptor.NewRecovery(s.logger, registry, s.panicHandler)
+		registered = append(registered, recovery.Expect)
 		unary = append(unary, recovery.Unary())
 		stream = append(stream, recovery.Stream())
 		outerUnary = append(outerUnary, recovery.Unary())
@@ -250,7 +254,11 @@ func (s *Server) buildProcesses() ([]Process, *health.Server) {
 		grpcserver.WithReflection(s.cfg.ReflectionEnabled),
 		grpcserver.WithHealthCheck(s.cfg.HealthCheckEnabled),
 		grpcserver.WithHealthServer(healthServer),
-		grpcserver.WithRegisteredHook(registered),
+		grpcserver.WithRegisteredHook(func(services map[string]grpc.ServiceInfo) {
+			for _, hook := range registered {
+				hook(services)
+			}
+		}),
 		grpcserver.WithOptions(serverOptions...),
 	)
 

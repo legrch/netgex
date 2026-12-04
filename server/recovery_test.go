@@ -128,7 +128,7 @@ func TestServer_RecoversFromPanics(t *testing.T) {
 	_, metrics := get(t, r.metricsURL+"/metrics")
 	assert.Contains(t, metrics, `netgex_grpc_panics_total{method="`+unaryMethod+`"} 2`)
 	assert.Contains(t, metrics, `netgex_grpc_panics_total{method="`+streamMethod+`"} 1`)
-	for _, want := range []string{`msg="panic in handler"`, "method=" + unaryMethod, `panic="secret detail"`, "stack="} {
+	for _, want := range []string{`msg="panic in interceptor or handler"`, "method=" + unaryMethod, `panic="secret detail"`, "stack="} {
 		assert.Contains(t, logs.String(), want)
 	}
 	require.NoError(t, r.stop(t))
@@ -150,6 +150,109 @@ func TestServer_RecoversFromPanicsInInterceptors(t *testing.T) {
 			require.NoError(t, r.stop(t))
 		})
 	}
+}
+
+// The same holds for stream interceptors, which the unary test above does not
+// reach.
+func TestServer_RecoversFromPanicsInStreamInterceptors(t *testing.T) {
+	boom := func(any, grpc.ServerStream, *grpc.StreamServerInfo, grpc.StreamHandler) error { panic("boom") }
+	ok := calls{func() error { return nil }}
+
+	for name, option := range map[string]Option{
+		"interceptor list": WithGRPCStreamInterceptors(boom),
+		"server option":    WithGRPCServerOptions(grpc.ChainStreamInterceptor(boom)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := start(t, WithServices(ok), WithGRPCStreamInterceptors(), option)
+			assertRecovered(t, callStream(t, dial(t, r.grpcAddress)))
+			require.NoError(t, r.stop(t))
+		})
+	}
+}
+
+// outcome is what an interceptor around the handler saw of one call.
+type outcome struct {
+	panicked any
+	err      error
+}
+
+// An interceptor of the application's own, placed between the two recoveries,
+// sees the Internal error of a handler's panic and never the panic itself. That
+// is what makes a recovery or reporting interceptor of the application blind to
+// handler panics, and the reason WithPanicHandler exists.
+func TestServer_InterceptorsAroundTheHandlerSeeAnError(t *testing.T) {
+	seen := make(chan outcome, 2)
+	unary := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (resp any, err error) {
+		defer func() { seen <- outcome{panicked: recover(), err: err} }()
+		return next(ctx, req)
+	}
+	stream := func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, next grpc.StreamHandler) (err error) {
+		defer func() { seen <- outcome{panicked: recover(), err: err} }()
+		return next(srv, ss)
+	}
+	r := start(t, WithServices(calls{func() error { panic("boom") }}),
+		WithGRPCUnaryInterceptors(unary), WithGRPCStreamInterceptors(stream))
+	conn := dial(t, r.grpcAddress)
+
+	for name, call := range map[string]func(*testing.T, *grpc.ClientConn) error{"unary": callUnary, "stream": callStream} {
+		assertRecovered(t, call(t, conn))
+		got := receive(t, seen)
+		assert.Nil(t, got.panicked, name+": the interceptor saw the panic")
+		assertRecovered(t, got.err)
+	}
+	require.NoError(t, r.stop(t))
+}
+
+// panics collects what a WithPanicHandler function is called with.
+type panics struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (p *panics) handle(_ context.Context, method string, value any) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls = append(p.calls, method+": "+value.(string))
+}
+
+func (p *panics) got() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.calls...)
+}
+
+// The panic handler runs once for every panic, whether it came from a unary or
+// a streaming call, before the caller gets its answer.
+func TestServer_PanicHandlerIsCalledOncePerPanic(t *testing.T) {
+	p := &panics{}
+	r := start(t, WithPanicHandler(p.handle), WithServices(calls{func() error { panic("boom") }}))
+	conn := dial(t, r.grpcAddress)
+
+	assertRecovered(t, callUnary(t, conn))
+	assert.Equal(t, []string{unaryMethod + ": boom"}, p.got())
+
+	assertRecovered(t, callStream(t, conn))
+	assert.Equal(t, []string{unaryMethod + ": boom", streamMethod + ": boom"}, p.got())
+	require.NoError(t, r.stop(t))
+}
+
+// A panic in an interceptor reaches the handler once too, and a handler that
+// itself panics costs the call nothing.
+func TestServer_PanicHandlerCoversInterceptorsAndSurvivesItself(t *testing.T) {
+	boom := func(context.Context, any, *grpc.UnaryServerInfo, grpc.UnaryHandler) (any, error) {
+		panic("in interceptor")
+	}
+	called := make(chan string, 4)
+	r := start(t, WithServices(calls{func() error { return nil }}), WithGRPCUnaryInterceptors(boom),
+		WithPanicHandler(func(_ context.Context, method string, _ any) {
+			called <- method
+			panic("the panic handler failed")
+		}))
+
+	assertRecovered(t, callUnary(t, dial(t, r.grpcAddress)))
+	assert.Equal(t, unaryMethod, receive(t, called))
+	require.NoError(t, r.stop(t))
+	assert.Empty(t, called, "called more than once")
 }
 
 func TestServer_RecoveryCanBeDisabled(t *testing.T) {
@@ -175,7 +278,7 @@ func TestServer_RecoveryCanBeDisabled(t *testing.T) {
 type panickingLog struct{ slog.Handler }
 
 func (h panickingLog) Handle(ctx context.Context, record slog.Record) error {
-	if record.Message == "rpc" || record.Message == "panic in handler" {
+	if record.Message == "rpc" || record.Message == "panic in interceptor or handler" {
 		panic("the log handler failed")
 	}
 	return h.Handler.Handle(ctx, record)
@@ -194,7 +297,7 @@ func TestServer_SurvivesAPanickingLogHandler(t *testing.T) {
 	})
 
 	t.Run("request record", func(t *testing.T) {
-		r := start(t, WithLogger(logger), WithRequestLogging(), WithServices(calls{func() error { return nil }}))
+		r := start(t, WithLogger(logger), WithRequestLogging(true), WithServices(calls{func() error { return nil }}))
 		conn := dial(t, r.grpcAddress)
 		require.NoError(t, callUnary(t, conn))
 		require.ErrorIs(t, callStream(t, conn), io.EOF, "the stream ends cleanly")

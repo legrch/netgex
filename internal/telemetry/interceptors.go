@@ -175,8 +175,9 @@ func (s *Service) MetricsUnaryInterceptor() grpc.UnaryServerInterceptor {
 			statusCode = status.Code(err).String()
 		}
 
-		grpcRequestsTotal.WithLabelValues(info.FullMethod, statusCode).Inc()
-		grpcRequestDuration.WithLabelValues(info.FullMethod).Observe(duration)
+		method := s.served.Label(info.FullMethod)
+		grpcRequestsTotal.WithLabelValues(method, statusCode).Inc()
+		grpcRequestDuration.WithLabelValues(method).Observe(duration)
 
 		return resp, err
 	}
@@ -221,8 +222,9 @@ func (s *Service) MetricsStreamInterceptor() grpc.StreamServerInterceptor {
 			statusCode = status.Code(err).String()
 		}
 
-		grpcStreamRequestsTotal.WithLabelValues(info.FullMethod, statusCode).Inc()
-		grpcStreamDuration.WithLabelValues(info.FullMethod).Observe(duration)
+		method := s.served.Label(info.FullMethod)
+		grpcStreamRequestsTotal.WithLabelValues(method, statusCode).Inc()
+		grpcStreamDuration.WithLabelValues(method).Observe(duration)
 
 		return err
 	}

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"log/slog"
 	"slices"
 	"time"
@@ -24,7 +25,9 @@ func WithLogger(logger *slog.Logger) Option {
 	}
 }
 
-// WithConfig sets the configuration for the Server
+// WithConfig sets the configuration for the Server. It replaces the whole
+// configuration, including everything an option such as WithGRPCAddress or
+// WithRecovery has set before it, so pass it first, ahead of the switches.
 func WithConfig(config *config.Config) Option {
 	return func(s *Server) {
 		s.cfg = config
@@ -125,7 +128,10 @@ func WithAdditionalGatewayMuxOptions(options ...runtime.ServeMuxOption) Option {
 	}
 }
 
-// WithGatewayCORS enables CORS with the specified options for the gateway
+// WithGatewayCORS enables CORS with the specified options for the gateway.
+//
+// Without this option the gateway sends no CORS headers at all. With it, a zero
+// cors.Options{} allows every origin: set AllowedOrigins to restrict them.
 func WithGatewayCORS(options cors.Options) Option {
 	return func(s *Server) {
 		s.gwCORSEnabled = true
@@ -211,15 +217,38 @@ func WithHealthCheck(enabled bool) Option {
 // codes.Internal. Alert on that counter, because the process no longer restarts
 // on such a bug, and keep secrets and personal data out of panic values. The one
 // exception is a grpc.UnaryInterceptor or grpc.StreamInterceptor passed as a
-// server option, which gRPC runs outside every chain. Turn recovery off to let a
+// server option, which gRPC runs outside every chain. Goroutines a handler
+// starts, and the decoding of requests and encoding of responses, are outside
+// recovery too: a panic there still ends the process. Turn recovery off to let a
 // panic end the process.
+//
+// The recovery sits next to the handler, so an interceptor of your own, such as
+// a recovery or error-reporting one, sees the Internal error it returns and
+// never the panic. Use WithPanicHandler to report panics, or turn recovery off
+// to get the flow of earlier versions back.
 func WithRecovery(enabled bool) Option {
 	return func(s *Server) {
 		s.cfg.RecoveryDisabled = !enabled
 	}
 }
 
-// WithRequestLogging logs one line per gRPC call through the server's logger:
+// WithPanicHandler sets a function that the built-in recovery calls with every
+// panic it recovers, with the full method name and the panic value, after the
+// panic has been logged and counted and before the caller gets codes.Internal.
+// It is the place to report panics to an error tracker: an interceptor of your
+// own never sees them, because the recovery sits next to the handler.
+//
+// The function runs on the goroutine of the call, so keep it short. A panic in
+// it is dropped. It has no effect with WithRecovery(false). The panic value may
+// hold secrets or personal data; do not pass it on unfiltered.
+func WithPanicHandler(handler func(ctx context.Context, method string, p any)) Option {
+	return func(s *Server) {
+		s.panicHandler = handler
+	}
+}
+
+// WithRequestLogging enables or disables logging one line per gRPC call through
+// the server's logger:
 // "rpc" with the method, code and duration, at error level for Internal,
 // Unknown, DataLoss and Unavailable. Messages and metadata are never logged. The
 // line reports what the handler chain returned: a call gRPC refuses before it,
@@ -227,9 +256,9 @@ func WithRecovery(enabled bool) Option {
 // failure to send the response afterwards does not show. A
 // grpc.UnaryInterceptor or grpc.StreamInterceptor passed as a server option
 // runs outside it: a call that interceptor refuses is not logged.
-func WithRequestLogging() Option {
+func WithRequestLogging(enabled bool) Option {
 	return func(s *Server) {
-		s.cfg.RequestLogging = true
+		s.cfg.RequestLogging = enabled
 	}
 }
 
