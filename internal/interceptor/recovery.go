@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"os"
 	"runtime/debug"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -79,13 +78,13 @@ func (r *Recovery) recovered(ctx context.Context, method string, p any) error {
 }
 
 // writeSafely runs a log call on the goroutine of a call, where a panic in the
-// application's log handler would otherwise end the process. The record is lost,
-// which standard error reports.
+// application's log handler would otherwise end the process. The record is
+// dropped without a word: writing about it to another output would bring that
+// output's failures into the call, and a write to a closed standard error ends
+// the process.
 func writeSafely(write func()) {
 	defer func() {
-		if p := recover(); p != nil {
-			fmt.Fprintf(os.Stderr, "netgex: the log handler panicked: %v\n", p)
-		}
+		_ = recover()
 	}()
 	write()
 }
