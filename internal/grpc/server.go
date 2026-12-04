@@ -2,10 +2,14 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -13,7 +17,9 @@ import (
 	"google.golang.org/grpc/health"
 	healthGrpc "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/tap"
 
 	"github.com/legrch/netgex/service"
 )
@@ -42,6 +48,8 @@ type Server struct {
 	// finish at once, and no call may start in the meantime
 	refusing   chan struct{}
 	refuseOnce sync.Once
+	// running counts the calls whose handlers have started and not returned
+	running runningCalls
 }
 
 // NewServer creates a new gRPC server
@@ -148,15 +156,25 @@ func (s *Server) PreRun(_ context.Context) error {
 	// Prepare server options
 
 	// The refusal goes first, ahead of every chained interceptor
-	opts := make([]grpc.ServerOption, 0, len(s.serverOptions)+5)
+	opts := make([]grpc.ServerOption, 0, len(s.serverOptions)+7)
 	opts = append(opts, grpc.ChainUnaryInterceptor(s.refuseUnary), grpc.ChainStreamInterceptor(s.refuseStream))
 	// Before the caller's options, which may replace it
 	opts = append(opts, grpc.ConnectionTimeout(s.handshakeBudget()))
+	// Counts every call, whatever interceptors it passes
+	opts = append(opts, grpc.StatsHandler(&s.running))
 	opts = append(opts, s.serverOptions...)
 	opts = append(opts, grpc.ChainUnaryInterceptor(s.unaryInterceptors...), grpc.ChainStreamInterceptor(s.streamInterceptors...))
 
-	// Create gRPC server
-	srv := grpc.NewServer(opts...)
+	// A grpc.UnaryInterceptor or grpc.StreamInterceptor among the caller's
+	// options runs ahead of the chain above, so the refusal there can be walked
+	// around. The tap handler runs before any interceptor, but gRPC accepts only
+	// one, and the caller's wins.
+	srv, tapped := newServer(append(slices.Clone(opts), grpc.InTapHandle(s.refuseStart)))
+	if !tapped {
+		s.logger.Warn("the gRPC server options set a tap handler: calls that start after the drain period " +
+			"are refused by interceptors, which an interceptor passed as a single server option bypasses")
+		srv, _ = newServer(opts)
+	}
 
 	// Register health check service if enabled
 	if s.healthCheckEnabled {
@@ -185,6 +203,21 @@ func (s *Server) PreRun(_ context.Context) error {
 	s.server = srv
 
 	return nil
+}
+
+// newServer creates the gRPC server. It reports false, and creates nothing,
+// when the options set a tap handler twice, which gRPC treats as a panic.
+func newServer(opts []grpc.ServerOption) (srv *grpc.Server, ok bool) {
+	defer func() {
+		if p := recover(); p != nil {
+			if text, isText := p.(string); isText && strings.Contains(text, "tap handle") {
+				srv, ok = nil, false
+				return
+			}
+			panic(p)
+		}
+	}()
+	return grpc.NewServer(opts...), true
 }
 
 // Run starts the gRPC server
@@ -218,17 +251,25 @@ func (s *Server) handshakeBudget() time.Duration {
 	return max(s.closeTimeout, minConnectionTimeout)
 }
 
-// forceStopGrace bounds the wait for a forced stop, which cannot finish while
-// GracefulStop is waiting for a handler that ignores its context.
+// forceStopGrace is how long Shutdown waits, after the drain period, for a
+// forced stop to complete and for the calls it cut off to return. It is fixed.
+// A stop that has not completed by then is reported as an error rather than
+// waited for: it can wait for a handler that ignores its context, forever.
 const forceStopGrace = time.Second
+
+// ErrForcedStopIncomplete is wrapped by the error Shutdown returns when the
+// server could not be stopped by force: transports are still open, or calls are
+// still running.
+var ErrForcedStopIncomplete = errors.New("grpc: forced stop did not complete")
 
 // Shutdown stops the gRPC server, gracefully for as long as its close timeout
 // allows. It deliberately ignores the deadline of the context: what the servers
 // stopped before it have spent must not cut calls that are still being served.
 //
-// It returns nil only when the server has stopped. A forced stop that has not
-// finished within forceStopGrace is an error: connections and calls that were
-// admitted may still be open then.
+// It returns nil only when the server has stopped and no call is running. After
+// the drain period it forces the stop and waits up to forceStopGrace for it to
+// complete and for the handlers it cut off to return; a handler that ignores
+// its context does not, and then the error says how many calls are running.
 func (s *Server) Shutdown(_ context.Context) error {
 	s.logger.Info("shutting down gRPC server")
 
@@ -256,14 +297,75 @@ func (s *Server) Shutdown(_ context.Context) error {
 		close(forced)
 	}()
 
-	select {
-	case <-forced:
-	case <-time.After(forceStopGrace):
-		s.logger.Error("the gRPC server has not finished stopping, not waiting for it")
-		return fmt.Errorf("grpc: forced stop did not complete within %s", forceStopGrace)
-	}
+	deadline := time.NewTimer(forceStopGrace)
+	defer deadline.Stop()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
 
-	return nil
+	// A handler that respects its context returns once its transport is closed,
+	// so the stop is judged when both have happened or the grace is over
+	var returned bool
+	for {
+		select {
+		case <-forced:
+			returned = true
+			forced = nil
+		default:
+		}
+		if returned && s.running.count() == 0 {
+			return nil
+		}
+		select {
+		case <-deadline.C:
+			return s.incomplete(returned)
+		case <-tick.C:
+		}
+	}
+}
+
+// incomplete describes a forced stop that did not complete within forceStopGrace.
+func (s *Server) incomplete(stopReturned bool) error {
+	var what string
+	switch running := s.running.count(); {
+	case !stopReturned && running > 0:
+		what = fmt.Sprintf("transports not closed, %s still running", plural(running))
+	case !stopReturned:
+		what = "transports not closed"
+	default:
+		what = fmt.Sprintf("%s still running", plural(running))
+	}
+	s.logger.Error("the gRPC server has not finished stopping, not waiting for it", "state", what)
+	return fmt.Errorf("%w within %s: %s", ErrForcedStopIncomplete, forceStopGrace, what)
+}
+
+func plural(calls int64) string {
+	if calls == 1 {
+		return "1 call"
+	}
+	return fmt.Sprintf("%d calls", calls)
+}
+
+// runningCalls counts the calls that are being served. It is a stats handler
+// because that is the one hook every call passes, whatever interceptors the
+// application passed as server options, and the end of a call is reported when
+// its handler has returned.
+type runningCalls struct{ n atomic.Int64 }
+
+func (c *runningCalls) count() int64 { return c.n.Load() }
+
+func (*runningCalls) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context { return ctx }
+func (*runningCalls) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+func (*runningCalls) HandleConn(context.Context, stats.ConnStats) {}
+
+func (c *runningCalls) HandleRPC(_ context.Context, event stats.RPCStats) {
+	switch event.(type) {
+	case *stats.Begin:
+		c.n.Add(1)
+	case *stats.End:
+		c.n.Add(-1)
+	}
 }
 
 var errStopped = status.Error(codes.Unavailable, "server is shutting down")
@@ -282,6 +384,14 @@ func (s *Server) refused() bool {
 	default:
 		return false
 	}
+}
+
+// refuseStart refuses a call before gRPC has looked at its interceptors.
+func (s *Server) refuseStart(ctx context.Context, _ *tap.Info) (context.Context, error) {
+	if s.refused() {
+		return nil, errStopped
+	}
+	return ctx, nil
 }
 
 func (s *Server) refuseUnary(

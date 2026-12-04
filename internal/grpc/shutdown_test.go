@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,10 +15,48 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/tap"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
+
+// stallingCreds lets connections through until stall is set; from then on a
+// connection's handshake is held open, as a client that stays silent holds it. It
+// says so on started, which is the signal a test waits for instead of a pause.
+type stallingCreds struct {
+	credentials.TransportCredentials
+	stall   atomic.Bool
+	started chan struct{}
+}
+
+func newStallingCreds() *stallingCreds {
+	return &stallingCreds{TransportCredentials: insecure.NewCredentials(), started: make(chan struct{}, 8)}
+}
+
+func (c *stallingCreds) ServerHandshake(conn net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	if !c.stall.Load() {
+		return c.TransportCredentials.ServerHandshake(conn)
+	}
+	c.started <- struct{}{}
+	// Returns when the peer closes the connection or the handshake deadline passes
+	_, err := conn.Read(make([]byte, 1))
+	return nil, nil, err
+}
+
+// connEnds signals every connection the server has finished with.
+type connEnds chan struct{}
+
+func (connEnds) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context   { return ctx }
+func (connEnds) HandleRPC(context.Context, stats.RPCStats)                         {}
+func (connEnds) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context { return ctx }
+func (e connEnds) HandleConn(_ context.Context, event stats.ConnStats) {
+	if _, ended := event.(*stats.ConnEnd); ended {
+		e <- struct{}{}
+	}
+}
 
 // stubborn is a streaming handler that ignores its context.
 type stubborn struct{ entered, release, exited chan struct{} }
@@ -40,7 +79,7 @@ func (h stubborn) register(s *grpc.Server) {
 }
 
 // runStubborn serves a call that never ends and returns once it is running.
-func runStubborn(t *testing.T, closeTimeout time.Duration) (*Server, *grpc.ClientConn, stubborn) {
+func runStubborn(t *testing.T, closeTimeout time.Duration, opts ...Option) (*Server, *grpc.ClientConn, stubborn) {
 	t.Helper()
 	h := stubborn{entered: make(chan struct{}), release: make(chan struct{}), exited: make(chan struct{})}
 	t.Cleanup(func() { close(h.release) })
@@ -50,7 +89,7 @@ func runStubborn(t *testing.T, closeTimeout time.Duration) (*Server, *grpc.Clien
 	address := l.Addr().String()
 	require.NoError(t, l.Close())
 
-	s := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), closeTimeout, address)
+	s := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), closeTimeout, address, opts...)
 	require.NoError(t, s.PreRun(context.Background()))
 	h.register(s.server)
 	go func() { _ = s.Run(context.Background()) }()
@@ -101,21 +140,35 @@ func TestServer_ShutdownKeepsItsOwnDrainPeriod(t *testing.T) {
 }
 
 // With the client gone, GracefulStop waits for the handler while holding the
-// lock a forced stop needs. Shutdown must not return before the server has
-// stopped, so it reports that it could not.
+// lock a forced stop needs. The handler ignores its context, so it is still
+// running when Shutdown gives up, and Shutdown says so. It does, every time.
 func TestServer_ShutdownReportsAStopThatDidNotComplete(t *testing.T) {
-	s, conn, h := runStubborn(t, 500*time.Millisecond)
+	ends := make(connEnds, 4)
+	s, conn, h := runStubborn(t, 500*time.Millisecond, WithOptions(grpc.StatsHandler(ends)))
 	require.NoError(t, conn.Close())
-	time.Sleep(100 * time.Millisecond)
+	receive(t, ends)
 
 	err := shutdownWithin(t, 5*time.Second, func() error { return s.Shutdown(context.Background()) })
 
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "forced stop did not complete")
+	require.ErrorIs(t, err, ErrForcedStopIncomplete)
+	assert.Contains(t, err.Error(), "1 call still running")
 	select {
 	case <-h.exited:
 		t.Fatal("the handler had finished: this was not a stop that left a call running")
 	default:
+	}
+}
+
+// receive waits for a signal, failing the test instead of hanging it.
+func receive[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatal("the awaited signal did not arrive")
+		var zero T
+		return zero
 	}
 }
 
@@ -187,8 +240,9 @@ func TestServer_NoCallRunsAfterShutdown(t *testing.T) {
 
 			// The silent connection below holds the stop up until its handshake
 			// times out, which this test does not let happen
+			creds := newStallingCreds()
 			s := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), 300*time.Millisecond, address,
-				WithConnectionTimeout(time.Minute))
+				WithConnectionTimeout(time.Minute), WithOptions(grpc.Creds(creds)))
 			require.NoError(t, s.PreRun(context.Background()))
 			h.register(s.server)
 			go func() { _ = s.Run(context.Background()) }()
@@ -203,13 +257,15 @@ func TestServer_NoCallRunsAfterShutdown(t *testing.T) {
 			}
 			require.NoError(t, do())
 
+			creds.stall.Store(true)
 			silent, err := net.Dial("tcp", address)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = silent.Close() })
-			time.Sleep(100 * time.Millisecond)
+			receive(t, creds.started)
 
 			err = shutdownWithin(t, 5*time.Second, func() error { return s.Shutdown(context.Background()) })
-			require.Error(t, err, "the stop did not complete, and Shutdown said so")
+			require.ErrorIs(t, err, ErrForcedStopIncomplete, "the stop did not complete, and Shutdown said so")
+			assert.Contains(t, err.Error(), "transports not closed")
 
 			assert.Equal(t, codes.Unavailable, status.Code(do()))
 			assert.Len(t, h.runs, 1, "a call ran after Shutdown returned")
@@ -304,8 +360,10 @@ func TestServer_ConnectionTimeoutBoundsTheStop(t *testing.T) {
 	address := l.Addr().String()
 	require.NoError(t, l.Close())
 
+	creds := newStallingCreds()
+	creds.stall.Store(true)
 	s := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), 300*time.Millisecond, address,
-		WithConnectionTimeout(600*time.Millisecond))
+		WithConnectionTimeout(600*time.Millisecond), WithOptions(grpc.Creds(creds)))
 	require.NoError(t, s.PreRun(context.Background()))
 	go func() { _ = s.Run(context.Background()) }()
 
@@ -315,7 +373,7 @@ func TestServer_ConnectionTimeoutBoundsTheStop(t *testing.T) {
 		return err == nil
 	}, 5*time.Second, 10*time.Millisecond)
 	t.Cleanup(func() { _ = silent.Close() })
-	time.Sleep(100 * time.Millisecond)
+	receive(t, creds.started)
 
 	require.NoError(t, shutdownWithin(t, 5*time.Second, func() error { return s.Shutdown(context.Background()) }))
 }
@@ -326,4 +384,130 @@ func TestServer_HandshakeBudget(t *testing.T) {
 	assert.Equal(t, 10*time.Second, NewServer(logger, 10*time.Second, "").handshakeBudget())
 	assert.Equal(t, minConnectionTimeout, NewServer(logger, time.Second, "").handshakeBudget())
 	assert.Equal(t, 3*time.Second, NewServer(logger, time.Second, "", WithConnectionTimeout(3*time.Second)).handshakeBudget())
+}
+
+// runCounted serves the counted service and returns a client for it.
+func runCounted(t *testing.T, opts ...Option) (*Server, *grpc.ClientConn, counted) {
+	t.Helper()
+	h := counted{runs: make(chan struct{}, 10)}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := l.Addr().String()
+	require.NoError(t, l.Close())
+
+	s := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), time.Second, address, opts...)
+	require.NoError(t, s.PreRun(context.Background()))
+	h.register(s.server)
+	go func() { _ = s.Run(context.Background()) }()
+
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	return s, conn, h
+}
+
+func invoke(conn *grpc.ClientConn) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return conn.Invoke(ctx, "/netgex.test.Counted/Do", &emptypb.Empty{}, &emptypb.Empty{}, grpc.WaitForReady(true))
+}
+
+func watch(conn *grpc.ClientConn) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, "/netgex.test.Counted/Watch",
+		grpc.WaitForReady(true))
+	if err != nil {
+		return err
+	}
+	if err := stream.CloseSend(); err != nil {
+		return err
+	}
+	if err := stream.RecvMsg(&emptypb.Empty{}); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
+}
+
+// An interceptor passed as a single server option runs ahead of the chain, and
+// can answer a call itself, from a cache say. It must not get round the refusal
+// of calls once the drain period is over.
+func TestServer_SingularInterceptorsDoNotBypassTheRefusal(t *testing.T) {
+	cached := func(_ context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+		return &emptypb.Empty{}, nil
+	}
+	passing := func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, _ grpc.StreamHandler) error {
+		return nil // answers without the handler
+	}
+	s, conn, _ := runCounted(t, WithOptions(grpc.UnaryInterceptor(cached), grpc.StreamInterceptor(passing)))
+
+	require.NoError(t, invoke(conn), "the interceptor answers before the refusal")
+	require.NoError(t, watch(conn))
+
+	s.refuse()
+
+	assert.Equal(t, codes.Unavailable, status.Code(invoke(conn)), "unary call got past the refusal")
+	assert.Equal(t, codes.Unavailable, status.Code(watch(conn)), "stream got past the refusal")
+}
+
+// A tap handler of the application's own replaces the one that enforces the
+// refusal, since gRPC accepts one. The server still starts, and refuses through
+// the interceptor chain.
+func TestServer_ApplicationTapHandlerIsKept(t *testing.T) {
+	var taps atomic.Int64
+	s, conn, _ := runCounted(t, WithOptions(grpc.InTapHandle(func(ctx context.Context, _ *tap.Info) (context.Context, error) {
+		taps.Add(1)
+		return ctx, nil
+	})))
+
+	require.NoError(t, invoke(conn))
+	assert.Positive(t, taps.Load(), "the application's tap handler did not run")
+
+	s.refuse()
+	assert.Equal(t, codes.Unavailable, status.Code(invoke(conn)))
+}
+
+// polite is a streaming handler that returns as soon as its call is cancelled.
+type polite struct{ entered chan struct{} }
+
+func (h polite) register(s *grpc.Server) {
+	s.RegisterService(&grpc.ServiceDesc{
+		ServiceName: "netgex.test.Polite",
+		HandlerType: (*any)(nil),
+		Streams: []grpc.StreamDesc{{
+			StreamName:    "Wait",
+			ServerStreams: true,
+			Handler: func(_ any, ss grpc.ServerStream) error {
+				close(h.entered)
+				<-ss.Context().Done()
+				return nil
+			},
+		}},
+	}, h)
+}
+
+// A call that respects its context ends when the forced stop closes its
+// transport. That is a stop that completed, not an error.
+func TestServer_ShutdownCutsCallsThatRespectTheirContext(t *testing.T) {
+	h := polite{entered: make(chan struct{})}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := l.Addr().String()
+	require.NoError(t, l.Close())
+
+	s := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), 300*time.Millisecond, address)
+	require.NoError(t, s.PreRun(context.Background()))
+	h.register(s.server)
+	go func() { _ = s.Run(context.Background()) }()
+
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	_, err = conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, "/netgex.test.Polite/Wait", grpc.WaitForReady(true))
+	require.NoError(t, err)
+	receive(t, h.entered)
+
+	require.NoError(t, shutdownWithin(t, 5*time.Second, func() error { return s.Shutdown(context.Background()) }))
 }
