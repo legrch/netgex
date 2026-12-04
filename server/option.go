@@ -264,6 +264,16 @@ func WithRequestLogging(enabled bool) Option {
 	}
 }
 
+// WithCallSpans enables or disables the span that the server records for every
+// gRPC call when tracing is on, health checks included. It is on by default.
+// Turn it off to keep the tracing provider, and the spans of your own code, while
+// something else records the calls, such as otelgrpc.
+func WithCallSpans(enabled bool) Option {
+	return func(s *Server) {
+		s.cfg.CallSpansDisabled = !enabled
+	}
+}
+
 // WithHealthServer enables health checks served by the given health service,
 // which netgex registers, so the application can set statuses on it. When the
 // server starts to stop, netgex calls its Shutdown method: every status turns

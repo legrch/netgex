@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -53,8 +54,22 @@ func (s *Service) Expect(services map[string]grpc.ServiceInfo) {
 }
 
 // PreRun sets up telemetry before the server starts
-func (s *Service) PreRun(ctx context.Context) error {
+func (s *Service) PreRun(ctx context.Context) (err error) {
 	s.logger.Info("initializing telemetry services")
+
+	// A failure part-way leaves the providers that did start running, with no
+	// one to stop them: the server returns without calling Shutdown on a process
+	// whose preparation failed
+	defer func() {
+		if err == nil {
+			return
+		}
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.config.CloseTimeout)
+		defer cancel()
+		if shutdownErr := s.Shutdown(cleanup); shutdownErr != nil {
+			err = errors.Join(err, shutdownErr)
+		}
+	}()
 
 	// Initialize logging first for better diagnostics
 	if err := s.setupLogging(ctx); err != nil {

@@ -46,11 +46,15 @@ func (s *Service) GetStreamInterceptors() []grpc.StreamServerInterceptor {
 	return interceptors
 }
 
-// tracesCalls reports whether this server records spans for its calls. When
+// tracesCalls reports whether this server records spans for its calls, unless
+// the application turned that off. When
 // OpenTelemetry is enabled, its settings replace the tracing ones: its traces
 // switch decides, and the legacy tracing flag does not matter. Turning its
 // traces off leaves the server without a trace exporter.
 func (s *Service) tracesCalls() bool {
+	if s.config.CallSpansDisabled {
+		return false
+	}
 	cfg := s.config.Telemetry
 	if cfg.OTEL.Enabled {
 		return cfg.OTEL.TracesEnabled

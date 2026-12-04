@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -60,4 +61,25 @@ func TestServer_CallMetrics(t *testing.T) {
 	assert.Contains(t, body, `netgex_grpc_requests_total{method="`+unaryMethod+`",status="success"} 1`)
 	assert.Contains(t, body, `netgex_grpc_request_duration_seconds_count{method="`+unaryMethod+`"} 1`)
 	require.NoError(t, r.stop(t))
+}
+
+// WithCallSpans(false) stops the span of every call but leaves the provider up,
+// so the spans the application starts itself still reach the collector.
+func TestServer_CallSpansCanBeSwitchedOff(t *testing.T) {
+	previous := otel.GetTracerProvider()
+	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+
+	c := &collector{}
+	endpoint := httptest.NewServer(c)
+	t.Cleanup(endpoint.Close)
+
+	r := start(t, WithTelemetry(), WithOTEL(strings.TrimPrefix(endpoint.URL, "http://"), true), WithCallSpans(false),
+		WithServices(calls{func() error { return nil }}))
+	require.NoError(t, callUnary(t, dial(t, r.grpcAddress)))
+	_, own := otel.Tracer("application").Start(context.Background(), "span-of-the-application")
+	own.End()
+	require.NoError(t, r.stop(t)) // flushes the spans
+
+	assert.True(t, c.saw("span-of-the-application"), "the provider is not running")
+	assert.False(t, c.saw(unaryMethod), "the call produced a span")
 }
