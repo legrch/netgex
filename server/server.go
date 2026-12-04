@@ -181,7 +181,7 @@ func (s *Server) Run(ctx context.Context) error {
 		healthServer.Shutdown()
 	}
 	cancelRun()
-	err = s.shutdown(processes, err)
+	err = s.shutdown(ctx, processes, err)
 
 	s.logger.Info("application stopped")
 	return err
@@ -290,14 +290,19 @@ func (s *Server) buildProcesses() ([]Process, *health.Server) {
 
 // shutdown stops the processes in reverse order and returns cause, or else the
 // first shutdown error.
-func (s *Server) shutdown(processes []Process, cause error) error {
-	// Create shutdown context
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), s.cfg.CloseTimeout)
-	defer cancel()
-
+//
+// Every process gets a context of its own, with a fresh CloseTimeout and the
+// values of ctx. The servers that drain first spend a good part of a shared
+// budget, and the gRPC server keeps a drain period of its own besides: whatever
+// stopped last, such as the telemetry service that has to flush its spans and
+// metrics, would receive a context that had already expired.
+func (s *Server) shutdown(ctx context.Context, processes []Process, cause error) error {
 	// Shutdown all processes in reverse order
 	for i := len(processes) - 1; i >= 0; i-- {
-		if err := processes[i].Shutdown(shutdownCtx); err != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.CloseTimeout)
+		err := processes[i].Shutdown(shutdownCtx)
+		cancel()
+		if err != nil {
 			s.logger.Error("shutdown error", "error", err)
 			if cause == nil {
 				cause = err
