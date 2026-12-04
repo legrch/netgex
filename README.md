@@ -283,16 +283,19 @@ context of its own that allows `CLOSE_TIMEOUT`, so a slow drain does not leave i
 an expired one. Give the platform's kill timeout room for twice `CLOSE_TIMEOUT`
 plus the same again for each slow process.
 
-The gRPC server returns nil from its shutdown only once it has stopped and no
-call is running. After the drain period it forces the stop and waits a fixed one
-second for it, and for the handlers it cut off to return. When a handler that
-ignores its context is still running, or the transports are not closed, `Run`
-returns an error such as `grpc: forced stop did not complete within 1s: 1 call
-still running`, and the process should end. Errors from several shutdowns are
-joined, so `errors.Is` finds each. gRPC waits for pending handshakes before it
-closes anything, so a new connection gets `CLOSE_TIMEOUT`, and at least five
-seconds, to finish its handshake; gRPC's own default is two minutes. Pass
-`grpc.ConnectionTimeout` among the gRPC server options to change it.
+The gRPC server returns nil from its shutdown only once it has stopped and every
+handler has returned: it is created with `grpc.WaitForHandlers(true)`. After the
+drain period it forces the stop and waits a fixed one second for it. When a handler
+that ignores its context is still running, or a connection is stuck in its
+handshake, `Run` returns an error that wraps `server.ErrForcedStopIncomplete`
+(`stop still in progress after 1s; a handler may still be running`), and the
+process should end. With two or more failures `Run` returns them joined, so
+`errors.Is` finds each; one failure is returned as it is. A `Process` can have
+`Shutdown` called without `Run` when a later process fails to prepare. gRPC waits
+for pending handshakes before it closes anything, so a new connection gets
+`CLOSE_TIMEOUT`, and at least five seconds, to finish its handshake; gRPC's own
+default is two minutes. Pass `grpc.ConnectionTimeout` among the gRPC server
+options to change it.
 
 The metrics server serves the default Prometheus registry, where applications
 register their collectors, together with netgex's own per-server metrics.
@@ -311,6 +314,15 @@ them before it is reachable from outside:
   netgex does, registers its handlers on `http.DefaultServeMux`, so any other
   server of your program that serves that mux still exposes them.
 - gRPC reflection and the Swagger UI are on by default too.
+- Panic recovery and the refusal of calls during shutdown are interceptors and a
+  tap handler, and gRPC lets a single `grpc.UnaryInterceptor` or
+  `grpc.StreamInterceptor` server option run ahead of both. Such an interceptor
+  sits outside the outer recovery, so a panic in it still ends the process. The
+  refusal is a tap handler, which runs before every interceptor; but if you pass a
+  `grpc.InTapHandle` of your own, gRPC accepts only one, the refusal falls back to
+  the interceptor chain, and a single interceptor of yours can then do its work
+  before it is refused. Use `WithGRPCUnaryInterceptors` and the
+  `WithAdditional…` options, and leave the tap handler to netgex, where you can.
 
 Bind the diagnostic servers to loopback, or to a private interface, unless a
 network policy keeps them away from untrusted clients:

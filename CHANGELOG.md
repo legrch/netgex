@@ -82,31 +82,41 @@ defaults behave differently.
   values of the context given to `Run`, but not its deadline.
 - The metrics and pprof servers stop last, so a running profile no longer delays
   the application's servers.
-- The gRPC server no longer waits for a handler that ignores its context once its
-  drain period is over. From that moment new calls are refused with
-  `codes.Unavailable`, also on a connection that is still open, and also when
-  the application passed a `grpc.UnaryInterceptor` or `grpc.StreamInterceptor`
+- The gRPC server does not wait for a handler that ignores its context longer
+  than one second past its drain period. From that moment new calls are refused
+  with `codes.Unavailable`, also on a connection that is still open, and also
+  when the application passed a `grpc.UnaryInterceptor` or `grpc.StreamInterceptor`
   server option: the refusal sits in a tap handler, which runs ahead of every
   interceptor. gRPC accepts one tap handler, so with a `grpc.InTapHandle` of your
-  own the refusal falls back to the interceptor chain, which a single
-  interceptor can bypass, and the server logs a warning.
-- **A forced gRPC stop that does not complete is an error.** Shutdown, and so
-  `Run`, no longer returns nil while the server could not be stopped by force:
-  connections may still be open, or calls still running in a handler that
-  ignores its context. It returns an error that says which, for example
-  `grpc: forced stop did not complete within 1s: 1 call still running`. After
-  the drain period it waits a fixed second, not configurable, for
-  the forced stop and for the handlers it cut off to return; a handler that
-  respects its context returns within it and is not an error. The process should
+  own the refusal falls back to the interceptor chain, and the server logs a
+  warning. Two limits remain, and they are not bugs of the refusal: an interceptor
+  passed as a single `grpc.UnaryInterceptor` or `grpc.StreamInterceptor` option
+  runs outside the outer recovery, and with a tap handler of your own such an
+  interceptor can still do work before the refusal reaches it.
+- **A forced gRPC stop that does not complete is an error.** The server is created
+  with `grpc.WaitForHandlers(true)`, so a stop returns only when every connection
+  is closed and every handler has returned. Shutdown, and so `Run`, no longer
+  returns nil while that is not so. After the drain period it forces the stop and
+  waits a fixed second, not configurable; a handler that respects its context
+  returns within it and is not an error. A handler that ignores its context, or a
+  connection stuck in its handshake, makes Shutdown return an error that wraps
+  `server.ErrForcedStopIncomplete`: `grpc: forced stop did not complete: stop
+  still in progress after 1s; a handler may still be running`. The process should
   end after this error. The handshake timeout of new connections follows
   `CLOSE_TIMEOUT` (at least five seconds, where gRPC's default is two minutes),
   because gRPC waits for pending handshakes before it closes anything; a
   `grpc.ConnectionTimeout` among `WithGRPCServerOptions` replaces it.
-- **`Run` returns every failure, not the first.** Errors of the processes and of
-  every shutdown are joined with `errors.Join`, so `errors.Is` finds each of them:
-  a gateway that ran out of time to drain no longer hides an incomplete gRPC stop.
-  When a process fails to prepare, the processes prepared before it are stopped
-  again, and the telemetry service stops the providers it had started.
+- **`Run` returns every failure, not the first.** When two or more things fail,
+  the errors are joined with `errors.Join`, so `errors.Is` finds each of them: a
+  process that failed while another was stopping, the cause that began the
+  shutdown, and every shutdown error, such as a gateway that ran out of time to
+  drain next to an incomplete gRPC stop. A single failure is returned as it is,
+  not wrapped in a join. The telemetry service joins its own shutdown errors the
+  same way. When a process fails to prepare, the error is logged first, and the
+  processes prepared before it are stopped again: `Shutdown` is called on a
+  process that was prepared and never ran, so a `Process` must cope with that.
+  The telemetry service stops the providers it had started and puts the global
+  OpenTelemetry providers and propagators back as it found them.
 - **Every process stops with a context of its own that allows `CLOSE_TIMEOUT`,
   instead of one shared by all.** After a slow drain the telemetry service, and
   the processes from `WithProcesses`, used to receive an expired context, and the
