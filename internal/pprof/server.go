@@ -2,6 +2,7 @@ package pprof
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -47,7 +48,8 @@ func (p *Server) Run(_ context.Context) error {
 func (p *Server) Shutdown(ctx context.Context) error {
 	p.logger.Info("shutting down pprof server")
 	if err := p.server.Shutdown(ctx); err != nil {
-		return fmt.Errorf("pprof server shutdown error: %w", err)
+		// A running CPU profile or trace outlives any deadline; close it.
+		return fmt.Errorf("pprof server shutdown error: %w", errors.Join(err, p.server.Close()))
 	}
 	return nil
 }

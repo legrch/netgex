@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -235,7 +236,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	defer cancel()
 
 	if err := s.server.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("gateway server shutdown error: %w", err)
+		// The drain ran out of time: cut the remaining connections rather
+		// than leave them to outlive the server.
+		return fmt.Errorf("gateway server shutdown error: %w", errors.Join(err, s.server.Close()))
 	}
 
 	return nil

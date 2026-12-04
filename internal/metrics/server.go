@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -60,7 +61,7 @@ func (m *Server) Shutdown(ctx context.Context) error {
 	defer cancel()
 
 	if err := m.server.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("metrics server shutdown error: %w", err)
+		return fmt.Errorf("metrics server shutdown error: %w", errors.Join(err, m.server.Close()))
 	}
 
 	return nil
