@@ -14,6 +14,7 @@ import (
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/legrch/netgex/internal/gateway"
+	"github.com/legrch/netgex/internal/interceptor"
 	"github.com/legrch/netgex/internal/metrics"
 	"github.com/legrch/netgex/internal/pprof"
 	"github.com/prometheus/client_golang/prometheus"
@@ -185,6 +186,10 @@ func (s *Server) buildProcesses() []Process {
 	unary := slices.Clone(s.grpcUnaryServerInterceptors)
 	stream := slices.Clone(s.grpcStreamServerInterceptors)
 	registry := prometheus.NewRegistry()
+	// Interceptors in outerUnary and outerStream run before any the caller
+	// passed as a server option
+	var outerUnary []grpc.UnaryServerInterceptor
+	var outerStream []grpc.StreamServerInterceptor
 
 	// Initialize telemetry if enabled
 	if s.telemetryEnabled {
@@ -193,6 +198,22 @@ func (s *Server) buildProcesses() []Process {
 		unary = append(unary, telemetryService.GetUnaryInterceptors()...)
 		stream = append(stream, telemetryService.GetStreamInterceptors()...)
 	}
+
+	// Recovery goes at both ends of the chain: next to the handler, so that
+	// everything around it sees an ordinary Internal error, and outermost, for a
+	// panic in an interceptor
+	if !s.cfg.RecoveryDisabled {
+		recovery := interceptor.NewRecovery(s.logger, registry)
+		unary = append(unary, recovery.Unary())
+		stream = append(stream, recovery.Stream())
+		outerUnary = append(outerUnary, recovery.Unary())
+		outerStream = append(outerStream, recovery.Stream())
+	}
+
+	serverOptions := append([]grpc.ServerOption{
+		grpc.ChainUnaryInterceptor(outerUnary...),
+		grpc.ChainStreamInterceptor(outerStream...),
+	}, s.grpcServerOptions...)
 
 	// Create gRPC server
 	grpcServer := grpcserver.NewServer(
@@ -204,7 +225,7 @@ func (s *Server) buildProcesses() []Process {
 		grpcserver.WithStreamInterceptors(stream...),
 		grpcserver.WithReflection(s.cfg.ReflectionEnabled),
 		grpcserver.WithHealthCheck(s.cfg.HealthCheckEnabled),
-		grpcserver.WithOptions(s.grpcServerOptions...),
+		grpcserver.WithOptions(serverOptions...),
 	)
 
 	gatewayServer := gateway.NewServer(

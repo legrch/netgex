@@ -151,6 +151,18 @@ func WithHealthCheck(enabled bool) Option {
 	}
 }
 
+// WithRecovery enables or disables panic recovery for gRPC calls. It is on by
+// default and wraps the interceptors and handlers whatever the other options
+// install: a panic is logged with its stack, counted in
+// netgex_grpc_panics_total and answered with codes.Internal. Alert on that
+// counter, because the process no longer restarts on such a bug. Turn it off to
+// let a panic end the process.
+func WithRecovery(enabled bool) Option {
+	return func(s *Server) {
+		s.cfg.RecoveryDisabled = !enabled
+	}
+}
+
 // WithSwaggerDir sets the directory containing swagger files
 func WithSwaggerDir(dir string) Option {
 	return func(s *Server) {

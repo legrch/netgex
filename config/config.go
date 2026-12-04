@@ -46,6 +46,11 @@ type Config struct {
 	ReflectionEnabled  bool `envconfig:"REFLECTION_ENABLED" default:"true"`
 	HealthCheckEnabled bool `envconfig:"HEALTH_CHECK_ENABLED" default:"true"`
 
+	// RecoveryDisabled lets a panic in a gRPC call end the process. By default
+	// it is recovered, logged, counted and answered with codes.Internal. The
+	// field is a negative so that a Config built by hand keeps the protection.
+	RecoveryDisabled bool `envconfig:"GRPC_RECOVERY_DISABLED" default:"false"`
+
 	// Swagger configuration
 	SwaggerEnabled  bool   `envconfig:"SWAGGER_ENABLED" default:"true"`
 	SwaggerDir      string `envconfig:"SWAGGER_DIR" default:"./api"`
