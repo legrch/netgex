@@ -35,6 +35,9 @@ type Server struct {
 	healthCheckEnabled bool
 	healthServer       *health.Server
 	onRegistered       func(map[string]grpc.ServiceInfo)
+	// connectionTimeout bounds how long a new connection may take to finish its
+	// handshake; zero means the default, see PreRun
+	connectionTimeout time.Duration
 	// refusing is closed once the drain period is over: a forced stop may not
 	// finish at once, and no call may start in the meantime
 	refusing   chan struct{}
@@ -115,6 +118,23 @@ func WithHealthServer(healthServer *health.Server) Option {
 	}
 }
 
+// minConnectionTimeout is the shortest handshake budget a server gets by
+// default, however short its close timeout is.
+const minConnectionTimeout = 5 * time.Second
+
+// WithConnectionTimeout sets how long a new connection may take to finish its
+// handshake. By default it is the close timeout, but not less than five seconds.
+//
+// The bound matters for shutdown: gRPC waits for pending handshakes before it
+// closes anything, even when it is told to stop at once, and its own default
+// for that wait is 120 seconds. A grpc.ConnectionTimeout passed among the
+// gRPC server options takes precedence.
+func WithConnectionTimeout(timeout time.Duration) Option {
+	return func(s *Server) {
+		s.connectionTimeout = timeout
+	}
+}
+
 // WithRegisteredHook sets a function PreRun calls with every service it has
 // registered
 func WithRegisteredHook(hook func(map[string]grpc.ServiceInfo)) Option {
@@ -128,8 +148,10 @@ func (s *Server) PreRun(_ context.Context) error {
 	// Prepare server options
 
 	// The refusal goes first, ahead of every chained interceptor
-	opts := make([]grpc.ServerOption, 0, len(s.serverOptions)+4)
+	opts := make([]grpc.ServerOption, 0, len(s.serverOptions)+5)
 	opts = append(opts, grpc.ChainUnaryInterceptor(s.refuseUnary), grpc.ChainStreamInterceptor(s.refuseStream))
+	// Before the caller's options, which may replace it
+	opts = append(opts, grpc.ConnectionTimeout(s.handshakeBudget()))
 	opts = append(opts, s.serverOptions...)
 	opts = append(opts, grpc.ChainUnaryInterceptor(s.unaryInterceptors...), grpc.ChainStreamInterceptor(s.streamInterceptors...))
 
@@ -173,6 +195,12 @@ func (s *Server) Run(_ context.Context) error {
 		return fmt.Errorf("failed to listen: %w", err)
 	}
 
+	// Whoever registered a service on the server after PreRun is counted in as
+	// well. The hooks are idempotent.
+	if s.onRegistered != nil {
+		s.onRegistered(s.server.GetServiceInfo())
+	}
+
 	// Start server
 	s.logger.Info("starting gRPC server", "address", s.address)
 	if err := s.server.Serve(lis); err != nil {
@@ -182,6 +210,14 @@ func (s *Server) Run(_ context.Context) error {
 	return nil
 }
 
+// handshakeBudget is the connection timeout of the server.
+func (s *Server) handshakeBudget() time.Duration {
+	if s.connectionTimeout > 0 {
+		return s.connectionTimeout
+	}
+	return max(s.closeTimeout, minConnectionTimeout)
+}
+
 // forceStopGrace bounds the wait for a forced stop, which cannot finish while
 // GracefulStop is waiting for a handler that ignores its context.
 const forceStopGrace = time.Second
@@ -189,6 +225,10 @@ const forceStopGrace = time.Second
 // Shutdown stops the gRPC server, gracefully for as long as its close timeout
 // allows. It deliberately ignores the deadline of the context: what the servers
 // stopped before it have spent must not cut calls that are still being served.
+//
+// It returns nil only when the server has stopped. A forced stop that has not
+// finished within forceStopGrace is an error: connections and calls that were
+// admitted may still be open then.
 func (s *Server) Shutdown(_ context.Context) error {
 	s.logger.Info("shutting down gRPC server")
 
@@ -219,7 +259,8 @@ func (s *Server) Shutdown(_ context.Context) error {
 	select {
 	case <-forced:
 	case <-time.After(forceStopGrace):
-		s.logger.Warn("the gRPC server has not finished stopping, not waiting for it")
+		s.logger.Error("the gRPC server has not finished stopping, not waiting for it")
+		return fmt.Errorf("grpc: forced stop did not complete within %s", forceStopGrace)
 	}
 
 	return nil

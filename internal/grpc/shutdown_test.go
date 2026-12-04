@@ -20,7 +20,7 @@ import (
 )
 
 // stubborn is a streaming handler that ignores its context.
-type stubborn struct{ entered, release chan struct{} }
+type stubborn struct{ entered, release, exited chan struct{} }
 
 func (h stubborn) register(s *grpc.Server) {
 	s.RegisterService(&grpc.ServiceDesc{
@@ -30,6 +30,7 @@ func (h stubborn) register(s *grpc.Server) {
 			StreamName:    "Hang",
 			ServerStreams: true,
 			Handler: func(any, grpc.ServerStream) error {
+				defer close(h.exited)
 				close(h.entered)
 				<-h.release
 				return nil
@@ -39,9 +40,9 @@ func (h stubborn) register(s *grpc.Server) {
 }
 
 // runStubborn serves a call that never ends and returns once it is running.
-func runStubborn(t *testing.T, closeTimeout time.Duration) (*Server, *grpc.ClientConn) {
+func runStubborn(t *testing.T, closeTimeout time.Duration) (*Server, *grpc.ClientConn, stubborn) {
 	t.Helper()
-	h := stubborn{entered: make(chan struct{}), release: make(chan struct{})}
+	h := stubborn{entered: make(chan struct{}), release: make(chan struct{}), exited: make(chan struct{})}
 	t.Cleanup(func() { close(h.release) })
 
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -68,38 +69,54 @@ func runStubborn(t *testing.T, closeTimeout time.Duration) (*Server, *grpc.Clien
 	case <-time.After(5 * time.Second):
 		t.Fatal("the call did not reach the handler")
 	}
-	return s, conn
+	return s, conn, h
 }
 
-func assertReturns(t *testing.T, within time.Duration, shutdown func() error) {
+// shutdownWithin returns what Shutdown returned, and fails if it takes longer
+// than the given time.
+func shutdownWithin(t *testing.T, within time.Duration, shutdown func() error) error {
 	t.Helper()
 	done := make(chan error, 1)
 	go func() { done <- shutdown() }()
 	select {
 	case err := <-done:
-		assert.NoError(t, err)
+		return err
 	case <-time.After(within):
 		t.Fatal("Shutdown did not return")
+		return nil
 	}
 }
 
 func TestServer_ShutdownKeepsItsOwnDrainPeriod(t *testing.T) {
-	s, _ := runStubborn(t, 500*time.Millisecond)
+	s, _, _ := runStubborn(t, 500*time.Millisecond)
 	expired, cancel := context.WithCancel(context.Background())
 	cancel()
 
+	// Whether the forced stop completes depends on which of two waiters gRPC wakes
+	// first once the connection is closed, so the result is not asserted here:
+	// it is the subject of the tests below.
 	began := time.Now()
-	assertReturns(t, 5*time.Second, func() error { return s.Shutdown(expired) })
+	_ = shutdownWithin(t, 5*time.Second, func() error { return s.Shutdown(expired) })
 	assert.GreaterOrEqual(t, time.Since(began), 500*time.Millisecond, "the drain period was cut short")
 }
 
 // With the client gone, GracefulStop waits for the handler while holding the
-// lock a forced stop needs.
-func TestServer_ShutdownLeavesAStubbornHandlerBehind(t *testing.T) {
-	s, conn := runStubborn(t, 500*time.Millisecond)
+// lock a forced stop needs. Shutdown must not return before the server has
+// stopped, so it reports that it could not.
+func TestServer_ShutdownReportsAStopThatDidNotComplete(t *testing.T) {
+	s, conn, h := runStubborn(t, 500*time.Millisecond)
 	require.NoError(t, conn.Close())
 	time.Sleep(100 * time.Millisecond)
-	assertReturns(t, 5*time.Second, func() error { return s.Shutdown(context.Background()) })
+
+	err := shutdownWithin(t, 5*time.Second, func() error { return s.Shutdown(context.Background()) })
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "forced stop did not complete")
+	select {
+	case <-h.exited:
+		t.Fatal("the handler had finished: this was not a stop that left a call running")
+	default:
+	}
 }
 
 // counted is a unary method and a streaming method that count how often they run.
@@ -168,7 +185,10 @@ func TestServer_NoCallRunsAfterShutdown(t *testing.T) {
 			address := l.Addr().String()
 			require.NoError(t, l.Close())
 
-			s := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), 300*time.Millisecond, address)
+			// The silent connection below holds the stop up until its handshake
+			// times out, which this test does not let happen
+			s := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), 300*time.Millisecond, address,
+				WithConnectionTimeout(time.Minute))
 			require.NoError(t, s.PreRun(context.Background()))
 			h.register(s.server)
 			go func() { _ = s.Run(context.Background()) }()
@@ -188,7 +208,8 @@ func TestServer_NoCallRunsAfterShutdown(t *testing.T) {
 			t.Cleanup(func() { _ = silent.Close() })
 			time.Sleep(100 * time.Millisecond)
 
-			assertReturns(t, 5*time.Second, func() error { return s.Shutdown(context.Background()) })
+			err = shutdownWithin(t, 5*time.Second, func() error { return s.Shutdown(context.Background()) })
+			require.Error(t, err, "the stop did not complete, and Shutdown said so")
 
 			assert.Equal(t, codes.Unavailable, status.Code(do()))
 			assert.Len(t, h.runs, 1, "a call ran after Shutdown returned")
@@ -238,4 +259,71 @@ func TestServer_RefusalCoversUnaryAndStreams(t *testing.T) {
 	err = s.refuseStream(nil, nil, nil, func(any, grpc.ServerStream) error { runs++; return nil })
 	assert.Equal(t, codes.Unavailable, status.Code(err))
 	assert.Equal(t, 2, runs, "a refused call reached its handler")
+}
+
+// A service registered on the gRPC server after PreRun, which the registered
+// hook has not seen, is reported before the server starts to serve.
+func TestServer_RunReportsLateRegisteredServices(t *testing.T) {
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	hook := func(services map[string]grpc.ServiceInfo) {
+		mu.Lock()
+		defer mu.Unlock()
+		for name := range services {
+			seen[name] = true
+		}
+	}
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := l.Addr().String()
+	require.NoError(t, l.Close())
+
+	s := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), time.Second, address, WithRegisteredHook(hook))
+	require.NoError(t, s.PreRun(context.Background()))
+	mu.Lock()
+	assert.False(t, seen["netgex.test.Counted"])
+	mu.Unlock()
+
+	counted{runs: make(chan struct{}, 1)}.register(s.server)
+	go func() { _ = s.Run(context.Background()) }()
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+
+	assert.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return seen["netgex.test.Counted"]
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// A connection that never finishes its handshake must not hold the stop up for
+// gRPC's default two minutes: its handshake times out, and the stop completes.
+func TestServer_ConnectionTimeoutBoundsTheStop(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := l.Addr().String()
+	require.NoError(t, l.Close())
+
+	s := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), 300*time.Millisecond, address,
+		WithConnectionTimeout(600*time.Millisecond))
+	require.NoError(t, s.PreRun(context.Background()))
+	go func() { _ = s.Run(context.Background()) }()
+
+	var silent net.Conn
+	require.Eventually(t, func() bool {
+		silent, err = net.Dial("tcp", address)
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond)
+	t.Cleanup(func() { _ = silent.Close() })
+	time.Sleep(100 * time.Millisecond)
+
+	require.NoError(t, shutdownWithin(t, 5*time.Second, func() error { return s.Shutdown(context.Background()) }))
+}
+
+func TestServer_HandshakeBudget(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	assert.Equal(t, 10*time.Second, NewServer(logger, 10*time.Second, "").handshakeBudget())
+	assert.Equal(t, minConnectionTimeout, NewServer(logger, time.Second, "").handshakeBudget())
+	assert.Equal(t, 3*time.Second, NewServer(logger, time.Second, "", WithConnectionTimeout(3*time.Second)).handshakeBudget())
 }
