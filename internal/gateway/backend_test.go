@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"context"
+	"io"
+	"log/slog"
 	"net/http"
 	"sync"
 	"testing"
@@ -59,4 +61,23 @@ func TestServer_BackendContextOutlivesTheDrain(t *testing.T) {
 	assert.Equal(t, http.StatusOK, receive(t, status))
 	assert.Eventually(t, func() bool { return backend.Err() != nil }, time.Second, 10*time.Millisecond,
 		"backend context must end once the drain is over")
+}
+
+// slowRegistrar takes until its context ends to register.
+type slowRegistrar struct{ hangRegistrar }
+
+func (slowRegistrar) RegisterHTTP(ctx context.Context, _ *runtime.ServeMux, _ string, _ []grpc.DialOption) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestServer_CancelStopsRegistration(t *testing.T) {
+	s := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), time.Second, "127.0.0.1:1", "127.0.0.1:0",
+		WithServices(slowRegistrar{}))
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- s.Run(ctx) }()
+
+	cancel()
+	assert.ErrorIs(t, receive(t, result), context.Canceled)
 }

@@ -199,12 +199,16 @@ func (s *Server) Run(ctx context.Context) error {
 	backendCtx, closeBackends := context.WithCancel(context.WithoutCancel(ctx))
 	context.AfterFunc(s.drained, closeBackends)
 
+	// While the handlers are being registered, ctx still cancels the work
+	detach := context.AfterFunc(ctx, closeBackends)
+
 	// Register all service handlers
 	for _, registrar := range s.registrars {
 		if err := registrar.RegisterHTTP(backendCtx, gwmux, s.grpcAddress, opts); err != nil {
 			return fmt.Errorf("failed to register gateway: %w", err)
 		}
 	}
+	detach()
 
 	// Create root HTTP mux
 	mux := http.NewServeMux()
