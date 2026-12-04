@@ -46,11 +46,19 @@ func NewServer(logger *slog.Logger, address string, closeTimeout time.Duration, 
 	}
 }
 
-// Mount serves the same metrics on an additional path.
+// Mount serves the same metrics on an additional path. A path the server cannot
+// route next to DefaultPath is logged and ignored.
 func (m *Server) Mount(path string) {
-	if path != "" && path != DefaultPath {
-		m.mux.Handle(path, m.handler)
+	if path == "" || path == DefaultPath {
+		return
 	}
+	// ServeMux panics on an invalid or conflicting pattern
+	defer func() {
+		if p := recover(); p != nil {
+			m.logger.Warn("ignoring the metrics path", "path", path, "reason", fmt.Sprint(p))
+		}
+	}()
+	m.mux.Handle(path, m.handler)
 }
 
 func newHandler(logger *slog.Logger, extra []prometheus.Gatherer) http.Handler {

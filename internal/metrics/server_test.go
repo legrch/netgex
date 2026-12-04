@@ -48,16 +48,18 @@ func scrape(t *testing.T, s *Server, path string) (code int, body string) {
 	return rec.Code, rec.Body.String()
 }
 
-func counter(registry prometheus.Registerer, name, help string) {
+func counter(t *testing.T, registry prometheus.Registerer, name, help string) {
+	t.Helper()
 	c := prometheus.NewCounter(prometheus.CounterOpts{Name: name, Help: help})
 	registry.MustRegister(c)
+	t.Cleanup(func() { registry.Unregister(c) })
 	c.Inc()
 }
 
 func TestServer_ServesDefaultAndOwnRegistry(t *testing.T) {
-	counter(prometheus.DefaultRegisterer, "app_default_total", "application metric")
+	counter(t, prometheus.DefaultRegisterer, "app_default_total", "application metric")
 	own := prometheus.NewRegistry()
-	counter(own, "server_own_total", "server metric")
+	counter(t, own, "server_own_total", "server metric")
 
 	s := NewServer(slog.New(slog.NewJSONHandler(io.Discard, nil)), ":9091", time.Second, own)
 	s.Mount("/custom")
@@ -73,10 +75,10 @@ func TestServer_ServesDefaultAndOwnRegistry(t *testing.T) {
 }
 
 func TestServer_ClashingMetricDoesNotFailTheScrape(t *testing.T) {
-	counter(prometheus.DefaultRegisterer, "clash_total", "help from the application")
+	counter(t, prometheus.DefaultRegisterer, "clash_total", "help from the application")
 	own := prometheus.NewRegistry()
-	counter(own, "clash_total", "help from the server")
-	counter(own, "healthy_total", "server metric")
+	counter(t, own, "clash_total", "help from the server")
+	counter(t, own, "healthy_total", "server metric")
 
 	var logs strings.Builder
 	s := NewServer(slog.New(slog.NewTextHandler(&logs, nil)), ":9091", time.Second, own)
@@ -98,4 +100,16 @@ func TestServer_Shutdown(t *testing.T) {
 
 	// Assert
 	assert.NoError(t, err)
+}
+
+func TestServer_MountIgnoresAPathItCannotRoute(t *testing.T) {
+	for _, path := range []string{"GET /{segment}", "no-slash", "/{broken"} {
+		var logs strings.Builder
+		s := NewServer(slog.New(slog.NewTextHandler(&logs, nil)), ":9091", time.Second)
+
+		assert.NotPanics(t, func() { s.Mount(path) }, path)
+		assert.Contains(t, logs.String(), "ignoring the metrics path", path)
+		code, _ := scrape(t, s, DefaultPath)
+		assert.Equal(t, http.StatusOK, code, path)
+	}
 }
