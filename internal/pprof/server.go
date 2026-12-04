@@ -33,16 +33,33 @@ func NewServer(logger *slog.Logger, address string) *Server {
 
 // handler routes what net/http/pprof serves on the default mux: the index, which
 // also serves the named profiles such as heap and goroutine, and the four
-// handlers with a route of their own. Like there, only GET is routed, which the
-// mux also answers for HEAD, and any other method gets 405.
+// handlers with a route of their own. Like there, only GET and HEAD are served,
+// and any other method gets 405.
+//
+// The routes are plain patterns, with the method checked here, rather than
+// "GET /path" patterns: GODEBUG=httpmuxgo121=1 turns the mux back into the one
+// from before Go 1.22, which has no methods in patterns and would never match
+// them.
 func handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /debug/pprof/", pprof.Index)
-	mux.HandleFunc("GET /debug/pprof/cmdline", pprof.Cmdline)
-	mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
-	mux.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
-	mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
+	mux.Handle("/debug/pprof/", getOnly(pprof.Index))
+	mux.Handle("/debug/pprof/cmdline", getOnly(pprof.Cmdline))
+	mux.Handle("/debug/pprof/profile", getOnly(pprof.Profile))
+	mux.Handle("/debug/pprof/symbol", getOnly(pprof.Symbol))
+	mux.Handle("/debug/pprof/trace", getOnly(pprof.Trace))
 	return mux
+}
+
+// getOnly refuses every method but GET and HEAD with 405.
+func getOnly(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			return
+		}
+		next(w, r)
+	})
 }
 
 // PreRun prepares the pprof server

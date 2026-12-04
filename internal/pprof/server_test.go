@@ -6,7 +6,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -177,4 +179,61 @@ func TestServer_RoutesOnlyGET(t *testing.T) {
 			assert.Equal(t, want, got, method+" "+path)
 		}
 	}
+}
+
+// checkRouting asserts how handler answers each method, without a listener.
+func checkRouting(t *testing.T) {
+	t.Helper()
+	h := handler()
+	for _, path := range []string{"/debug/pprof/", "/debug/pprof/heap", "/debug/pprof/cmdline", "/debug/pprof/symbol"} {
+		for method, want := range map[string]int{
+			http.MethodGet:     http.StatusOK,
+			http.MethodHead:    http.StatusOK,
+			http.MethodPost:    http.StatusMethodNotAllowed,
+			http.MethodDelete:  http.StatusMethodNotAllowed,
+			http.MethodOptions: http.StatusMethodNotAllowed,
+		} {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(method, path, http.NoBody))
+			assert.Equal(t, want, rec.Code, method+" "+path)
+		}
+	}
+	// A route that does not exist stays a 404, whatever the method
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody))
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+}
+
+// godebugEnv names the variable with which the test below tells its child which
+// mux to expect.
+const godebugEnv = "NETGEX_PPROF_EXPECT_GO121_MUX"
+
+// muxIs121 reports whether the mux of this process is the one from before Go
+// 1.22: it does not understand the method in a pattern.
+func muxIs121() bool {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /probe", func(http.ResponseWriter, *http.Request) {})
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/probe", http.NoBody))
+	return rec.Code != http.StatusOK
+}
+
+func TestHandler_Routing(t *testing.T) {
+	if want := os.Getenv(godebugEnv); want != "" {
+		require.Equal(t, want == "1", muxIs121(), "the mux is not the one this run is meant to test")
+	}
+	checkRouting(t)
+}
+
+// The mux reads GODEBUG=httpmuxgo121 once, when the process starts, so the
+// pre-1.22 mux is tested in a process of its own.
+func TestHandler_RoutingWithTheGo121Mux(t *testing.T) {
+	if os.Getenv(godebugEnv) != "" {
+		t.Skip("this is the child process")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHandler_Routing$", "-test.count=1") //nolint:gosec // re-runs this test binary
+	cmd.Env = append(os.Environ(), "GODEBUG=httpmuxgo121=1", godebugEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	assert.Contains(t, string(out), "PASS")
 }
