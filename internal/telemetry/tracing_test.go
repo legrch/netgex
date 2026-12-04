@@ -55,6 +55,9 @@ func startTracing(t *testing.T, unified bool) (*Service, *collector) {
 	cfg.Telemetry.OTEL.Endpoint = address
 
 	s := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), cfg, prometheus.NewRegistry())
+	s.Expect(map[string]grpc.ServiceInfo{"test.First": {Methods: []grpc.MethodInfo{
+		{Name: "Early"}, {Name: "EarlyStream"}, {Name: "Late"}, {Name: "LateStream"},
+	}}})
 	require.NoError(t, s.PreRun(context.Background()))
 	return s, c
 }
@@ -106,4 +109,16 @@ func TestService_NoCallSpansWithoutAnExporter(t *testing.T) {
 
 	assert.Empty(t, s.GetUnaryInterceptors())
 	assert.Empty(t, s.GetStreamInterceptors())
+}
+
+// A client chooses the method of a call, so a method the server does not serve
+// must not name a span or fill its rpc.method attribute.
+func TestService_SpansOfUnservedMethodsAreNotNamedAfterThem(t *testing.T) {
+	s, c := startTracing(t, false)
+
+	call(t, s, "/invented.Service/Secret")
+	require.NoError(t, s.Shutdown(context.Background()))
+
+	assert.False(t, c.saw("/invented.Service/Secret"), "an unserved method named a span")
+	assert.True(t, c.saw("unknown"))
 }

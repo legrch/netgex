@@ -1,0 +1,63 @@
+package server
+
+import (
+	"bytes"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+)
+
+// collector records what an OTLP exporter sends to it.
+type collector struct {
+	mu       sync.Mutex
+	received bytes.Buffer
+}
+
+func (c *collector) ServeHTTP(_ http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, _ = io.Copy(&c.received, r.Body)
+}
+
+func (c *collector) saw(text string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return strings.Contains(c.received.String(), text)
+}
+
+// The unified OpenTelemetry configuration, set only through the public options
+// as examples/otel does, records the spans of calls.
+func TestServer_OpenTelemetryRecordsCallSpans(t *testing.T) {
+	previous := otel.GetTracerProvider()
+	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+
+	c := &collector{}
+	endpoint := httptest.NewServer(c)
+	t.Cleanup(endpoint.Close)
+
+	r := start(t, WithTelemetry(), WithOTEL(strings.TrimPrefix(endpoint.URL, "http://"), true),
+		WithServices(calls{func() error { return nil }}))
+	conn := dial(t, r.grpcAddress)
+	require.NoError(t, callUnary(t, conn))
+	require.NoError(t, r.stop(t)) // flushes the spans
+
+	assert.True(t, c.saw(unaryMethod), "the call produced no span")
+}
+
+// With the Prometheus backend, a call is counted under its method.
+func TestServer_CallMetrics(t *testing.T) {
+	r := start(t, WithMetricsBackend("prometheus", ""), WithServices(calls{func() error { return nil }}))
+	require.NoError(t, callUnary(t, dial(t, r.grpcAddress)))
+
+	_, body := get(t, r.metricsURL+"/metrics")
+	assert.Contains(t, body, `netgex_grpc_requests_total{method="`+unaryMethod+`",status="success"} 1`)
+	assert.Contains(t, body, `netgex_grpc_request_duration_seconds_count{method="`+unaryMethod+`"} 1`)
+	require.NoError(t, r.stop(t))
+}

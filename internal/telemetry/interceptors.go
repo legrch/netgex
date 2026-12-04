@@ -46,12 +46,16 @@ func (s *Service) GetStreamInterceptors() []grpc.StreamServerInterceptor {
 	return interceptors
 }
 
-// tracesCalls reports whether this server records spans for its calls. The
-// OpenTelemetry settings, when enabled, replace the tracing ones, so turning
-// OpenTelemetry traces off leaves the server without a trace exporter.
+// tracesCalls reports whether this server records spans for its calls. When
+// OpenTelemetry is enabled, its settings replace the tracing ones: its traces
+// switch decides, and the legacy tracing flag does not matter. Turning its
+// traces off leaves the server without a trace exporter.
 func (s *Service) tracesCalls() bool {
 	cfg := s.config.Telemetry
-	return cfg.Tracing.Enabled && (!cfg.OTEL.Enabled || cfg.OTEL.TracesEnabled)
+	if cfg.OTEL.Enabled {
+		return cfg.OTEL.TracesEnabled
+	}
+	return cfg.Tracing.Enabled
 }
 
 // rpcTracer returns the tracer for the spans of this server's calls. It comes
@@ -66,8 +70,9 @@ func (s *Service) TracingUnaryInterceptor() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
 		tracer := s.rpcTracer()
 
-		// Extract method name
-		methodName := info.FullMethod
+		// The name of a call is the client's choice; only a served method may
+		// name a span
+		methodName := s.served.Label(info.FullMethod)
 
 		// Start span
 		ctx, span := tracer.Start(ctx, methodName,
@@ -100,8 +105,9 @@ func (s *Service) TracingStreamInterceptor() grpc.StreamServerInterceptor {
 	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		tracer := s.rpcTracer()
 
-		// Extract method name
-		methodName := info.FullMethod
+		// The name of a call is the client's choice; only a served method may
+		// name a span
+		methodName := s.served.Label(info.FullMethod)
 
 		// Start span
 		ctx, span := tracer.Start(ss.Context(), methodName,
