@@ -31,16 +31,17 @@ func NewServer(logger *slog.Logger, address string) *Server {
 	}
 }
 
-// handler routes what net/http/pprof serves on its own mux: the index, which
+// handler routes what net/http/pprof serves on the default mux: the index, which
 // also serves the named profiles such as heap and goroutine, and the four
-// handlers with a route of their own.
+// handlers with a route of their own. Like there, only GET is routed, which the
+// mux also answers for HEAD, and any other method gets 405.
 func handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/debug/pprof/", pprof.Index)
-	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
-	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
-	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
-	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	mux.HandleFunc("GET /debug/pprof/", pprof.Index)
+	mux.HandleFunc("GET /debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
 	return mux
 }
 
