@@ -47,11 +47,22 @@ func (s *Service) GetStreamInterceptors() []grpc.StreamServerInterceptor {
 	return interceptors
 }
 
+// rpcTracer returns the tracer for the spans of this server's calls. It comes
+// from the server's own provider, so that another server in the same process,
+// which replaces the global provider, does not receive them. A server without a
+// provider of its own uses the global one.
+func (s *Service) rpcTracer() trace.Tracer {
+	provider := s.traces
+	if provider == nil {
+		provider = otel.GetTracerProvider()
+	}
+	return provider.Tracer("grpc.server")
+}
+
 // TracingUnaryInterceptor creates a gRPC unary interceptor for tracing
 func (s *Service) TracingUnaryInterceptor() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-		// Get tracer
-		tracer := otel.Tracer("grpc.server")
+		tracer := s.rpcTracer()
 
 		// Extract method name
 		methodName := info.FullMethod
@@ -85,8 +96,7 @@ func (s *Service) TracingUnaryInterceptor() grpc.UnaryServerInterceptor {
 // TracingStreamInterceptor creates a gRPC stream interceptor for tracing
 func (s *Service) TracingStreamInterceptor() grpc.StreamServerInterceptor {
 	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		// Get tracer
-		tracer := otel.Tracer("grpc.server")
+		tracer := s.rpcTracer()
 
 		// Extract method name
 		methodName := info.FullMethod

@@ -52,6 +52,10 @@ defaults behave differently.
   drain period is over.
 
 ### Fixed
+- The spans of a server's calls go to its own trace exporter. Before, they used
+  the global provider, which a second server in the same process replaces. Spans
+  your code starts with `otel.Tracer` still use the global provider, which is
+  that of the server that set up tracing last.
 - A second server in one process panicked on duplicate metrics registration.
 - The gateway, metrics and pprof servers left connections open after a missed
   shutdown deadline.

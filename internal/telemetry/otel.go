@@ -55,6 +55,7 @@ func (s *Service) setupOTEL(ctx context.Context) error {
 			return fmt.Errorf("failed to set up OTEL tracing: %w", err)
 		}
 		s.tracer = traceProvider
+		s.traces = traceProvider
 	}
 
 	// Set up metrics if enabled

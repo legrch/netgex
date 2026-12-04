@@ -6,6 +6,7 @@ import (
 	"log/slog"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/legrch/netgex/config"
 )
@@ -18,6 +19,8 @@ type Service struct {
 	registry prometheus.Registerer
 	// tracer is `otlp.TracerProvider`, `jaeger.Tracer`, or none
 	tracer interface{ Shutdown(context.Context) error }
+	// traces is the provider this server exports its own spans with, or nil
+	traces trace.TracerProvider
 	// meter is `otlp.MeterProvider`, or none
 	meter interface{ Shutdown(context.Context) error }
 	// profiler is `pyroscope.Profiler`, or none
