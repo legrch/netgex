@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -343,4 +345,103 @@ func TestJoinErrors(t *testing.T) {
 	joined := joinErrors([]error{a, nil, b})
 	require.ErrorIs(t, joined, a)
 	assert.ErrorIs(t, joined, b)
+}
+
+// workerEnding is a process that returns what its context says when it ends, as
+// a worker that does `case <-ctx.Done(): return ctx.Err()` does.
+type workerEnding struct{ err func(context.Context) error }
+
+func (workerEnding) PreRun(context.Context) error   { return nil }
+func (workerEnding) Shutdown(context.Context) error { return nil }
+func (w workerEnding) Run(ctx context.Context) error {
+	<-ctx.Done()
+	return w.err(ctx)
+}
+
+func newRunServer(t *testing.T, processes ...Process) *Server {
+	t.Helper()
+	return NewServer(
+		WithLogger(quietLogger()),
+		WithGRPCAddress(freeAddress(t)),
+		WithHTTPAddress(freeAddress(t)),
+		WithMetricsAddress(freeAddress(t)),
+		WithPprofAddress(freeAddress(t)),
+		WithCloseTimeout(2*time.Second),
+		WithProcesses(processes...),
+	)
+}
+
+// A process that returns context.Canceled, or http.ErrServerClosed, because it
+// was stopped has not failed: a clean stop returns nil, as 1.2.0 did.
+func TestServer_CleanStopIsNotAFailure(t *testing.T) {
+	for name, ending := range map[string]func(context.Context) error{
+		"context.Canceled":     func(ctx context.Context) error { return ctx.Err() },
+		"wrapped Canceled":     func(ctx context.Context) error { return fmt.Errorf("worker: %w", ctx.Err()) },
+		"http.ErrServerClosed": func(context.Context) error { return http.ErrServerClosed },
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newRunServer(t, workerEnding{ending})
+			ctx, cancel := context.WithCancel(context.Background())
+			result := make(chan error, 1)
+			go func() { result <- srv.Run(ctx) }()
+			cancel()
+
+			require.NoError(t, receive(t, result))
+		})
+	}
+}
+
+// When a process really fails, the neighbors that end because of it with
+// context.Canceled are not part of the error: it stays the one failure.
+func TestServer_NeighborsCanceledByAFailureAreNotReported(t *testing.T) {
+	boom := errors.New("boom")
+	srv := newRunServer(t,
+		workerEnding{func(ctx context.Context) error { return ctx.Err() }},
+		failing{boom},
+		workerEnding{func(context.Context) error { return http.ErrServerClosed }},
+	)
+
+	result := make(chan error, 1)
+	go func() { result <- srv.Run(context.Background()) }()
+
+	err := receive(t, result)
+	require.ErrorIs(t, err, boom)
+	require.NotErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, http.ErrServerClosed)
+	_, joined := err.(interface{ Unwrap() []error })
+	assert.False(t, joined, "the error is not a single failure")
+}
+
+// An error other than those of a stop, returned after the stop, is a failure.
+func TestServer_OtherErrorAfterTheStopIsAFailure(t *testing.T) {
+	late := errors.New("failed while stopping")
+	srv := newRunServer(t, workerEnding{func(context.Context) error { return late }})
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- srv.Run(ctx) }()
+	cancel()
+
+	require.ErrorIs(t, receive(t, result), late)
+}
+
+// After a stop that did not complete, the processes are not waited for as long as
+// the close timeout: they are not going to return.
+func TestServer_RunWaitAfterAnIncompleteStop(t *testing.T) {
+	s := NewServer(WithLogger(quietLogger()), WithCloseTimeout(30*time.Second))
+	incomplete := fmt.Errorf("grpc: %w", ErrForcedStopIncomplete)
+
+	assert.Equal(t, 30*time.Second, s.runWait(nil))
+	assert.Equal(t, 30*time.Second, s.runWait([]error{errors.New("other")}))
+	assert.Equal(t, forcedStopRunWait, s.runWait([]error{errors.New("other"), incomplete}))
+
+	short := NewServer(WithLogger(quietLogger()), WithCloseTimeout(100*time.Millisecond))
+	assert.Equal(t, 100*time.Millisecond, short.runWait([]error{incomplete}))
+
+	// And the wait is the one it is given
+	var running sync.WaitGroup
+	running.Add(1)
+	t.Cleanup(running.Done)
+	began := time.Now()
+	s.collectRunErrors(&running, make(chan error), 50*time.Millisecond)
+	assert.Less(t, time.Since(began), 5*time.Second)
 }

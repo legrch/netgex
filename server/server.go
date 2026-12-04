@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 	"sync"
 	"time"
@@ -174,6 +175,10 @@ func (s *Server) Run(ctx context.Context) error {
 			defer running.Done()
 			s.logger.Info("starting process", "index", index)
 			if err := process.Run(runCtx); err != nil {
+				if endedByStop(runCtx, err) {
+					s.logger.Debug("process ended by the stop", "index", index, "error", err)
+					return
+				}
 				errCh <- fmt.Errorf("process %d error: %w", index, err)
 			}
 		}()
@@ -206,18 +211,45 @@ func (s *Server) Run(ctx context.Context) error {
 	// A process that failed at the same moment, or while the others were
 	// stopping, has its error queued: it is as much a failure of the run as the
 	// one that was seen first
-	errs = append(errs, s.collectRunErrors(&running, errCh)...)
+	errs = append(errs, s.collectRunErrors(&running, errCh, s.runWait(shutdownErrs))...)
 	errs = append(errs, shutdownErrs...)
 
 	s.logger.Info("application stopped")
 	return joinErrors(errs)
 }
 
+// endedByStop reports whether a Run that returned err did so because the
+// server stopped it. A worker that returns ctx.Err() when its context ends, and
+// an HTTP server that returns http.ErrServerClosed once it is shut down, have
+// done what they were asked to, and 1.2.0 did not count that as a failure. Any
+// other error after the stop is one.
+func endedByStop(runCtx context.Context, err error) bool {
+	return runCtx.Err() != nil &&
+		(errors.Is(err, context.Canceled) || errors.Is(err, http.ErrServerClosed))
+}
+
+// forcedStopRunWait is how long Run waits for the processes' Run functions after
+// a shutdown reported a stop that did not complete: they are not going to return,
+// and the process should end.
+const forcedStopRunWait = time.Second
+
+// runWait is how long to wait for the processes' Run functions to return once
+// the processes have been stopped: the close timeout, or a short fixed time after
+// a stop that did not complete.
+func (s *Server) runWait(shutdownErrs []error) time.Duration {
+	for _, err := range shutdownErrs {
+		if errors.Is(err, ErrForcedStopIncomplete) {
+			return min(forcedStopRunWait, s.cfg.CloseTimeout)
+		}
+	}
+	return s.cfg.CloseTimeout
+}
+
 // collectRunErrors waits for the processes' Run to return, and returns what they
 // reported. Every Run ends once its process has been stopped, so the wait is
 // short; but a Run that does not return must not keep the server from
-// returning, and is waited for no longer than the close timeout.
-func (s *Server) collectRunErrors(running *sync.WaitGroup, errCh chan error) []error {
+// returning, and is waited for no longer than wait.
+func (s *Server) collectRunErrors(running *sync.WaitGroup, errCh chan error, wait time.Duration) []error {
 	done := make(chan struct{})
 	go func() {
 		running.Wait()
@@ -225,8 +257,8 @@ func (s *Server) collectRunErrors(running *sync.WaitGroup, errCh chan error) []e
 	}()
 	select {
 	case <-done:
-	case <-time.After(s.cfg.CloseTimeout):
-		s.logger.Warn("a process is still running after it was stopped", "waited", s.cfg.CloseTimeout)
+	case <-time.After(wait):
+		s.logger.Warn("a process is still running after it was stopped", "waited", wait)
 	}
 
 	var errs []error
