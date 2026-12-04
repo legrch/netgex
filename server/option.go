@@ -221,7 +221,10 @@ func WithRecovery(enabled bool) Option {
 
 // WithRequestLogging logs one line per gRPC call through the server's logger:
 // "rpc" with the method, code and duration, at error level for Internal,
-// Unknown, DataLoss and Unavailable. Messages and metadata are never logged. A
+// Unknown, DataLoss and Unavailable. Messages and metadata are never logged. The
+// line reports what the handler chain returned: a call gRPC refuses before it,
+// such as an unknown method or an undecodable request, is not logged, and a
+// failure to send the response afterwards does not show. A
 // grpc.UnaryInterceptor or grpc.StreamInterceptor passed as a server option
 // runs outside it: a call that interceptor refuses is not logged.
 func WithRequestLogging() Option {

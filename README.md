@@ -225,7 +225,7 @@ The server package provides the following configuration options:
 - `WithHealthCheck(enabled bool)` - Enables or disables health checks
 - `WithHealthServer(healthServer *health.Server)` - Serves health checks from a server the application can set statuses on
 - `WithRecovery(enabled bool)` - Enables or disables panic recovery (on by default)
-- `WithRequestLogging()` - Logs one line per gRPC call
+- `WithRequestLogging()` - Logs one line per handled gRPC call, with what the handler returned
 - `WithServices(registrars ...service.Registrar)` - Sets the service registrars
 - `WithProcesses(processes ...Process)` - Adds additional processes to the server
 
@@ -251,8 +251,10 @@ on such a bug. Keep secrets and personal data out of panic values. A
 outside both recovery and request logging; use the interceptor options instead.
 
 When the server starts to stop, the gRPC health service turns `NOT_SERVING`,
-then the context given to every process is canceled; the servers drain within
-`CLOSE_TIMEOUT` and close whatever is left.
+then the context given to every process is canceled. The gateway drains first,
+then the gRPC server, each for up to `CLOSE_TIMEOUT`, and whatever is left is
+closed; the metrics and pprof servers stop last. Give the platform's kill timeout
+room for about twice `CLOSE_TIMEOUT`.
 
 The metrics server serves the default Prometheus registry, where applications
 register their collectors, together with netgex's own per-server metrics.

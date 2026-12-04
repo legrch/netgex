@@ -20,8 +20,9 @@ defaults behave differently.
 - Panic recovery for unary and streaming calls, on by default, with the
   `netgex_grpc_panics_total{method}` counter. `WithRecovery(false)` or
   `GRPC_RECOVERY_DISABLED=true` turns it off.
-- `WithRequestLogging()` / `GRPC_REQUEST_LOGGING`: one log line per call with
-  method, code and duration. Messages and metadata are never logged.
+- `WithRequestLogging()` / `GRPC_REQUEST_LOGGING`: one log line per handled call
+  with method, the code the handler returned and duration. Messages and metadata
+  are never logged.
 - `WithHealthServer`, to set statuses on the gRPC health service.
 - `WithAdditionalServices`, `WithAdditionalGRPCServerOptions`,
   `WithAdditionalGRPCUnaryInterceptors`, `WithAdditionalGRPCStreamInterceptors`
@@ -31,7 +32,8 @@ defaults behave differently.
 
 ### Changed
 - **A panic in a gRPC call no longer ends the process.** The caller gets
-  `codes.Internal`. If you relied on the restart, alert on
+  `codes.Internal`. A `grpc.UnaryInterceptor` or `grpc.StreamInterceptor` passed
+  as a server option is outside this protection. If you relied on the restart, alert on
   `netgex_grpc_panics_total` or turn recovery off.
 - **CORS headers are sent only with `WithGatewayCORS`.** Without it, earlier
   versions answered every origin with `Access-Control-Allow-Origin: *`. To keep
@@ -44,9 +46,10 @@ defaults behave differently.
 - The context of every process, including those added with `WithProcesses`, is
   canceled right after that, also when another process failed. It carries the
   values of the context given to `Run`, but not its deadline.
-- The gRPC server drains within the shutdown deadline it shares with the other
-  servers instead of starting a `CLOSE_TIMEOUT` of its own, and no longer waits
-  for a handler that ignores its context.
+- The metrics and pprof servers stop last, so a running profile no longer delays
+  the application's servers.
+- The gRPC server no longer waits for a handler that ignores its context once its
+  drain period is over.
 
 ### Fixed
 - A second server in one process panicked on duplicate metrics registration.
