@@ -8,10 +8,10 @@ import (
 	"os"
 )
 
-// setupLogging configures structured logging based on the provided configuration
 // logFileMode is the permission a log file is created with
 const logFileMode = 0o666
 
+// setupLogging configures structured logging based on the provided configuration
 func (s *Service) setupLogging(_ context.Context) error {
 	cfg := s.config.Telemetry.Logging
 

@@ -163,7 +163,9 @@ func (s *Server) PreRun(_ context.Context) error {
 		[]grpc.ServerOption{
 			// After the caller's options, which may not undo it: a stop then
 			// waits for every handler goroutine, which is how Shutdown knows
-			// that nothing is running any more
+			// that nothing is running any more. grpc documents this option as
+			// experimental, so that guarantee rests on a gRPC API that may
+			// change; the tests of Shutdown fail if it stops holding.
 			grpc.WaitForHandlers(true),
 			grpc.ChainUnaryInterceptor(s.unaryInterceptors...),
 			grpc.ChainStreamInterceptor(s.streamInterceptors...),
