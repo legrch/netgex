@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health"
 	healthGrpc "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/status"
 
 	"github.com/legrch/netgex/service"
 )
@@ -32,6 +35,9 @@ type Server struct {
 	healthCheckEnabled bool
 	healthServer       *health.Server
 	onRegistered       func(map[string]grpc.ServiceInfo)
+	// refusing turns true once the drain period is over: a forced stop may not
+	// finish at once, and no call may start in the meantime
+	refusing atomic.Bool
 }
 
 // NewServer creates a new gRPC server
@@ -119,7 +125,9 @@ func WithRegisteredHook(hook func(map[string]grpc.ServiceInfo)) Option {
 func (s *Server) PreRun(_ context.Context) error {
 	// Prepare server options
 
-	opts := make([]grpc.ServerOption, 0, len(s.serverOptions)+len(s.unaryInterceptors)+len(s.streamInterceptors))
+	// The refusal goes first, ahead of every chained interceptor
+	opts := make([]grpc.ServerOption, 0, len(s.serverOptions)+4)
+	opts = append(opts, grpc.ChainUnaryInterceptor(s.refuseUnary), grpc.ChainStreamInterceptor(s.refuseStream))
 	opts = append(opts, s.serverOptions...)
 	opts = append(opts, grpc.ChainUnaryInterceptor(s.unaryInterceptors...), grpc.ChainStreamInterceptor(s.streamInterceptors...))
 
@@ -199,6 +207,7 @@ func (s *Server) Shutdown(_ context.Context) error {
 	}
 
 	s.logger.Warn("gRPC server shutdown timed out, forcing stop")
+	s.refusing.Store(true)
 	forced := make(chan struct{})
 	go func() {
 		s.server.Stop()
@@ -208,8 +217,28 @@ func (s *Server) Shutdown(_ context.Context) error {
 	select {
 	case <-forced:
 	case <-time.After(forceStopGrace):
-		s.logger.Warn("a gRPC handler is still running, not waiting for it")
+		s.logger.Warn("the gRPC server has not finished stopping, not waiting for it")
 	}
 
 	return nil
+}
+
+var errStopped = status.Error(codes.Unavailable, "server is shutting down")
+
+func (s *Server) refuseUnary(
+	ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler,
+) (any, error) {
+	if s.refusing.Load() {
+		return nil, errStopped
+	}
+	return handler(ctx, req)
+}
+
+func (s *Server) refuseStream(
+	srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler,
+) error {
+	if s.refusing.Load() {
+		return errStopped
+	}
+	return handler(srv, stream)
 }

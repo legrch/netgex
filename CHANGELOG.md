@@ -49,7 +49,8 @@ defaults behave differently.
 - The metrics and pprof servers stop last, so a running profile no longer delays
   the application's servers.
 - The gRPC server no longer waits for a handler that ignores its context once its
-  drain period is over.
+  drain period is over. From that moment new calls are refused with
+  `codes.Unavailable`, also on a connection that is still open.
 
 ### Fixed
 - The spans of a server's calls go to its own trace exporter. Before, they used
