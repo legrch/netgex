@@ -39,9 +39,9 @@ jobs:
       run: go mod download
       
     - name: golangci-lint
-      uses: golangci/golangci-lint-action@v3
+      uses: golangci/golangci-lint-action@v6
       with:
-        version: v1.58.1
+        version: v1.64.8
         args: --config=.golangci-lint.yml
         install-mode: binary
         skip-cache: true 
