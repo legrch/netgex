@@ -7,6 +7,9 @@ import (
 	"log/slog"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc"
@@ -59,11 +62,14 @@ func (s *Service) PreRun(ctx context.Context) (err error) {
 
 	// A failure part-way leaves the providers that did start running, with no
 	// one to stop them: the server returns without calling Shutdown on a process
-	// whose preparation failed
+	// whose preparation failed. They are also the process-wide OpenTelemetry
+	// providers by then, which must not stay pointing at what is about to stop.
+	previous := saveGlobals()
 	defer func() {
 		if err == nil {
 			return
 		}
+		previous.restore()
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.config.CloseTimeout)
 		defer cancel()
 		if shutdownErr := s.Shutdown(cleanup); shutdownErr != nil {
@@ -144,9 +150,60 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		}
 	}
 
-	if len(errs) > 0 {
-		return fmt.Errorf("telemetry shutdown errors: %v", errs)
+	// One error is returned as it is; several are joined, so that errors.Is and
+	// errors.As reach each of them
+	switch len(errs) {
+	case 0:
+		return nil
+	case 1:
+		return errs[0]
+	default:
+		return errors.Join(errs...)
 	}
+}
 
-	return nil
+// globals are the process-wide OpenTelemetry settings that setting up telemetry
+// replaces.
+type globals struct {
+	tracer      trace.TracerProvider
+	meter       metric.MeterProvider
+	propagators propagation.TextMapPropagator
+}
+
+func saveGlobals() globals {
+	return globals{
+		tracer:      otel.GetTracerProvider(),
+		meter:       otel.GetMeterProvider(),
+		propagators: otel.GetTextMapPropagator(),
+	}
+}
+
+// restore puts the settings back. A provider that was never set is the SDK's
+// delegating default, which forwards to the first real provider ever set, so
+// after a failed setup it forwards to one that has been shut down: it records
+// nothing, as before.
+//
+// Only what has changed is set again: the SDK refuses, and complains about, the
+// default delegating provider being set to itself.
+func (g globals) restore() {
+	if !same(otel.GetTracerProvider(), g.tracer) {
+		otel.SetTracerProvider(g.tracer)
+	}
+	if !same(otel.GetMeterProvider(), g.meter) {
+		otel.SetMeterProvider(g.meter)
+	}
+	if !same(otel.GetTextMapPropagator(), g.propagators) {
+		otel.SetTextMapPropagator(g.propagators)
+	}
+}
+
+// same reports whether two values are equal, and false for a type that cannot
+// be compared, which only costs a harmless second set.
+func same(a, b any) (equal bool) {
+	defer func() {
+		if recover() != nil {
+			equal = false
+		}
+	}()
+	return a == b
 }

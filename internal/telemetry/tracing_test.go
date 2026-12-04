@@ -3,6 +3,7 @@ package telemetry
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -15,6 +16,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
+	"go.opentelemetry.io/otel/propagation"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc"
 
 	"github.com/legrch/netgex/config"
@@ -160,4 +164,76 @@ func TestService_CallSpansCanBeSwitchedOff(t *testing.T) {
 
 	cfg.CallSpansDisabled = false
 	assert.Len(t, s.GetUnaryInterceptors(), 1)
+}
+
+// A failed preparation puts the process-wide providers back as it found them, so
+// that nothing keeps calling providers that were just shut down.
+func TestService_FailedPreRunRestoresTheGlobalProviders(t *testing.T) {
+	for name, tune := range map[string]func(*config.Config){
+		"legacy tracing": func(cfg *config.Config) {
+			cfg.Telemetry.Tracing.Enabled = true
+			cfg.Telemetry.Tracing.Backend = "otlp"
+			cfg.Telemetry.Tracing.Endpoint = "127.0.0.1:1"
+		},
+		"legacy metrics": func(cfg *config.Config) {
+			cfg.Telemetry.Metrics.Enabled = true
+			cfg.Telemetry.Metrics.Backend = "otlp"
+			cfg.Telemetry.Metrics.Endpoint = "127.0.0.1:1"
+		},
+		"unified": func(cfg *config.Config) {
+			cfg.Telemetry.OTEL.Enabled = true
+			cfg.Telemetry.OTEL.TracesEnabled = true
+			cfg.Telemetry.OTEL.MetricsEnabled = true
+			cfg.Telemetry.OTEL.Endpoint = "127.0.0.1:1"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tracer, meter, propagators := tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider(), propagation.Baggage{}
+			previous := saveGlobals()
+			t.Cleanup(previous.restore)
+			otel.SetTracerProvider(tracer)
+			otel.SetMeterProvider(meter)
+			otel.SetTextMapPropagator(propagators)
+
+			cfg := config.NewConfig()
+			cfg.Telemetry.Logging.Enabled = false
+			cfg.Telemetry.Profiling.Enabled = true
+			cfg.Telemetry.Profiling.Backend = "no-such-backend"
+			tune(cfg)
+			s := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), cfg, prometheus.NewRegistry())
+
+			require.ErrorContains(t, s.PreRun(context.Background()), "unsupported profiling backend")
+
+			assert.Equal(t, tracer, otel.GetTracerProvider(), "the tracer provider was left behind")
+			assert.Equal(t, meter, otel.GetMeterProvider(), "the meter provider was left behind")
+			assert.Equal(t, propagators, otel.GetTextMapPropagator(), "the propagators were left behind")
+		})
+	}
+}
+
+type failingStop struct{ err error }
+
+func (f failingStop) Shutdown(context.Context) error { return f.err }
+
+// Several failures to stop are all there to be found, one is returned as it is.
+func TestService_ShutdownKeepsTheIdentityOfItsErrors(t *testing.T) {
+	traceErr, meterErr := errors.New("trace flush failed"), errors.New("meter flush failed")
+	newService := func() *Service {
+		return NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), config.NewConfig(), prometheus.NewRegistry())
+	}
+
+	both := newService()
+	both.tracer, both.meter = failingStop{traceErr}, failingStop{meterErr}
+	err := both.Shutdown(context.Background())
+	require.ErrorIs(t, err, traceErr)
+	require.ErrorIs(t, err, meterErr)
+
+	one := newService()
+	one.tracer = failingStop{traceErr}
+	err = one.Shutdown(context.Background())
+	require.ErrorIs(t, err, traceErr)
+	_, joined := err.(interface{ Unwrap() []error })
+	assert.False(t, joined, "a single error was wrapped in a join")
+
+	require.NoError(t, newService().Shutdown(context.Background()))
 }
