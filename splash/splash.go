@@ -91,8 +91,6 @@ func WithFeature(feature string) SplashOption {
 }
 
 // String returns the splash screen as a string
-//
-//nolint:gocyclo // This function is complex by nature
 func (s *Splash) String() string {
 	// Create a clean, frameless splash screen
 	splash := []string{

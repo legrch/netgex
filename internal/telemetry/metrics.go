@@ -34,14 +34,14 @@ func (s *Service) setupMetrics(ctx context.Context) error {
 	}
 
 	switch cfg.Backend {
-	case "prometheus":
+	case backendPrometheus:
 		// The metrics server serves these collectors; nothing to set up here
 		s.logger.Info("initialized Prometheus metrics", "path", cfg.Path)
 
 		// We don't need a meter provider to clean up in this case
 		return nil
 
-	case "otlp":
+	case backendOTLP:
 		// Create OTLP metrics exporter
 		opts := []otlpmetrichttp.Option{
 			otlpmetrichttp.WithEndpoint(cfg.Endpoint),

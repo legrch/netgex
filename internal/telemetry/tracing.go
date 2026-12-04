@@ -37,7 +37,7 @@ func (s *Service) setupTracing(ctx context.Context) error {
 
 	// Configure based on backend type
 	switch cfg.Backend {
-	case "otlp":
+	case backendOTLP:
 		// Create OTLP exporter
 		opts := []otlptracehttp.Option{
 			otlptracehttp.WithEndpoint(cfg.Endpoint),

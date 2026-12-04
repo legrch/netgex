@@ -151,17 +151,24 @@ func WithRegisteredHook(hook func(map[string]grpc.ServiceInfo)) Option {
 func (s *Server) PreRun(_ context.Context) error {
 	// Prepare server options
 
-	// The refusal goes first, ahead of every chained interceptor
-	opts := make([]grpc.ServerOption, 0, len(s.serverOptions)+7)
-	opts = append(opts, grpc.ChainUnaryInterceptor(s.refuseUnary), grpc.ChainStreamInterceptor(s.refuseStream))
-	// Before the caller's options, which may replace it
-	opts = append(opts, grpc.ConnectionTimeout(s.handshakeBudget()))
-	opts = append(opts, s.serverOptions...)
-	// After the caller's options, which may not undo it: a stop then waits for
-	// every handler goroutine, which is how Shutdown knows that nothing is
-	// running any more
-	opts = append(opts, grpc.WaitForHandlers(true))
-	opts = append(opts, grpc.ChainUnaryInterceptor(s.unaryInterceptors...), grpc.ChainStreamInterceptor(s.streamInterceptors...))
+	opts := slices.Concat(
+		// The refusal goes first, ahead of every chained interceptor, and the
+		// connection timeout before the caller's options, which may replace it
+		[]grpc.ServerOption{
+			grpc.ChainUnaryInterceptor(s.refuseUnary),
+			grpc.ChainStreamInterceptor(s.refuseStream),
+			grpc.ConnectionTimeout(s.handshakeBudget()),
+		},
+		s.serverOptions,
+		[]grpc.ServerOption{
+			// After the caller's options, which may not undo it: a stop then
+			// waits for every handler goroutine, which is how Shutdown knows
+			// that nothing is running any more
+			grpc.WaitForHandlers(true),
+			grpc.ChainUnaryInterceptor(s.unaryInterceptors...),
+			grpc.ChainStreamInterceptor(s.streamInterceptors...),
+		},
+	)
 
 	// A grpc.UnaryInterceptor or grpc.StreamInterceptor among the caller's
 	// options runs ahead of the chain above, so the refusal there can be walked

@@ -444,7 +444,7 @@ func TestServer_SingularInterceptorsDoNotBypassTheRefusal(t *testing.T) {
 	cached := func(_ context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
 		return &emptypb.Empty{}, nil
 	}
-	passing := func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, _ grpc.StreamHandler) error {
+	passing := func(_ any, _ grpc.ServerStream, _ *grpc.StreamServerInfo, _ grpc.StreamHandler) error {
 		return nil // answers without the handler
 	}
 	s, conn, _ := runCounted(t, WithOptions(grpc.UnaryInterceptor(cached), grpc.StreamInterceptor(passing)))
@@ -475,7 +475,7 @@ func TestServer_ApplicationTapHandlerIsKept(t *testing.T) {
 	assert.Equal(t, codes.Unavailable, status.Code(invoke(conn)))
 }
 
-// polite is a streaming handler that returns as soon as its call is cancelled.
+// polite is a streaming handler that returns as soon as its call is canceled.
 type polite struct{ entered chan struct{} }
 
 func (h polite) register(s *grpc.Server) {
@@ -571,9 +571,9 @@ func TestServer_ShutdownWaitsForACallHeldInTagRPC(t *testing.T) {
 	assert.Empty(t, h.runs, "the call reached its handler after the shutdown")
 }
 
-// slowToLeave is a streaming handler that, once cancelled, takes a moment to
+// slowToLeave is a streaming handler that, once canceled, takes a moment to
 // finish, and notes when it has.
-type slowToLeave struct{ cancelled, finish, exited chan struct{} }
+type slowToLeave struct{ canceled, finish, exited chan struct{} }
 
 func (h slowToLeave) register(s *grpc.Server) {
 	s.RegisterService(&grpc.ServiceDesc{
@@ -584,7 +584,7 @@ func (h slowToLeave) register(s *grpc.Server) {
 			ServerStreams: true,
 			Handler: func(_ any, ss grpc.ServerStream) error {
 				<-ss.Context().Done()
-				close(h.cancelled)
+				close(h.canceled)
 				<-h.finish
 				close(h.exited)
 				return nil
@@ -597,7 +597,7 @@ func (h slowToLeave) register(s *grpc.Server) {
 // handler that needs a moment to leave is waited for, and a nil result means it
 // has left.
 func TestServer_ForcedStopWaitsForHandlersThatRespectTheirContext(t *testing.T) {
-	h := slowToLeave{cancelled: make(chan struct{}), finish: make(chan struct{}), exited: make(chan struct{})}
+	h := slowToLeave{canceled: make(chan struct{}), finish: make(chan struct{}), exited: make(chan struct{})}
 	entered := make(chan struct{})
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -622,7 +622,7 @@ func TestServer_ForcedStopWaitsForHandlersThatRespectTheirContext(t *testing.T) 
 	// The forced stop cancels the call; the handler finishes only once told to,
 	// which happens after Shutdown has had every chance to return early
 	go func() {
-		<-h.cancelled
+		<-h.canceled
 		time.Sleep(100 * time.Millisecond)
 		close(h.finish)
 	}()

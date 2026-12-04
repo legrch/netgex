@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
@@ -88,7 +87,7 @@ func TestServer_ShutdownClosesConnectionsAfterDeadline(t *testing.T) {
 
 	select {
 	case err := <-clientErr:
-		assert.Error(t, err, "the hung request's connection must be cut")
+		require.Error(t, err, "the hung request's connection must be cut")
 	case <-time.After(2 * time.Second):
 		t.Fatal("the connection stayed open after the shutdown deadline")
 	}

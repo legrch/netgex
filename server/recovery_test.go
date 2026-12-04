@@ -292,6 +292,7 @@ func TestServer_RecoveryCanBeDisabled(t *testing.T) {
 // call.
 type panickingLog struct{ slog.Handler }
 
+//nolint:gocritic // the slog.Handler interface takes the record by value
 func (h panickingLog) Handle(ctx context.Context, record slog.Record) error {
 	if record.Message == "rpc" || record.Message == "panic in interceptor or handler" {
 		panic("the log handler failed")

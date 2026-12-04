@@ -8,13 +8,14 @@ import (
 	"testing"
 	"time"
 
-	mocksvc "github.com/legrch/netgex/internal/mocks/service"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
+
+	mocksvc "github.com/legrch/netgex/internal/mocks/service"
 )
 
 func TestNewServer(t *testing.T) {
@@ -50,11 +51,11 @@ func TestNewServerWithOptions(t *testing.T) {
 
 	registrar := mocksvc.NewRegistrar(t)
 
-	unaryInterceptor := func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+	unaryInterceptor := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		return handler(ctx, req)
 	}
 
-	streamInterceptor := func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	streamInterceptor := func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		return handler(srv, ss)
 	}
 
@@ -104,7 +105,7 @@ func TestServer_PreRun(t *testing.T) {
 	err := srv.PreRun(context.Background())
 
 	// Assert
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.NotNil(t, srv.server)
 }
 
@@ -160,17 +161,17 @@ func TestServer_RunAndShutdown(t *testing.T) {
 
 	healthClient := grpc_health_v1.NewHealthClient(conn)
 	healthResp, err := healthClient.Check(ctx, &grpc_health_v1.HealthCheckRequest{})
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, grpc_health_v1.HealthCheckResponse_SERVING, healthResp.Status)
 
 	// Shutdown server
 	err = srv.Shutdown(ctx)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	// Check server stopped
 	select {
 	case err := <-errCh:
-		assert.NoError(t, err)
+		require.NoError(t, err)
 	case <-time.After(1 * time.Second):
 		t.Fatal("server did not shut down in time")
 	}
@@ -202,7 +203,7 @@ func TestServer_Run_ListenError(t *testing.T) {
 	err = srv.Run(context.Background())
 
 	// Assert
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to listen")
 }
 
@@ -260,7 +261,7 @@ func TestServer_Shutdown_Timeout(t *testing.T) {
 
 	// Act & Assert
 	err := srv.Shutdown(context.Background())
-	assert.NoError(t, err) // Should not error even with timeout
+	require.NoError(t, err) // Should not error even with timeout
 
 	// Wait for the hanging goroutine to finish
 	<-stopCh

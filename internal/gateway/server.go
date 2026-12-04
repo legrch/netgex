@@ -24,12 +24,6 @@ import (
 // HeaderMatcherFunc is a function for matching headers in gRPC gateway
 type HeaderMatcherFunc = func(string) (string, bool)
 
-// HTTPServer exposes the listener this gateway will serve with, so a caller can
-// ASK what budget it ended up with instead of trusting that an option arrived.
-// Read-only by intent: the pointer is the live server, and callers configure it
-// through options.
-func (s *Server) HTTPServer() *http.Server { return s.server }
-
 // WithTimeouts sets the HTTP transport budgets on the gateway's own server.
 //
 // ReadTimeout is the one that closes the slow-body hole: ReadHeaderTimeout
@@ -67,11 +61,17 @@ type Server struct {
 	swaggerBasePath       string
 	jsonConfig            *JSONConfig
 	// drained is done once the HTTP drain is over. The backend gRPC connections
-	// end with it, not with the Run context, which is cancelled when shutdown
+	// end with it, not with the Run context, which is canceled when shutdown
 	// begins and would cut the requests still in flight.
 	drained     context.Context
 	markDrained context.CancelFunc
 }
+
+// HTTPServer exposes the listener this gateway will serve with, so a caller can
+// ASK what budget it ended up with instead of trusting that an option arrived.
+// Read-only by intent: the pointer is the live server, and callers configure it
+// through options.
+func (s *Server) HTTPServer() *http.Server { return s.server }
 
 // NewServer creates a new gRPC-Gateway server
 func NewServer(

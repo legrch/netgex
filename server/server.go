@@ -15,14 +15,15 @@ import (
 	"github.com/legrch/netgex/splash"
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
-	"github.com/legrch/netgex/internal/gateway"
-	"github.com/legrch/netgex/internal/interceptor"
-	"github.com/legrch/netgex/internal/metrics"
-	"github.com/legrch/netgex/internal/pprof"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/cors"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
+
+	"github.com/legrch/netgex/internal/gateway"
+	"github.com/legrch/netgex/internal/interceptor"
+	"github.com/legrch/netgex/internal/metrics"
+	"github.com/legrch/netgex/internal/pprof"
 
 	grpcserver "github.com/legrch/netgex/internal/grpc"
 )

@@ -9,12 +9,14 @@ import (
 	"time"
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
-	mocksvc "github.com/legrch/netgex/internal/mocks/service"
-	"github.com/legrch/netgex/service"
 	"github.com/rs/cors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+
+	mocksvc "github.com/legrch/netgex/internal/mocks/service"
+	"github.com/legrch/netgex/service"
 )
 
 // mockServiceRegistrar implements service.Registrar for testing
@@ -74,7 +76,9 @@ func TestWithMuxOptions(t *testing.T) {
 	// Arrange
 	srv := &Server{}
 	opt1 := runtime.WithMarshalerOption("application/json", &runtime.JSONPb{})
-	opt2 := runtime.WithErrorHandler(func(ctx context.Context, mux *runtime.ServeMux, marshaler runtime.Marshaler, w http.ResponseWriter, r *http.Request, err error) {
+	opt2 := runtime.WithErrorHandler(func(
+		_ context.Context, _ *runtime.ServeMux, _ runtime.Marshaler, _ http.ResponseWriter, _ *http.Request, _ error,
+	) {
 	})
 
 	// Act
@@ -227,7 +231,7 @@ func TestServer_Run_RegisterHTTPError(t *testing.T) {
 	err := srv.Run(context.Background())
 
 	// Assert
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to register gateway")
 	registrar.AssertExpectations(t)
 }

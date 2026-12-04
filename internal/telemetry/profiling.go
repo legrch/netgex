@@ -6,11 +6,14 @@ import (
 	"log/slog"
 	"strings"
 
-	"github.com/grafana/pyroscope-go" //nolint:typecheck
+	"github.com/grafana/pyroscope-go"
 )
 
+// samplesPerUnit converts the configured sample rate to a sampling frequency
+const samplesPerUnit = 100
+
 // setupProfiling configures continuous profiling based on the provided configuration
-func (s *Service) setupProfiling(ctx context.Context) error {
+func (s *Service) setupProfiling(_ context.Context) error {
 	cfg := s.config.Telemetry.Profiling
 
 	if !cfg.Enabled {
@@ -23,7 +26,6 @@ func (s *Service) setupProfiling(ctx context.Context) error {
 		// Configure Pyroscope profiler
 		profileTypes := parseProfileTypes(cfg.Types)
 
-		// nolint:typecheck
 		profiler, err := pyroscope.Start(pyroscope.Config{
 			ApplicationName: s.config.ServiceName,
 			ServerAddress:   cfg.Endpoint,
@@ -33,7 +35,7 @@ func (s *Service) setupProfiling(ctx context.Context) error {
 				"version":     s.config.ServiceVersion,
 				"environment": s.config.Environment,
 			},
-			SampleRate: uint32(cfg.SampleRate * 100), // Convert to sampling frequency
+			SampleRate: uint32(cfg.SampleRate * samplesPerUnit), // Convert to sampling frequency
 		})
 
 		if err != nil {
@@ -51,7 +53,7 @@ func (s *Service) setupProfiling(ctx context.Context) error {
 		s.logger.Info("using pprof profiler on address", "address", s.config.PprofAddress)
 		return nil
 
-	case "otlp":
+	case backendOTLP:
 		s.logger.Info("OTLP profiling is not fully supported yet")
 		// Future: implement OTLP profiles when standard is more mature
 		return nil
@@ -69,7 +71,6 @@ func (s *Service) setupProfiling(ctx context.Context) error {
 }
 
 // newPyroscopeLogger creates a logger adapter for Pyroscope that uses slog
-// nolint:typecheck
 func newPyroscopeLogger(logger *slog.Logger) pyroscope.Logger {
 	return &pyroscopeLoggerAdapter{logger: logger}
 }
@@ -79,20 +80,19 @@ type pyroscopeLoggerAdapter struct {
 	logger *slog.Logger
 }
 
-func (l *pyroscopeLoggerAdapter) Errorf(format string, args ...interface{}) {
+func (l *pyroscopeLoggerAdapter) Errorf(format string, args ...any) {
 	l.logger.Error(fmt.Sprintf(format, args...))
 }
 
-func (l *pyroscopeLoggerAdapter) Infof(format string, args ...interface{}) {
+func (l *pyroscopeLoggerAdapter) Infof(format string, args ...any) {
 	l.logger.Info(fmt.Sprintf(format, args...))
 }
 
-func (l *pyroscopeLoggerAdapter) Debugf(format string, args ...interface{}) {
+func (l *pyroscopeLoggerAdapter) Debugf(format string, args ...any) {
 	l.logger.Debug(fmt.Sprintf(format, args...))
 }
 
 // parseProfileTypes converts a comma-separated string of profile types to Pyroscope types
-// nolint:typecheck
 func parseProfileTypes(types string) []pyroscope.ProfileType {
 	var profileTypes []pyroscope.ProfileType
 

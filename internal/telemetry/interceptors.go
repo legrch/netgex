@@ -22,7 +22,7 @@ func (s *Service) GetUnaryInterceptors() []grpc.UnaryServerInterceptor {
 	}
 
 	// Add metrics interceptor if enabled
-	if s.config.Telemetry.Metrics.Enabled && s.config.Telemetry.Metrics.Backend == "prometheus" {
+	if s.config.Telemetry.Metrics.Enabled && s.config.Telemetry.Metrics.Backend == backendPrometheus {
 		interceptors = append(interceptors, s.MetricsUnaryInterceptor())
 	}
 
@@ -39,7 +39,7 @@ func (s *Service) GetStreamInterceptors() []grpc.StreamServerInterceptor {
 	}
 
 	// Add metrics interceptor if enabled
-	if s.config.Telemetry.Metrics.Enabled && s.config.Telemetry.Metrics.Backend == "prometheus" {
+	if s.config.Telemetry.Metrics.Enabled && s.config.Telemetry.Metrics.Backend == backendPrometheus {
 		interceptors = append(interceptors, s.MetricsStreamInterceptor())
 	}
 
@@ -71,7 +71,7 @@ func (s *Service) rpcTracer() trace.Tracer {
 
 // TracingUnaryInterceptor creates a gRPC unary interceptor for tracing
 func (s *Service) TracingUnaryInterceptor() grpc.UnaryServerInterceptor {
-	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		tracer := s.rpcTracer()
 
 		// The name of a call is the client's choice; only a served method may
@@ -106,7 +106,7 @@ func (s *Service) TracingUnaryInterceptor() grpc.UnaryServerInterceptor {
 
 // TracingStreamInterceptor creates a gRPC stream interceptor for tracing
 func (s *Service) TracingStreamInterceptor() grpc.StreamServerInterceptor {
-	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		tracer := s.rpcTracer()
 
 		// The name of a call is the client's choice; only a served method may
@@ -174,7 +174,7 @@ func (s *Service) MetricsUnaryInterceptor() grpc.UnaryServerInterceptor {
 		grpcRequestDuration,
 	)
 
-	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		startTime := time.Now()
 		resp, err := handler(ctx, req)
 		duration := time.Since(startTime).Seconds()
@@ -221,7 +221,7 @@ func (s *Service) MetricsStreamInterceptor() grpc.StreamServerInterceptor {
 		grpcStreamDuration,
 	)
 
-	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		startTime := time.Now()
 		err := handler(srv, ss)
 		duration := time.Since(startTime).Seconds()

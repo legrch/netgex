@@ -9,10 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/legrch/netgex/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+
+	"github.com/legrch/netgex/config"
 )
 
 // mockProcessWithExpectations is a mock implementation of the Process interface
@@ -40,16 +41,16 @@ type fakeServer struct {
 	preRunErr error
 }
 
-func (f *fakeServer) PreRun(ctx context.Context) error {
+func (f *fakeServer) PreRun(_ context.Context) error {
 	return f.preRunErr
 }
 
-func (f *fakeServer) Run(ctx context.Context) error {
+func (*fakeServer) Run(ctx context.Context) error {
 	<-ctx.Done()
 	return nil
 }
 
-func (f *fakeServer) Shutdown(ctx context.Context) error {
+func (*fakeServer) Shutdown(_ context.Context) error {
 	return nil
 }
 
@@ -106,7 +107,7 @@ func testProcessError(t *testing.T) {
 	process1 := new(mockProcessWithExpectations)
 	process1.On("PreRun", mock.Anything).Return(nil)
 	// Must use mock.MatchedBy to match any context.Context parameter
-	process1.On("Run", mock.MatchedBy(func(ctx context.Context) bool { return true })).Return(expectedErr)
+	process1.On("Run", mock.MatchedBy(func(_ context.Context) bool { return true })).Return(expectedErr)
 	// Don't expect Shutdown since we fail before that
 
 	process2 := new(mockProcessWithExpectations)
@@ -118,14 +119,14 @@ func testProcessError(t *testing.T) {
 	// Test PreRun phase directly - this should succeed for both processes
 	for _, p := range s.processes {
 		err := p.PreRun(ctx)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 	}
 
 	// Test Run phase directly - this should fail for process1
 	err := process1.Run(ctx)
 
 	// Verify we got the expected error
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Equal(t, expectedErr, err)
 
 	// Verify expectations
@@ -163,7 +164,7 @@ func testShutdownError(t *testing.T) {
 	// Test PreRun phase directly - this should succeed for both processes
 	for _, p := range s.processes {
 		err := p.PreRun(ctx)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 	}
 
 	// Test shutdown directly, mimicking the behavior in server.go
@@ -175,7 +176,7 @@ func testShutdownError(t *testing.T) {
 	}
 
 	// Verify we got the expected error
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Equal(t, shutdownErr, err)
 
 	// Verify expectations
@@ -248,7 +249,7 @@ func TestServer_Run_Success(t *testing.T) {
 	err := s.Run(ctx)
 
 	// Assert
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	process1.AssertExpectations(t)
 	process2.AssertExpectations(t)
 }

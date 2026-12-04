@@ -87,7 +87,9 @@ func TestServer_Integration(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 
 	// Act - Try to access a pprof endpoint
-	resp, err := http.Get("http://localhost" + port + "/debug/pprof/")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost"+port+"/debug/pprof/", http.NoBody)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
 
 	// Assert
 	if err == nil {
@@ -124,15 +126,18 @@ func TestServer_DoesNotServeTheDefaultMux(t *testing.T) {
 	t.Cleanup(func() { _ = server.Shutdown(context.Background()) })
 
 	request := func(method, path string) int {
-		var resp *http.Response
+		var status int
 		require.Eventually(t, func() bool {
-			req, err := http.NewRequest(method, "http://"+address+path, http.NoBody) //nolint:noctx // bounded by the test
+			req, err := http.NewRequestWithContext(context.Background(), method, "http://"+address+path, http.NoBody)
 			require.NoError(t, err)
-			resp, err = http.DefaultClient.Do(req)
-			return err == nil
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return false
+			}
+			status = resp.StatusCode
+			return resp.Body.Close() == nil
 		}, 5*time.Second, 20*time.Millisecond)
-		defer func() { _ = resp.Body.Close() }()
-		return resp.StatusCode
+		return status
 	}
 	get := func(path string) int { return request(http.MethodGet, path) }
 
@@ -166,7 +171,7 @@ func TestServer_RoutesOnlyGET(t *testing.T) {
 		} {
 			var got int
 			require.Eventually(t, func() bool {
-				req, err := http.NewRequest(method, "http://"+address+path, http.NoBody) //nolint:noctx // bounded by the test
+				req, err := http.NewRequestWithContext(context.Background(), method, "http://"+address+path, http.NoBody)
 				require.NoError(t, err)
 				resp, err := http.DefaultClient.Do(req)
 				if err != nil {
@@ -231,7 +236,7 @@ func TestHandler_RoutingWithTheGo121Mux(t *testing.T) {
 	if os.Getenv(godebugEnv) != "" {
 		t.Skip("this is the child process")
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestHandler_Routing$", "-test.count=1") //nolint:gosec // re-runs this test binary
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHandler_Routing$", "-test.count=1")
 	cmd.Env = append(os.Environ(), "GODEBUG=httpmuxgo121=1", godebugEnv+"=1")
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/legrch/netgex/config"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
@@ -15,6 +14,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.21.0"
+
+	"github.com/legrch/netgex/config"
 )
 
 // setupOTEL configures the unified OpenTelemetry provider
@@ -50,7 +51,7 @@ func (s *Service) setupOTEL(ctx context.Context) error {
 
 	// Set up tracing if enabled
 	if cfg.TracesEnabled {
-		traceProvider, err := s.setupOTELTracing(ctx, cfg, res, headers)
+		traceProvider, err := s.setupOTELTracing(ctx, &cfg, res, headers)
 		if err != nil {
 			return fmt.Errorf("failed to set up OTEL tracing: %w", err)
 		}
@@ -60,7 +61,7 @@ func (s *Service) setupOTEL(ctx context.Context) error {
 
 	// Set up metrics if enabled
 	if cfg.MetricsEnabled {
-		meterProvider, err := s.setupOTELMetrics(ctx, cfg, res, headers)
+		meterProvider, err := s.setupOTELMetrics(ctx, &cfg, res, headers)
 		if err != nil {
 			return fmt.Errorf("failed to set up OTEL metrics: %w", err)
 		}
@@ -76,7 +77,7 @@ func (s *Service) setupOTEL(ctx context.Context) error {
 // setupOTELTracing configures OpenTelemetry tracing
 func (s *Service) setupOTELTracing(
 	ctx context.Context,
-	cfg config.OTELConfig,
+	cfg *config.OTELConfig,
 	res *resource.Resource,
 	headers map[string]string,
 ) (*sdktrace.TracerProvider, error) {
@@ -126,7 +127,7 @@ func (s *Service) setupOTELTracing(
 // setupOTELMetrics configures OpenTelemetry metrics
 func (s *Service) setupOTELMetrics(
 	ctx context.Context,
-	cfg config.OTELConfig,
+	cfg *config.OTELConfig,
 	res *resource.Resource,
 	headers map[string]string,
 ) (*metric.MeterProvider, error) {

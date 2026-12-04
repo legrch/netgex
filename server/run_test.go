@@ -237,7 +237,11 @@ func TestServer_RunReportsEveryShutdownFailure(t *testing.T) {
 	svc := newStuck(t)
 	r := startStuck(t, svc)
 
-	go func() { _, _ = noKeepAlive.Get(r.httpURL + "/slow") }() //nolint:noctx // bounded by the client timeout
+	go func() {
+		if resp, err := noKeepAlive.Get(r.httpURL + "/slow"); err == nil { //nolint:noctx // bounded by the client timeout
+			_ = resp.Body.Close()
+		}
+	}()
 	receive(t, svc.httpEntered)
 
 	err := r.stop(t)
@@ -283,7 +287,7 @@ func TestServer_FailedPreRunStopsThePreparedProcesses(t *testing.T) {
 	err := srv.Run(context.Background())
 
 	require.ErrorIs(t, err, boom)
-	assert.EqualError(t, err, "pre-run error: cannot prepare", "a clean cleanup must leave the error as it is")
+	require.EqualError(t, err, "pre-run error: cannot prepare", "a clean cleanup must leave the error as it is")
 	receive(t, first.stopped)
 }
 
@@ -337,6 +341,6 @@ func TestJoinErrors(t *testing.T) {
 	assert.NoError(t, joinErrors([]error{nil, nil}))
 	assert.Same(t, a, joinErrors([]error{nil, a}))
 	joined := joinErrors([]error{a, nil, b})
-	assert.ErrorIs(t, joined, a)
+	require.ErrorIs(t, joined, a)
 	assert.ErrorIs(t, joined, b)
 }

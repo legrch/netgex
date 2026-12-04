@@ -21,7 +21,7 @@ func serveWith(t *testing.T, apply func(*http.Server)) net.Listener {
 		t.Fatalf("listen: %v", err)
 	}
 	srv := &http.Server{
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte("ok"))
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -50,7 +50,7 @@ func dripBody(t *testing.T, addr string, budget time.Duration) (time.Duration, b
 
 	start := time.Now()
 	_ = conn.SetDeadline(time.Now().Add(budget))
-	for i := 0; i < declared; i++ {
+	for range declared {
 		if _, err := conn.Write([]byte("a")); err != nil {
 			return time.Since(start), true // the server hung up on us
 		}

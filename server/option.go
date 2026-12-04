@@ -132,6 +132,8 @@ func WithAdditionalGatewayMuxOptions(options ...runtime.ServeMuxOption) Option {
 //
 // Without this option the gateway sends no CORS headers at all. With it, a zero
 // cors.Options{} allows every origin: set AllowedOrigins to restrict them.
+//
+//nolint:gocritic // part of the public API, which takes the options by value
 func WithGatewayCORS(options cors.Options) Option {
 	return func(s *Server) {
 		s.gwCORSEnabled = true
@@ -332,7 +334,7 @@ func WithTelemetry() Option {
 }
 
 // WithTracingBackend configures which tracing backend to use
-func WithTracingBackend(backend string, endpoint string) Option {
+func WithTracingBackend(backend, endpoint string) Option {
 	return func(s *Server) {
 		s.telemetryEnabled = true
 		s.cfg.Telemetry.Tracing.Enabled = true
@@ -342,7 +344,7 @@ func WithTracingBackend(backend string, endpoint string) Option {
 }
 
 // WithMetricsBackend configures which metrics backend to use
-func WithMetricsBackend(backend string, endpoint string) Option {
+func WithMetricsBackend(backend, endpoint string) Option {
 	return func(s *Server) {
 		s.telemetryEnabled = true
 		s.cfg.Telemetry.Metrics.Enabled = true
@@ -352,7 +354,7 @@ func WithMetricsBackend(backend string, endpoint string) Option {
 }
 
 // WithProfilingBackend configures which profiling backend to use
-func WithProfilingBackend(backend string, endpoint string) Option {
+func WithProfilingBackend(backend, endpoint string) Option {
 	return func(s *Server) {
 		s.telemetryEnabled = true
 		s.cfg.Telemetry.Profiling.Enabled = true

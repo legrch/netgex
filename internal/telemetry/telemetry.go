@@ -18,6 +18,12 @@ import (
 	"github.com/legrch/netgex/internal/rpcmethod"
 )
 
+// Names of the backends the configuration can select.
+const (
+	backendPrometheus = "prometheus"
+	backendOTLP       = "otlp"
+)
+
 // Service represents the telemetry service which handles tracing, metrics, logging, and profiling
 type Service struct {
 	logger *slog.Logger
@@ -110,7 +116,7 @@ func (s *Service) PreRun(ctx context.Context) (err error) {
 }
 
 // Run is a no-op for telemetry service as it's passive
-func (s *Service) Run(ctx context.Context) error {
+func (*Service) Run(ctx context.Context) error {
 	// Telemetry Service doesn't need to run actively
 	<-ctx.Done()
 	return nil

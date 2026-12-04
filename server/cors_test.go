@@ -11,7 +11,7 @@ import (
 
 func allowOriginHeader(t *testing.T, url, origin string) string {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodGet, url, http.NoBody)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, http.NoBody)
 	require.NoError(t, err)
 	req.Header.Set("Origin", origin)
 	resp, err := noKeepAlive.Do(req)

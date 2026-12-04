@@ -9,6 +9,9 @@ import (
 )
 
 // setupLogging configures structured logging based on the provided configuration
+// logFileMode is the permission a log file is created with
+const logFileMode = 0o666
+
 func (s *Service) setupLogging(_ context.Context) error {
 	cfg := s.config.Telemetry.Logging
 
@@ -57,7 +60,7 @@ func (s *Service) setupLogging(_ context.Context) error {
 
 	// Configure file output if specified
 	if cfg.FilePath != "" {
-		file, err := os.OpenFile(cfg.FilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
+		file, err := os.OpenFile(cfg.FilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, logFileMode)
 		if err != nil {
 			return fmt.Errorf("failed to open log file: %w", err)
 		}
@@ -91,7 +94,7 @@ func (s *Service) setupLogging(_ context.Context) error {
 	}
 
 	// If we're using a backend like OTLP, we'd configure it here
-	if cfg.Backend == "otlp" && cfg.Endpoint != "" {
+	if cfg.Backend == backendOTLP && cfg.Endpoint != "" {
 		// OTLP logging setup would go here when OpenTelemetry
 		// fully supports the log bridge for Go
 		s.logger.Info("OTLP logging is not fully supported yet in Go OTel SDK")
