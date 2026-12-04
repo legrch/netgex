@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -17,7 +16,6 @@ import (
 	"google.golang.org/grpc/health"
 	healthGrpc "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
-	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/tap"
 
@@ -48,8 +46,6 @@ type Server struct {
 	// finish at once, and no call may start in the meantime
 	refusing   chan struct{}
 	refuseOnce sync.Once
-	// running counts the calls whose handlers have started and not returned
-	running runningCalls
 }
 
 // NewServer creates a new gRPC server
@@ -160,9 +156,11 @@ func (s *Server) PreRun(_ context.Context) error {
 	opts = append(opts, grpc.ChainUnaryInterceptor(s.refuseUnary), grpc.ChainStreamInterceptor(s.refuseStream))
 	// Before the caller's options, which may replace it
 	opts = append(opts, grpc.ConnectionTimeout(s.handshakeBudget()))
-	// Counts every call, whatever interceptors it passes
-	opts = append(opts, grpc.StatsHandler(&s.running))
 	opts = append(opts, s.serverOptions...)
+	// After the caller's options, which may not undo it: a stop then waits for
+	// every handler goroutine, which is how Shutdown knows that nothing is
+	// running any more
+	opts = append(opts, grpc.WaitForHandlers(true))
 	opts = append(opts, grpc.ChainUnaryInterceptor(s.unaryInterceptors...), grpc.ChainStreamInterceptor(s.streamInterceptors...))
 
 	// A grpc.UnaryInterceptor or grpc.StreamInterceptor among the caller's
@@ -252,24 +250,26 @@ func (s *Server) handshakeBudget() time.Duration {
 }
 
 // forceStopGrace is how long Shutdown waits, after the drain period, for a
-// forced stop to complete and for the calls it cut off to return. It is fixed.
-// A stop that has not completed by then is reported as an error rather than
-// waited for: it can wait for a handler that ignores its context, forever.
+// forced stop to complete. It is fixed. A stop that has not completed by then is
+// reported as an error rather than waited for: with WaitForHandlers it waits for
+// every handler, and a handler that ignores its context never returns.
 const forceStopGrace = time.Second
 
 // ErrForcedStopIncomplete is wrapped by the error Shutdown returns when the
-// server could not be stopped by force: transports are still open, or calls are
-// still running.
+// server could not be stopped by force within forceStopGrace: transports may
+// still be open or handlers still running.
 var ErrForcedStopIncomplete = errors.New("grpc: forced stop did not complete")
 
 // Shutdown stops the gRPC server, gracefully for as long as its close timeout
 // allows. It deliberately ignores the deadline of the context: what the servers
 // stopped before it have spent must not cut calls that are still being served.
 //
-// It returns nil only when the server has stopped and no call is running. After
-// the drain period it forces the stop and waits up to forceStopGrace for it to
-// complete and for the handlers it cut off to return; a handler that ignores
-// its context does not, and then the error says how many calls are running.
+// The server is created with grpc.WaitForHandlers, so a stop, graceful or
+// forced, returns only when every connection is closed and every handler
+// goroutine, however late it was dispatched, has returned. Shutdown therefore
+// returns nil exactly when the stop has returned. After the drain period it
+// forces the stop and waits up to forceStopGrace; a handler that ignores its
+// context does not return in that time, and the error says so.
 func (s *Server) Shutdown(_ context.Context) error {
 	s.logger.Info("shutting down gRPC server")
 
@@ -297,74 +297,18 @@ func (s *Server) Shutdown(_ context.Context) error {
 		close(forced)
 	}()
 
-	deadline := time.NewTimer(forceStopGrace)
-	defer deadline.Stop()
-	tick := time.NewTicker(5 * time.Millisecond)
-	defer tick.Stop()
-
-	// A handler that respects its context returns once its transport is closed,
-	// so the stop is judged when both have happened or the grace is over
-	var returned bool
-	for {
-		select {
-		case <-forced:
-			returned = true
-			forced = nil
-		default:
-		}
-		if returned && s.running.count() == 0 {
-			return nil
-		}
-		select {
-		case <-deadline.C:
-			return s.incomplete(returned)
-		case <-tick.C:
-		}
-	}
-}
-
-// incomplete describes a forced stop that did not complete within forceStopGrace.
-func (s *Server) incomplete(stopReturned bool) error {
-	var what string
-	switch running := s.running.count(); {
-	case !stopReturned && running > 0:
-		what = fmt.Sprintf("transports not closed, %s still running", plural(running))
-	case !stopReturned:
-		what = "transports not closed"
-	default:
-		what = fmt.Sprintf("%s still running", plural(running))
-	}
-	s.logger.Error("the gRPC server has not finished stopping, not waiting for it", "state", what)
-	return fmt.Errorf("%w within %s: %s", ErrForcedStopIncomplete, forceStopGrace, what)
-}
-
-func plural(calls int64) string {
-	if calls == 1 {
-		return "1 call"
-	}
-	return fmt.Sprintf("%d calls", calls)
-}
-
-// runningCalls counts the calls that are being served. It is a stats handler
-// because that is the one hook every call passes, whatever interceptors the
-// application passed as server options, and the end of a call is reported when
-// its handler has returned.
-type runningCalls struct{ n atomic.Int64 }
-
-func (c *runningCalls) count() int64 { return c.n.Load() }
-
-func (*runningCalls) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context { return ctx }
-func (*runningCalls) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
-	return ctx
-}
-func (*runningCalls) HandleConn(context.Context, stats.ConnStats) {}
-
-func (c *runningCalls) HandleRPC(_ context.Context, event stats.RPCStats) {
-	switch event.(type) {
-	case *stats.Begin:
-		c.n.Add(1)
-	case *stats.End:
-		c.n.Add(-1)
+	grace := time.NewTimer(forceStopGrace)
+	defer grace.Stop()
+	select {
+	case <-forced:
+		return nil
+	case <-stopped:
+		// The graceful stop finished after all, which waits for handlers too
+		return nil
+	case <-grace.C:
+		s.logger.Error("the gRPC server has not finished stopping, not waiting for it")
+		return fmt.Errorf("%w: stop still in progress after %s; a handler may still be running",
+			ErrForcedStopIncomplete, forceStopGrace)
 	}
 }
 

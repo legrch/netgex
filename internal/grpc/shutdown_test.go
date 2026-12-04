@@ -59,7 +59,13 @@ func (e connEnds) HandleConn(_ context.Context, event stats.ConnStats) {
 }
 
 // stubborn is a streaming handler that ignores its context.
-type stubborn struct{ entered, release, exited chan struct{} }
+type stubborn struct {
+	entered, release, exited chan struct{}
+	once                     *sync.Once
+}
+
+// letGo lets the handler return, once
+func (h stubborn) letGo() { h.once.Do(func() { close(h.release) }) }
 
 func (h stubborn) register(s *grpc.Server) {
 	s.RegisterService(&grpc.ServiceDesc{
@@ -81,8 +87,10 @@ func (h stubborn) register(s *grpc.Server) {
 // runStubborn serves a call that never ends and returns once it is running.
 func runStubborn(t *testing.T, closeTimeout time.Duration, opts ...Option) (*Server, *grpc.ClientConn, stubborn) {
 	t.Helper()
-	h := stubborn{entered: make(chan struct{}), release: make(chan struct{}), exited: make(chan struct{})}
-	t.Cleanup(func() { close(h.release) })
+	h := stubborn{
+		entered: make(chan struct{}), release: make(chan struct{}), exited: make(chan struct{}), once: new(sync.Once),
+	}
+	t.Cleanup(h.letGo)
 
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -139,9 +147,9 @@ func TestServer_ShutdownKeepsItsOwnDrainPeriod(t *testing.T) {
 	assert.GreaterOrEqual(t, time.Since(began), 500*time.Millisecond, "the drain period was cut short")
 }
 
-// With the client gone, GracefulStop waits for the handler while holding the
-// lock a forced stop needs. The handler ignores its context, so it is still
-// running when Shutdown gives up, and Shutdown says so. It does, every time.
+// The handler ignores its context, so it is still running when Shutdown gives
+// up, and Shutdown says so. It does, every time, whether the client has gone
+// (and GracefulStop holds the lock a forced stop needs) or not.
 func TestServer_ShutdownReportsAStopThatDidNotComplete(t *testing.T) {
 	ends := make(connEnds, 4)
 	s, conn, h := runStubborn(t, 500*time.Millisecond, WithOptions(grpc.StatsHandler(ends)))
@@ -151,7 +159,7 @@ func TestServer_ShutdownReportsAStopThatDidNotComplete(t *testing.T) {
 	err := shutdownWithin(t, 5*time.Second, func() error { return s.Shutdown(context.Background()) })
 
 	require.ErrorIs(t, err, ErrForcedStopIncomplete)
-	assert.Contains(t, err.Error(), "1 call still running")
+	assert.Contains(t, err.Error(), "a handler may still be running")
 	select {
 	case <-h.exited:
 		t.Fatal("the handler had finished: this was not a stop that left a call running")
@@ -265,7 +273,6 @@ func TestServer_NoCallRunsAfterShutdown(t *testing.T) {
 
 			err = shutdownWithin(t, 5*time.Second, func() error { return s.Shutdown(context.Background()) })
 			require.ErrorIs(t, err, ErrForcedStopIncomplete, "the stop did not complete, and Shutdown said so")
-			assert.Contains(t, err.Error(), "transports not closed")
 
 			assert.Equal(t, codes.Unavailable, status.Code(do()))
 			assert.Len(t, h.runs, 1, "a call ran after Shutdown returned")
@@ -399,6 +406,7 @@ func runCounted(t *testing.T, opts ...Option) (*Server, *grpc.ClientConn, counte
 	require.NoError(t, s.PreRun(context.Background()))
 	h.register(s.server)
 	go func() { _ = s.Run(context.Background()) }()
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
 
 	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
@@ -510,4 +518,157 @@ func TestServer_ShutdownCutsCallsThatRespectTheirContext(t *testing.T) {
 	receive(t, h.entered)
 
 	require.NoError(t, shutdownWithin(t, 5*time.Second, func() error { return s.Shutdown(context.Background()) }))
+}
+
+// pausingTags is a stats handler that holds the first call it sees in TagRPC:
+// after gRPC has accepted the call and its handler goroutine exists, but before
+// anything of the application has run. A call can sit there while a server shuts
+// down.
+type pausingTags struct {
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func (p *pausingTags) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	p.once.Do(func() {
+		close(p.entered)
+		<-p.release
+	})
+	return ctx
+}
+func (*pausingTags) HandleRPC(context.Context, stats.RPCStats) {}
+func (*pausingTags) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+func (*pausingTags) HandleConn(context.Context, stats.ConnStats) {}
+
+// A call that has been accepted but has not got as far as its handler is not
+// counted by anything the application can see, yet it will run. Shutdown must
+// not report a stopped server while it is there, and the call must be refused
+// when it moves on.
+func TestServer_ShutdownWaitsForACallHeldInTagRPC(t *testing.T) {
+	p := &pausingTags{entered: make(chan struct{}), release: make(chan struct{})}
+	s, conn, h := runCounted(t, WithOptions(grpc.StatsHandler(p)))
+	released := false
+	releaseTag := func() {
+		if !released {
+			released = true
+			close(p.release)
+		}
+	}
+	t.Cleanup(releaseTag)
+
+	result := make(chan error, 1)
+	go func() { result <- watch(conn) }()
+	receive(t, p.entered)
+
+	err := shutdownWithin(t, 10*time.Second, func() error { return s.Shutdown(context.Background()) })
+	require.ErrorIs(t, err, ErrForcedStopIncomplete, "Shutdown reported a stop while a call was still on its way to a handler")
+	assert.Empty(t, h.runs)
+
+	releaseTag()
+	require.Error(t, receive(t, result), "the call went through after the shutdown")
+	assert.Empty(t, h.runs, "the call reached its handler after the shutdown")
+}
+
+// slowToLeave is a streaming handler that, once cancelled, takes a moment to
+// finish, and notes when it has.
+type slowToLeave struct{ cancelled, finish, exited chan struct{} }
+
+func (h slowToLeave) register(s *grpc.Server) {
+	s.RegisterService(&grpc.ServiceDesc{
+		ServiceName: "netgex.test.Slow",
+		HandlerType: (*any)(nil),
+		Streams: []grpc.StreamDesc{{
+			StreamName:    "Wait",
+			ServerStreams: true,
+			Handler: func(_ any, ss grpc.ServerStream) error {
+				<-ss.Context().Done()
+				close(h.cancelled)
+				<-h.finish
+				close(h.exited)
+				return nil
+			},
+		}},
+	}, h)
+}
+
+// Stop returns when every handler has, not when the transports are closed: a
+// handler that needs a moment to leave is waited for, and a nil result means it
+// has left.
+func TestServer_ForcedStopWaitsForHandlersThatRespectTheirContext(t *testing.T) {
+	h := slowToLeave{cancelled: make(chan struct{}), finish: make(chan struct{}), exited: make(chan struct{})}
+	entered := make(chan struct{})
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := l.Addr().String()
+	require.NoError(t, l.Close())
+
+	s := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), 200*time.Millisecond, address,
+		WithOptions(grpc.StatsHandler(beginSignal(entered))))
+	require.NoError(t, s.PreRun(context.Background()))
+	h.register(s.server)
+	go func() { _ = s.Run(context.Background()) }()
+
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	_, err = conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, "/netgex.test.Slow/Wait", grpc.WaitForReady(true))
+	require.NoError(t, err)
+	receive(t, entered)
+
+	// The forced stop cancels the call; the handler finishes only once told to,
+	// which happens after Shutdown has had every chance to return early
+	go func() {
+		<-h.cancelled
+		time.Sleep(100 * time.Millisecond)
+		close(h.finish)
+	}()
+
+	require.NoError(t, shutdownWithin(t, 10*time.Second, func() error { return s.Shutdown(context.Background()) }))
+	select {
+	case <-h.exited:
+	default:
+		t.Fatal("Shutdown returned while a handler was still running")
+	}
+}
+
+// beginSignal is a stats handler that signals the start of the first call.
+type beginSignal chan struct{}
+
+func (beginSignal) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context { return ctx }
+func (b beginSignal) HandleRPC(_ context.Context, event stats.RPCStats) {
+	if _, begun := event.(*stats.Begin); begun {
+		select {
+		case b <- struct{}{}:
+		default:
+		}
+	}
+}
+func (beginSignal) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context { return ctx }
+func (beginSignal) HandleConn(context.Context, stats.ConnStats)                       {}
+
+// A graceful stop waits for a call that finishes within the drain period, and
+// nothing is forced.
+func TestServer_GracefulStopWaitsForHandlersToFinish(t *testing.T) {
+	s, _, h := runStubborn(t, 10*time.Second)
+
+	result := make(chan error, 1)
+	go func() { result <- s.Shutdown(context.Background()) }()
+
+	// Not done while the handler runs
+	select {
+	case err := <-result:
+		t.Fatalf("Shutdown returned while a handler was running: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	h.letGo()
+	require.NoError(t, receive(t, result))
+	select {
+	case <-h.exited:
+	default:
+		t.Fatal("Shutdown returned before the handler")
+	}
 }
