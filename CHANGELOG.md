@@ -117,6 +117,13 @@ defaults behave differently.
   process that was prepared and never ran, so a `Process` must cope with that.
   The telemetry service stops the providers it had started and puts the global
   OpenTelemetry providers and propagators back as it found them.
+- **A process whose `Run` returns an error after the server stopped it now fails
+  `Run`, unless the error is `context.Canceled` or `http.ErrServerClosed`.** Those
+  two are what a worker returning `ctx.Err()` and an HTTP server return when
+  they are stopped, they are not failures, and a clean stop returns nil as in
+  1.2.0. Any other error a `Run` returns once it was stopped is reported, which
+  1.2.0 ignored. A neighbour that ends with `context.Canceled` because another
+  process failed is not added to that failure.
 - **Every process stops with a context of its own that allows `CLOSE_TIMEOUT`,
   instead of one shared by all.** After a slow drain the telemetry service, and
   the processes from `WithProcesses`, used to receive an expired context, and the
@@ -124,7 +131,13 @@ defaults behave differently.
   shutdown is longer now: the gateway, the gRPC server and every other process
   can each use their full `CLOSE_TIMEOUT` in turn. Raise the kill or termination
   grace period of your platform (Kubernetes `terminationGracePeriodSeconds`, for
-  one) to cover your slowest processes, or lower `CLOSE_TIMEOUT`.
+  one) to cover your slowest processes, or lower `CLOSE_TIMEOUT`. In full, the
+  worst case is about (N + 1) x `CLOSE_TIMEOUT` plus one second, where N is the
+  number of processes (the gateway, the gRPC server, the metrics server, pprof
+  when on, telemetry when on, and yours): each is stopped with its own
+  `CLOSE_TIMEOUT`, the gRPC server adds its one-second forced stop, and `Run` then
+  waits up to one more `CLOSE_TIMEOUT` for the processes' `Run` functions to
+  return. After a gRPC stop that did not complete it waits one second instead.
 - **With `WithOTEL`, the server records a span for every call.** Until now the
   unified OpenTelemetry configuration started a provider and recorded no call
   spans unless `TRACING_ENABLED` was also set. Now every RPC gets one server

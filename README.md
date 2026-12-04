@@ -280,8 +280,13 @@ then the gRPC server, each for up to `CLOSE_TIMEOUT`, and whatever is left is
 closed; the metrics and pprof servers stop last. Every other process, the
 telemetry service and those from `WithProcesses` included, is stopped with a
 context of its own that allows `CLOSE_TIMEOUT`, so a slow drain does not leave it
-an expired one. Give the platform's kill timeout room for twice `CLOSE_TIMEOUT`
-plus the same again for each slow process.
+an expired one. Give the platform's kill timeout room for the worst case, about
+(N + 1) x `CLOSE_TIMEOUT` plus one second, where N is the number of processes
+(the gateway, the gRPC server, the metrics server, pprof, telemetry and your own):
+each is stopped with its own `CLOSE_TIMEOUT`, the gRPC server adds a one-second
+forced stop, and `Run` finally waits up to one more `CLOSE_TIMEOUT` for the
+processes' `Run` functions to return (one second after a gRPC stop that did not
+complete). Most shutdowns take a fraction of that.
 
 The gRPC server returns nil from its shutdown only once it has stopped and every
 handler has returned: it is created with `grpc.WaitForHandlers(true)`. After the
