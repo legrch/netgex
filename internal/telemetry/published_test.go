@@ -6,7 +6,11 @@ import (
 	"log"
 	"log/slog"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +22,7 @@ import (
 	"go.opentelemetry.io/otel/baggage"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
@@ -86,6 +91,12 @@ func otelService(t *testing.T) *Service {
 // carries a trace and baggage.
 func injected(t *testing.T) propagation.MapCarrier {
 	t.Helper()
+	return injectedWith(t, otel.GetTextMapPropagator())
+}
+
+// injectedWith is injected for a given propagator.
+func injectedWith(t *testing.T, propagator propagation.TextMapPropagator) propagation.MapCarrier {
+	t.Helper()
 	member, err := baggage.NewMember("user", "alice")
 	require.NoError(t, err)
 	bag, err := baggage.New(member)
@@ -98,7 +109,7 @@ func injected(t *testing.T) propagation.MapCarrier {
 	}))
 
 	carrier := propagation.MapCarrier{}
-	otel.GetTextMapPropagator().Inject(ctx, carrier)
+	propagator.Inject(ctx, carrier)
 	return carrier
 }
 
@@ -118,7 +129,7 @@ func TestService_ShutdownRetiresTheGlobals(t *testing.T) {
 	known := setGlobals(t)
 	s := otelService(t)
 
-	s.Publish()
+	s.Publish(context.Background())
 	require.NotSame(t, known.tracer, otel.GetTracerProvider(), "Publish did not replace the tracer provider")
 	tracerIsNoop, meterIsNoop := isNoop()
 	require.False(t, tracerIsNoop)
@@ -169,7 +180,7 @@ func (s *spyingStop) Shutdown(ctx context.Context) error {
 func TestService_GlobalsAreRetiredBeforeTheProvidersStop(t *testing.T) {
 	setGlobals(t)
 	s := otelService(t)
-	s.Publish()
+	s.Publish(context.Background())
 	published := otel.GetTracerProvider()
 
 	spy := &spyingStop{provider: s.tracer}
@@ -184,7 +195,7 @@ func TestService_GlobalsAreRetiredBeforeTheProvidersStop(t *testing.T) {
 func TestService_GlobalsTheApplicationSetItselfAreLeftAlone(t *testing.T) {
 	setGlobals(t)
 	s := otelService(t)
-	s.Publish()
+	s.Publish(context.Background())
 
 	own, ownMeter, ownPropagator := newMarked(), metricnoop.NewMeterProvider(), propagation.Baggage{}
 	ownLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -208,8 +219,8 @@ func TestService_ServersStoppedInEitherOrderLeaveNoStoppedProvider(t *testing.T)
 		t.Run(name, func(t *testing.T) {
 			setGlobals(t)
 			servers := []*Service{otelService(t), otelService(t)}
-			servers[0].Publish()
-			servers[1].Publish()
+			servers[0].Publish(context.Background())
+			servers[1].Publish(context.Background())
 			require.Same(t, servers[1].traces, otel.GetTracerProvider())
 
 			require.NoError(t, servers[firstToStop].Shutdown(context.Background()))
@@ -292,3 +303,210 @@ func TestShutdownGraceFitsTheServersAllowance(t *testing.T) {
 	assert.LessOrEqual(t, 2*shutdownGrace, 2*time.Second)
 	assert.Greater(t, shutdownGrace, time.Duration(0))
 }
+
+// A server that stops while another one publishes cannot replace what the other
+// has published: the compare and the replace of a retire, and every publication,
+// run under one lock for the whole process. The window between the compare and
+// the replace is held open, so that without the lock the other server would
+// publish inside it.
+func TestService_RetiringServerDoesNotOverwriteAConcurrentPublication(t *testing.T) {
+	setGlobals(t)
+	first, second := otelService(t), otelService(t)
+	first.Publish(context.Background())
+
+	entered := make(chan struct{}, 1)
+	betweenCheckAndReplace = func() {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Cleanup(func() { betweenCheckAndReplace = func() {} })
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- first.Shutdown(context.Background()) }()
+	<-entered
+	second.Publish(context.Background())
+	require.NoError(t, <-stopped)
+
+	assert.Same(t, second.traces, otel.GetTracerProvider(), "the retiring server replaced the provider of the other one")
+	assert.Same(t, second.meter, otel.GetMeterProvider(), "the retiring server replaced the meter provider of the other one")
+	assert.Contains(t, injected(t), "traceparent", "the retiring server retired the propagator of the other one")
+}
+
+// Servers that publish and stop at the same time, from many goroutines, leave no
+// provider behind that does something once every one of them has stopped.
+func TestService_ServersPublishingAndStoppingConcurrentlyLeaveNothingPublished(t *testing.T) {
+	setGlobals(t)
+	const servers, rounds = 4, 5
+	for range rounds {
+		group := make([]*Service, servers)
+		for i := range group {
+			group[i] = otelService(t)
+		}
+		var wg sync.WaitGroup
+		for _, s := range group {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s.Publish(context.Background())
+				_ = s.Shutdown(context.Background())
+			}()
+		}
+		wg.Wait()
+
+		tracerIsNoop, meterIsNoop := isNoop()
+		require.True(t, tracerIsNoop, "a provider is still published")
+		require.True(t, meterIsNoop, "a provider is still published")
+		require.Empty(t, injected(t))
+	}
+}
+
+const propagatorChild = "NETGEX_PROPAGATOR_CHILD"
+
+// A propagator taken before the server published its own, which is the default
+// one of the SDK, a proxy bound for good to the first propagator ever set, stops
+// carrying anything when the server stops. It runs in a process of its own: the
+// binding happens once per process.
+func TestService_PropagatorTakenBeforePublishIsSilentAfterShutdown(t *testing.T) {
+	if os.Getenv(propagatorChild) == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestService_PropagatorTakenBeforePublishIsSilentAfterShutdown$", "-test.count=1", "-test.v")
+		cmd.Env = append(os.Environ(), propagatorChild+"=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		assert.Contains(t, string(out), "--- PASS: TestService_PropagatorTakenBeforePublishIsSilentAfterShutdown ", "the child did not run the test")
+		return
+	}
+
+	early := otel.GetTextMapPropagator() // the default one, before anything is set
+	s := otelService(t)
+	s.Publish(context.Background())
+	require.Contains(t, injectedWith(t, early), "traceparent", "the early propagator does not reach the published one")
+
+	require.NoError(t, s.Shutdown(context.Background()))
+
+	carrier := injectedWith(t, early)
+	assert.NotContains(t, carrier, "traceparent", "the early propagator still carries the trace")
+	assert.NotContains(t, carrier, "baggage", "the early propagator still carries the baggage")
+	assert.Empty(t, early.Fields())
+}
+
+// A start that is abandoned in the middle of its publication publishes no more,
+// and retires what it has published: the context ends while a change is under way.
+func TestService_PublishAbandonedInTheMiddleRetiresWhatItPublished(t *testing.T) {
+	s := quietService()
+	var retired, later atomic.Bool
+	blocking, release := make(chan struct{}), make(chan struct{})
+	s.afterPreRun(func() func() { return func() { retired.Store(true) } })
+	s.afterPreRun(func() func() {
+		close(blocking)
+		<-release
+		return func() { retired.Store(true) }
+	})
+	s.afterPreRun(func() func() { later.Store(true); return func() {} })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); s.Publish(ctx) }()
+	<-blocking
+	cancel()
+	close(release)
+	<-done
+
+	assert.True(t, retired.Load(), "what was published before the cancellation was not retired")
+	assert.False(t, later.Load(), "a change was published after the context ended")
+	assert.Empty(t, s.retire, "published changes are left behind")
+}
+
+// panicOn is a log handler that runs how when it is given the message msg.
+type panicOn struct {
+	slog.Handler
+	msg string
+	how func()
+}
+
+func (h panicOn) Handle(ctx context.Context, r slog.Record) error {
+	if r.Message == h.msg {
+		h.how()
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+func (h panicOn) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return panicOn{Handler: h.Handler.WithAttrs(attrs), msg: h.msg, how: h.how}
+}
+
+func (h panicOn) WithGroup(name string) slog.Handler {
+	return panicOn{Handler: h.Handler.WithGroup(name), msg: h.msg, how: h.how}
+}
+
+// providerStopped reports whether the provider of s has been stopped: a stopped
+// SDK provider hands out tracers that record nothing.
+func providerStopped(t *testing.T, s *Service) bool {
+	t.Helper()
+	require.NotNil(t, s.tracer, "the trace provider was not registered for cleanup")
+	provider, ok := s.tracer.(*sdktrace.TracerProvider)
+	require.True(t, ok)
+	_, span := provider.Tracer("probe").Start(context.Background(), "probe")
+	defer span.End()
+	return !span.IsRecording()
+}
+
+// A PreRun that ends without finishing, by a panic or by runtime.Goexit, stops
+// the providers it had started, as one that returns an error does: the server
+// does not call Shutdown on a process that was not prepared. The provider is
+// registered for it as soon as it exists, before anything that can fail after it.
+func TestService_PreRunThatDoesNotFinishStopsItsProviders(t *testing.T) {
+	ends := map[string]func(){
+		"panic":  func() { panic("a logger that panics") },
+		"goexit": runtime.Goexit,
+	}
+	for name, how := range ends {
+		t.Run(name, func(t *testing.T) {
+			endpoint := httptest.NewServer(&collector{})
+			t.Cleanup(endpoint.Close)
+			cfg := config.NewConfig()
+			cfg.Telemetry.OTEL.Enabled = true
+			cfg.Telemetry.OTEL.SampleRate = 1
+			cfg.Telemetry.OTEL.Endpoint = strings.TrimPrefix(endpoint.URL, "http://")
+			handler := panicOn{Handler: slog.NewTextHandler(io.Discard, nil), msg: "OTLP tracing initialized", how: how}
+			s := NewService(slog.New(handler), cfg, prometheus.NewRegistry())
+
+			done := make(chan any, 1)
+			go func() {
+				defer func() { done <- recover() }()
+				_ = s.PreRun(context.Background())
+			}()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("PreRun did not end")
+			}
+
+			assert.True(t, providerStopped(t, s), "the trace provider of a PreRun that did not finish is still running")
+		})
+	}
+}
+
+// A provider gets a context made when its turn comes, not the one the caller
+// has, which can end inside the call and cut the flush off.
+func TestService_ShutdownContextOfAProviderDoesNotEndWithTheCallers(t *testing.T) {
+	s := quietService()
+	var err error
+	s.tracer = stopFunc(func(ctx context.Context) error {
+		time.Sleep(150 * time.Millisecond)
+		err = ctx.Err()
+		return err
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	require.NoError(t, s.Shutdown(ctx))
+	assert.NoError(t, err, "the context of the provider ended with the caller's")
+}
+
+// stopFunc is a provider that stops by running a function.
+type stopFunc func(context.Context) error
+
+func (f stopFunc) Shutdown(ctx context.Context) error { return f(ctx) }

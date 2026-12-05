@@ -50,21 +50,16 @@ func (s *Service) setupOTEL(ctx context.Context) error {
 
 	// Set up tracing if enabled
 	if cfg.TracesEnabled {
-		traceProvider, err := s.setupOTELTracing(ctx, &cfg, res, headers)
-		if err != nil {
+		if _, err := s.setupOTELTracing(ctx, &cfg, res, headers); err != nil {
 			return fmt.Errorf("failed to set up OTEL tracing: %w", err)
 		}
-		s.tracer = traceProvider
-		s.traces = traceProvider
 	}
 
 	// Set up metrics if enabled
 	if cfg.MetricsEnabled {
-		meterProvider, err := s.setupOTELMetrics(ctx, &cfg, res, headers)
-		if err != nil {
+		if _, err := s.setupOTELMetrics(ctx, &cfg, res, headers); err != nil {
 			return fmt.Errorf("failed to set up OTEL metrics: %w", err)
 		}
-		s.meter = meterProvider
 	}
 
 	// TODO: Set up logging if enabled when OTLP logging is fully supported
@@ -108,6 +103,10 @@ func (s *Service) setupOTELTracing(
 		sdktrace.WithResource(res),
 		sdktrace.WithSampler(sdktrace.TraceIDRatioBased(cfg.SampleRate)),
 	)
+
+	// The service stops it, from the moment it exists, whatever happens next
+	s.tracer = tp
+	s.traces = tp
 
 	// Made global by PreRun once everything has succeeded
 	s.afterPreRun(func() func() {
@@ -162,6 +161,9 @@ func (s *Service) setupOTELMetrics(
 		metric.WithReader(reader),
 		metric.WithResource(res),
 	)
+
+	// The service stops it, from the moment it exists, whatever happens next
+	s.meter = mp
 
 	// Made global by PreRun once everything has succeeded
 	s.afterPreRun(func() func() { return publishMeterProvider(mp) })

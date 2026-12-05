@@ -81,15 +81,20 @@ func (s *Service) PreRun(ctx context.Context) (err error) {
 
 	// A failure part-way leaves the providers that did start running, with no
 	// one to stop them: the server returns without calling Shutdown on a process
-	// whose preparation failed. Nothing has been published to the process-wide
-	// OpenTelemetry state by then: that happens in Publish, once the whole server
-	// is up, so there is nothing to take back, and a failure cannot overwrite what
-	// another server installed in the meantime.
+	// whose preparation failed. A panic does the same, and so does runtime.Goexit,
+	// neither of which is an error that is returned, so the cleanup depends on
+	// PreRun having finished, not on its result. Nothing has been published to the
+	// process-wide OpenTelemetry state by then: that happens in Publish, once the
+	// whole server is up, so there is nothing to take back, and a failure cannot
+	// overwrite what another server installed in the meantime.
+	completed := false
 	defer func() {
-		if err == nil {
+		if completed && err == nil {
 			return
 		}
+		s.mu.Lock()
 		s.publish = nil
+		s.mu.Unlock()
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.config.CloseTimeout)
 		defer cancel()
 		if shutdownErr := s.Shutdown(cleanup); shutdownErr != nil {
@@ -126,6 +131,7 @@ func (s *Service) PreRun(ctx context.Context) (err error) {
 		return fmt.Errorf("failed to set up profiling: %w", err)
 	}
 
+	completed = true
 	return nil
 }
 
@@ -136,17 +142,27 @@ func (s *Service) PreRun(ctx context.Context) (err error) {
 // port that is taken, would otherwise leave the globals, which the SDK binds the
 // first time they are set, pointing at providers that are about to be stopped.
 //
-// A start that is abandoned just as it publishes, because the context ended
-// between the check and the call, publishes anyway: the Shutdown that follows
-// retires what was published, so the window is harmless.
-func (s *Service) Publish() {
+// It runs with the process-wide lock held, and looks at ctx between one change
+// and the next: a start that is abandoned in the middle retires what it has
+// published and publishes no more. A change that is under way is not interrupted,
+// so the Shutdown that follows an abandoned start still has something to retire.
+func (s *Service) Publish(ctx context.Context) {
+	globalsMu.Lock()
+	defer globalsMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	for _, set := range s.publish {
+		if ctx.Err() != nil {
+			break
+		}
 		s.retire = append(s.retire, set())
 	}
 	s.publish = nil
+
+	if ctx.Err() != nil {
+		s.retireLocked()
+	}
 }
 
 // unpublish retires what Publish made, newest first: each global that is still
@@ -156,14 +172,22 @@ func (s *Service) Publish() {
 // runs before the providers are stopped: a global must never point at a provider
 // that is no longer running.
 func (s *Service) unpublish() {
+	globalsMu.Lock()
+	defer globalsMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.retireLocked()
+	s.publish = nil
+}
+
+// retireLocked retires what has been published, newest first. The process-wide
+// lock and s.mu are held.
+func (s *Service) retireLocked() {
 	for i := len(s.retire) - 1; i >= 0; i-- {
 		s.retire[i]()
 	}
 	s.retire = nil
-	s.publish = nil
 }
 
 // afterPreRun queues a change to the process-wide OpenTelemetry state, which
@@ -187,9 +211,33 @@ func (*Service) Run(ctx context.Context) error {
 	return nil
 }
 
+// providerContext returns the context a provider is stopped with: it ends after
+// the time that is left of ctx or shutdownGrace, whichever is longer, counted from
+// now, and it does not end when ctx is cancelled. A ctx with no deadline that has
+// not ended is used as it is.
+func providerContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	grace := shutdownGrace
+	if ctx.Err() == nil {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			return ctx, func() {}
+		}
+		grace = max(grace, time.Until(deadline))
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), grace)
+}
+
+// logSafely writes an informational line, and survives a logger that panics.
+func (s *Service) logSafely(msg string) {
+	defer func() { _ = recover() }()
+	s.logger.Info(msg)
+}
+
 // Shutdown gracefully terminates telemetry components
 func (s *Service) Shutdown(ctx context.Context) error {
-	s.logger.Info("shutting down telemetry services")
+	// The rollback of a failed start runs this, and must not depend on a logger
+	// that panics
+	s.logSafely("shutting down telemetry services")
 
 	// First the process-wide providers of this service are retired
 	s.unpublish()
@@ -202,15 +250,12 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		// The SDK's providers look at the context before they stop their workers:
 		// one that has ended already makes Shutdown mark the provider as shut down
 		// and return, and the batch processor goes on running for good, with
-		// nothing left that could stop it. So each provider is given a short time of
-		// its own when the context has ended by its turn, which an earlier one
-		// that took all the time left makes of it.
-		providerCtx := ctx
-		if ctx.Err() != nil {
-			var cancel context.CancelFunc
-			providerCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), shutdownGrace)
-			defer cancel()
-		}
+		// nothing left that could stop it. A context that ends inside the call
+		// stops the flush half way. So each provider gets a context of its own, made
+		// when its turn comes: the time that is left, or the grace, whichever is
+		// longer, since an earlier provider may have taken all of it.
+		providerCtx, cancel := providerContext(ctx)
+		defer cancel()
 		if err := provider.Shutdown(providerCtx); err != nil {
 			errs = append(errs, fmt.Errorf("%s shutdown: %w", name, err))
 		}

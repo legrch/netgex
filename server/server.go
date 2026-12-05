@@ -253,14 +253,14 @@ func (s *Server) preRun(ctx context.Context, processes []Process, i int) error {
 // one that failed leaves nothing behind that points at providers about to be
 // stopped.
 func (s *Server) waitForStop(
-	ctx context.Context, errCh <-chan error, registered <-chan struct{}, publish func(),
+	ctx context.Context, errCh <-chan error, registered <-chan struct{}, publish func(context.Context),
 ) []error {
 	for {
 		select {
 		case <-registered:
 			registered = nil
 			if ctx.Err() == nil && len(errCh) == 0 {
-				publish()
+				publish(ctx)
 			}
 		case <-ctx.Done():
 			s.logger.Info("context canceled, shutting down")
@@ -490,7 +490,7 @@ func joinErrors(errs []error) error { return errjoin.Join(errs...) }
 // process-wide ones, and is to be called once every process has been prepared.
 func (s *Server) buildProcesses() *assembly {
 	processes := slices.Clone(s.processes)
-	publish := func() {}
+	publish := func(context.Context) {}
 	// The chain, outermost first: the outer recovery, then request logging, then
 	// what the telemetry service records, then a middle recovery, then the
 	// interceptors of the application, then the inner recovery, then the handler.
@@ -626,7 +626,7 @@ type assembly struct {
 	health *health.Server
 	// publish, never nil, makes the telemetry providers the process-wide ones. It
 	// is to be called once the start has succeeded
-	publish func()
+	publish func(context.Context)
 	// registered is closed once the gateway has registered its handlers
 	registered <-chan struct{}
 }

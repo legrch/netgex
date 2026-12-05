@@ -427,7 +427,7 @@ func TestWaitForStop_PublishesOnlyAStartThatSucceeded(t *testing.T) {
 		published := make(chan struct{}, 1)
 		done := make(chan []error, 1)
 		go func() {
-			done <- srv.waitForStop(ctx, make(chan error, 1), registered(), func() { published <- struct{}{} })
+			done <- srv.waitForStop(ctx, make(chan error, 1), registered(), func(context.Context) { published <- struct{}{} })
 		}()
 
 		receive(t, published)
@@ -440,7 +440,7 @@ func TestWaitForStop_PublishesOnlyAStartThatSucceeded(t *testing.T) {
 		cancel()
 		var publications int
 		for range 200 {
-			srv.waitForStop(ctx, make(chan error, 1), registered(), func() { publications++ })
+			srv.waitForStop(ctx, make(chan error, 1), registered(), func(context.Context) { publications++ })
 		}
 		assert.Zero(t, publications, "an abandoned start was published")
 	})
@@ -451,7 +451,7 @@ func TestWaitForStop_PublishesOnlyAStartThatSucceeded(t *testing.T) {
 		for range 200 {
 			errCh := make(chan error, 1)
 			errCh <- failure
-			errs := srv.waitForStop(context.Background(), errCh, registered(), func() { publications++ })
+			errs := srv.waitForStop(context.Background(), errCh, registered(), func(context.Context) { publications++ })
 			require.Equal(t, []error{failure}, errs)
 		}
 		assert.Zero(t, publications, "a start with a failed process was published")
@@ -461,7 +461,7 @@ func TestWaitForStop_PublishesOnlyAStartThatSucceeded(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		var publications int
-		srv.waitForStop(ctx, make(chan error, 1), make(chan struct{}), func() { publications++ })
+		srv.waitForStop(ctx, make(chan error, 1), make(chan struct{}), func(context.Context) { publications++ })
 		assert.Zero(t, publications)
 	})
 }

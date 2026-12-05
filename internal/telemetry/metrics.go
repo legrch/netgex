@@ -61,9 +61,11 @@ func (s *Service) setupMetrics(ctx context.Context) error {
 			metric.WithResource(res),
 		)
 
+		// The service stops it, from the moment it exists, whatever happens next
+		s.meter = mp
+
 		// Made global by PreRun once everything has succeeded
 		s.afterPreRun(func() func() { return publishMeterProvider(mp) })
-		s.meter = mp
 		s.logger.Info("initialized OTLP metrics exporter", "endpoint", cfg.Endpoint)
 
 	default:

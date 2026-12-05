@@ -84,11 +84,13 @@ func (s *Service) setupTracing(ctx context.Context) error {
 		sdktrace.WithSampler(sdktrace.TraceIDRatioBased(cfg.SampleRate)),
 	)
 
+	// The service stops it, from the moment it exists, whatever happens next
+	s.tracer = tp
+	s.traces = tp
+
 	// The global provider serves spans started with otel.Tracer. The spans of
 	// this server's calls use tp itself, whatever the global one becomes.
 	s.afterPreRun(func() func() { return publishTracerProvider(tp) })
-	s.tracer = tp
-	s.traces = tp
 
 	s.logger.Info("tracing initialized successfully",
 		"backend", cfg.Backend,
