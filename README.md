@@ -301,11 +301,13 @@ turns that panic into `codes.Internal` there. A panic is counted and logged once
 where it is first recovered.
 
 The gateway registers its handlers (`RegisterHTTP` of each service) in `Run`,
-after the gRPC server has begun to serve, so a registrar may call it: with a
-blocking dial or a readiness check, for one. If a registrar fails, `Run` returns
-its error, and the OpenTelemetry providers and the log level of the default
-logger, which become process-wide only after the registration, are left as they
-were.
+after the gRPC server has signaled that it serves (immediately before `Serve`), so
+a registrar may call it: with a dial and a readiness check or a call with a
+deadline, for one. If a registrar fails, `Run` returns its error, and the
+OpenTelemetry providers and the default logger, which become process-wide only
+after the registration, are left as they were. They are put back when the server
+stops, before its providers do. `LOG_LEVEL` is applied to the default logger at
+the start of `Run`.
 
 Three limits of this chain are accepted, and not bugs:
 

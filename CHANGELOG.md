@@ -124,7 +124,16 @@ defaults behave differently.
   providers, as they were. That holds for
   `slog.SetDefault` too, with the `global` logging backend: it is called with the
   providers, no longer in `PreRun`. Everything that can fail in starting a server
-  now fails before that point.
+  now fails before that point. The publication is undone when the telemetry
+  service stops, before its providers are stopped: the tracer, meter, propagator
+  and default logger (and the writer and flags of the `log` package, which setting
+  the default logger changes) that were there before are put back, wherever the
+  global is still the one the server set, so a process that fails a moment after
+  the publication is not left pointing at stopped providers. Servers stopped in
+  any order do not give each other a stopped provider back. The SDK binds the
+  tracers taken from its default provider to the first provider ever set, and
+  cannot unbind them: those tracers keep delegating to it, and record nothing once
+  it is stopped.
 - **The gRPC, gateway, metrics and pprof servers bind their addresses in
   `PreRun`, before they serve, not in `Run`.** An address that is taken now fails
   the start before any process runs, and before the telemetry providers are made
@@ -133,12 +142,19 @@ defaults behave differently.
   its `PreRun` is an error (`netgex/grpc: Run before PreRun`).
 - **The gateway registers its handlers in `Run`, after the gRPC server serves, and
   the telemetry providers, with the level of the default logger, become global once
-  that has succeeded.** `RegisterHTTP` of a registrar may therefore talk to the gRPC
-  server, with a blocking dial or a readiness call, as it could at 1.2.0, where the
-  processes started together. A registrar that fails ends the start with its error
-  and leaves the global providers and the default logger as they were; so does a
-  start that is abandoned, because the context of `Run` ended, before that point.
-  A line is logged before the registration starts.
+  that has succeeded.** The gateway waits for the gRPC server's signal that it
+  serves, given immediately before `Serve`, and registers after it, so
+  `RegisterHTTP` of a registrar may talk to the gRPC server, with a dial and a call
+  with a deadline of its own, as it could at 1.2.0, where the processes started
+  together. A registrar that fails ends the start with its error and leaves the
+  global providers and the default logger as they were; so does a start that is
+  abandoned, because the context of `Run` ended, or one in which a process has
+  failed, before that point. A line is logged before the registration starts. The
+  providers become global after the registration, so after `StartupDelay`, which
+  starts with the processes: spans started with `otel.Tracer` in that window go to
+  the SDK's default provider, which records nothing. The level of the default
+  logger (`LOG_LEVEL`) is the application's own setting and is applied first thing
+  in `Run`, as at 1.2.0; only `slog.SetDefault` waits.
 - A drain of the gateway, metrics or pprof server that ran out of time, when
   closing the connections then worked, is returned as that one error, not as a
   join of it with nil.
@@ -155,9 +171,13 @@ defaults behave differently.
   not dropped with it. Only a chain of single wrappers, `fmt.Errorf` with one
   `%w`, that ends in one of them counts as a stop. A status error with
   `codes.Canceled`, what a client call returns when its context ends, counts as
-  one too, under the same rule. The shape of an error is checked before what it
-  says, and an `Unwrap` or `GRPCStatus` that panics makes the answer "failure". A neighbor that ends with `context.Canceled`
-  because another process failed is not added to that failure.
+  one too, under the same rule. The whole chain is walked first, under one
+  recover: a joined error anywhere in it, a node that is neither a wrapper of one
+  error nor one of those errors, a chain that does not end in one of them, a
+  `GRPCStatus` or `Unwrap` that panics, and a chain that is too long or leads back
+  to itself all make the answer "failure", whatever the nodes before them say. A
+  neighbor that ends with `context.Canceled` because another process failed is not
+  added to that failure.
 - **`Run` returns an error when a process is still running after it was stopped.**
   After stopping every process it waits up to `CLOSE_TIMEOUT` (one second after a
   gRPC stop that did not complete) for their `Run` methods to return. One that has
@@ -171,8 +191,12 @@ defaults behave differently.
 - **Every process stops with a context of its own that allows `CLOSE_TIMEOUT`,
   instead of one shared by all.** After a slow drain the telemetry service, and
   the processes from `WithProcesses`, used to receive an expired context, and the
-  OpenTelemetry providers shut down without flushing. The worst case of a
-  shutdown is longer now: the gateway, the gRPC server and every other process
+  OpenTelemetry providers shut down without flushing. The telemetry service also
+  looks at the context at the turn of each provider, the trace provider and then
+  the meter provider: one that finds it ended, because the one before it used all
+  the time or because it was given an ended one, gets one second of its own, so
+  the SDK stops its worker and flushes rather than returning at once. The worst
+  case of a shutdown is longer now: the gateway, the gRPC server and every other process
   can each use their full `CLOSE_TIMEOUT` in turn. Raise the kill or termination
   grace period of your platform (Kubernetes `terminationGracePeriodSeconds`, for
   one) to cover your slowest processes, or lower `CLOSE_TIMEOUT`. In full, the
@@ -193,9 +217,16 @@ defaults behave differently.
   where it is first recovered. The outer recovery wraps the request
   logging too, and a call whose returned error panics when its code is read (a
   typed nil receiver in its `GRPCStatus` or `Error` method) is answered with
-  `codes.Internal` instead of ending the process. The recovery interceptors read
-  the returned error themselves, so this holds with request logging and telemetry
-  off, which is the default. A panic that only the outer recovery catches (one in
+  `codes.Internal` instead of ending the process. Every recovery reads the returned
+  error inside its own guard, and the outer one, the last before gRPC, answers with
+  the status error gRPC would have made of it (the code, message and details of a
+  status error; `Canceled` or `DeadlineExceeded` for a context error, also when
+  wrapped; `Unknown` for any other), so gRPC calls no method of the application's
+  error when it answers, and a panic in `Error`, `Is`, `As`, `Unwrap` or
+  `GRPCStatus` is a recovered panic of the call. This holds with request logging
+  and telemetry off, which is the default. Your interceptors and the other
+  recoveries see the error the handler returned, not a copy of it, so one that
+  maps the errors of your domain to codes still finds them. A panic that only the outer recovery catches (one in
   the telemetry, or in an interceptor passed as a server option) gets the panic
   log line but no `rpc` completion line, as the logging does not see that call. Accepted limits: interceptors you pass as
   `grpc.ChainUnaryInterceptor` or `grpc.ChainStreamInterceptor` server options

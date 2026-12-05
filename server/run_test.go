@@ -610,6 +610,88 @@ func TestEndedByStop(t *testing.T) {
 	assert.False(t, endedByStop(ended, ended, fmt.Errorf("x: %w", (*brokenWrapper)(nil))))
 }
 
+// panickingWrapper panics in Unwrap, whatever the receiver.
+type panickingWrapper struct{}
+
+func (panickingWrapper) Error() string { return "panicking wrapper" }
+func (panickingWrapper) Unwrap() error { panic("Unwrap") }
+
+// canceledWrapper wraps one error, which it may not have, and says it was canceled.
+type canceledWrapper struct{ inner error }
+
+func (canceledWrapper) Error() string              { return "canceled, and more" }
+func (canceledWrapper) GRPCStatus() *status.Status { return status.New(codes.Canceled, "canceled") }
+func (c canceledWrapper) Unwrap() error            { return c.inner }
+
+// wrapperOf is a wrapper that says nothing of itself.
+type wrapperOf struct{ inner error }
+
+func (wrapperOf) Error() string   { return "wrapper" }
+func (w wrapperOf) Unwrap() error { return w.inner }
+
+// loop is a wrapper of itself.
+type loop struct{}
+
+func (loop) Error() string   { return "loop" }
+func (l loop) Unwrap() error { return l }
+
+// An error counts as the stop only when the whole chain has been walked and has
+// shown nothing but wrappers of one error and, at its end, an error of a stop:
+// whatever else is found anywhere in it, a join, a leaf of its own, a method that
+// panics, makes it a failure, and so does anything said before that.
+func TestOnlyAStop(t *testing.T) {
+	canceled := status.Error(codes.Canceled, "canceled")
+	boom := errors.New("boom")
+	var deep error = context.Canceled
+	for range maxStopChain + 1 {
+		deep = fmt.Errorf("w: %w", deep)
+	}
+
+	for name, tc := range map[string]struct {
+		err  error
+		stop bool
+	}{
+		"canceled":                          {context.Canceled, true},
+		"server closed":                     {http.ErrServerClosed, true},
+		"server stopped":                    {grpc.ErrServerStopped, true},
+		"canceled status":                   {canceled, true},
+		"wrapped":                           {fmt.Errorf("a: %w", fmt.Errorf("b: %w", context.Canceled)), true},
+		"wrapped status":                    {fmt.Errorf("a: %w", canceled), true},
+		"wrapper of a status that stops":    {wrapperOf{canceled}, true},
+		"canceled wrapper of nothing":       {canceledWrapper{}, true},
+		"canceled wrapper of a stop":        {canceledWrapper{context.Canceled}, true},
+		"wrapper of nothing":                {wrapperOf{}, false},
+		"other":                             {boom, false},
+		"other status":                      {status.Error(codes.Unavailable, "down"), false},
+		"wrapped other":                     {fmt.Errorf("a: %w", boom), false},
+		"net.ErrClosed":                     {net.ErrClosed, false},
+		"join":                              {errors.Join(context.Canceled), false},
+		"join with a failure":               {errors.Join(context.Canceled, boom), false},
+		"failure joined first":              {errors.Join(boom, context.Canceled), false},
+		"wrapped join":                      {fmt.Errorf("a: %w", errors.Join(context.Canceled, boom)), false},
+		"two verbs":                         {fmt.Errorf("a: %w, %w", context.Canceled, boom), false},
+		"canceled wrapper of a join":        {canceledWrapper{errors.Join(boom)}, false},
+		"canceled wrapper of a failure":     {canceledWrapper{boom}, false},
+		"canceled wrapper of a wrapped one": {canceledWrapper{fmt.Errorf("x: %w", boom)}, false},
+		"stop that wraps a failure":         {wrapperOf{canceledWrapper{boom}}, false},
+		"unreadable wrapper":                {panickingWrapper{}, false},
+		"unreadable wrapper of a stop":      {fmt.Errorf("a: %w", panickingWrapper{}), false},
+		"unreadable status":                 {(*poisoned)(nil), false},
+		"unreadable status after a stop":    {fmt.Errorf("a: %w", (*poisoned)(nil)), false},
+		"canceled join":                     {canceledJoin{errs: []error{boom}}, false},
+		"wrapped canceled join":             {fmt.Errorf("x: %w", canceledJoin{}), false},
+		"nil receiver":                      {(*brokenWrapper)(nil), false},
+		"wrapped nil receiver":              {fmt.Errorf("x: %w", (*brokenWrapper)(nil)), false},
+		"a loop":                            {loop{}, false},
+		"a chain that is too long":          {deep, false},
+		"nil":                               {nil, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.stop, onlyAStop(tc.err))
+		})
+	}
+}
+
 // canceledJoin has a Canceled status and carries other errors.
 type canceledJoin struct{ errs []error }
 

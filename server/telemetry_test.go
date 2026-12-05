@@ -24,6 +24,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
+
+	"github.com/legrch/netgex/internal/gateway"
+	grpcserver "github.com/legrch/netgex/internal/grpc"
 )
 
 // collector records what an OTLP exporter sends to it.
@@ -308,30 +311,43 @@ func TestServer_GatewayRegistrarCanCallTheGRPCServer(t *testing.T) {
 	require.NoError(t, r.stop(t))
 }
 
-// cancelingService abandons the start: the gRPC server registers it in its
-// PreRun, after the telemetry has been prepared, and it cancels the context of Run.
-type cancelingService struct {
-	calls
-	cancel context.CancelFunc
+// A process that fails as soon as the providers are the process-wide ones.
+type failingAfterPublish struct {
+	published func() bool
+	err       error
 }
 
-func (c cancelingService) RegisterGRPC(s *grpc.Server) {
-	c.cancel()
-	c.calls.RegisterGRPC(s)
+func (failingAfterPublish) PreRun(context.Context) error   { return nil }
+func (failingAfterPublish) Shutdown(context.Context) error { return nil }
+func (f failingAfterPublish) Run(ctx context.Context) error {
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for !f.published() {
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			return nil
+		case <-time.After(5 * time.Second):
+			return errors.New("the providers were not published")
+		}
+	}
+	return f.err
 }
 
-// A start that is abandoned after its providers were prepared does not make them
-// the process-wide ones, to shut them down a moment later.
-func TestServer_AbandonedStartLeavesTheGlobalProvidersAlone(t *testing.T) {
-	previous := otel.GetTracerProvider()
-	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+// A server that fails the moment its providers have been published does not
+// leave the process with providers that have been stopped, nor with its logger:
+// once Run returns, the process-wide state is what it was.
+func TestServer_ProcessFailingAfterThePublicationGivesTheGlobalsBack(t *testing.T) {
+	previous, previousLogger := otel.GetTracerProvider(), slog.Default()
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		slog.SetDefault(previousLogger)
+	})
 
-	c := &collector{}
-	endpoint := httptest.NewServer(c)
+	endpoint := httptest.NewServer(&collector{})
 	t.Cleanup(endpoint.Close)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	failure := errors.New("worker failed")
 	srv := NewServer(
 		WithLogger(quietLogger()),
 		WithGRPCAddress(freeAddress(t)),
@@ -340,33 +356,152 @@ func TestServer_AbandonedStartLeavesTheGlobalProvidersAlone(t *testing.T) {
 		WithPprofAddress(freeAddress(t)),
 		WithCloseTimeout(2*time.Second),
 		WithTelemetry(), WithOTEL(strings.TrimPrefix(endpoint.URL, "http://"), true),
-		WithServices(cancelingService{calls{func() error { return nil }}, cancel}),
+		WithProcesses(failingAfterPublish{
+			published: func() bool { return otel.GetTracerProvider() != previous && slog.Default() != previousLogger },
+			err:       failure,
+		}),
 	)
+	srv.cfg.Telemetry.Logging.Enabled = true
+	srv.cfg.Telemetry.Logging.Backend = "global"
 
-	require.NoError(t, srv.Run(ctx))
+	err := srv.Run(context.Background())
 
-	assert.Same(t, previous, otel.GetTracerProvider(), "an abandoned start replaced the tracer provider")
+	require.ErrorIs(t, err, failure)
+	assert.Same(t, previous, otel.GetTracerProvider(), "the process was left with the tracer provider of a stopped server")
+	assert.Same(t, previousLogger, slog.Default(), "the process was left with the logger of a stopped server")
 }
 
-// The level of the default logger is process-wide state as well: an abandoned
-// start leaves it as it was.
-func TestServer_AbandonedStartLeavesTheDefaultLogLevelAlone(t *testing.T) {
+// The level of the default logger is the application's own setting, applied at
+// the start as it always was, whatever becomes of the start.
+func TestServer_LogLevelIsSetAtTheStart(t *testing.T) {
 	previous := slog.SetLogLoggerLevel(slog.LevelWarn)
 	t.Cleanup(func() { slog.SetLogLoggerLevel(previous) })
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	cancel()
 	srv := NewServer( // no logger of its own: it takes the default one, and its level
 		WithGRPCAddress(freeAddress(t)),
 		WithHTTPAddress(freeAddress(t)),
 		WithMetricsAddress(freeAddress(t)),
 		WithPprofAddress(freeAddress(t)),
 		WithCloseTimeout(2*time.Second),
-		WithServices(cancelingService{calls{func() error { return nil }}, cancel}),
 	)
 	srv.cfg.LogLevel = "debug"
 
 	require.NoError(t, srv.Run(ctx))
 
-	assert.Equal(t, slog.LevelWarn, slog.SetLogLoggerLevel(slog.LevelWarn), "an abandoned start changed the log level")
+	assert.Equal(t, slog.LevelDebug, slog.SetLogLoggerLevel(slog.LevelWarn), "the level of LOG_LEVEL was not applied")
+}
+
+// The start has not succeeded until the gateway has registered its handlers, and
+// providers are published only by a start that has: one that was abandoned, or
+// that a process has failed already, publishes nothing. The channels are read
+// together with the stop in one select, so any one of several ready cases may be
+// picked, and each case is run many times.
+func TestWaitForStop_PublishesOnlyAStartThatSucceeded(t *testing.T) {
+	srv := NewServer(WithLogger(quietLogger()))
+	registered := func() <-chan struct{} {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+
+	t.Run("succeeded", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		published := make(chan struct{}, 1)
+		done := make(chan []error, 1)
+		go func() {
+			done <- srv.waitForStop(ctx, make(chan error, 1), registered(), func() { published <- struct{}{} })
+		}()
+
+		receive(t, published)
+		cancel()
+		assert.Empty(t, receive(t, done))
+	})
+
+	t.Run("abandoned", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var publications int
+		for range 200 {
+			srv.waitForStop(ctx, make(chan error, 1), registered(), func() { publications++ })
+		}
+		assert.Zero(t, publications, "an abandoned start was published")
+	})
+
+	t.Run("failed", func(t *testing.T) {
+		failure := errors.New("process failed")
+		var publications int
+		for range 200 {
+			errCh := make(chan error, 1)
+			errCh <- failure
+			errs := srv.waitForStop(context.Background(), errCh, registered(), func() { publications++ })
+			require.Equal(t, []error{failure}, errs)
+		}
+		assert.Zero(t, publications, "a start with a failed process was published")
+	})
+
+	t.Run("not registered", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var publications int
+		srv.waitForStop(ctx, make(chan error, 1), make(chan struct{}), func() { publications++ })
+		assert.Zero(t, publications)
+	})
+}
+
+// recordingGateway notes that the gateway registered it.
+type recordingGateway struct {
+	calls
+	registered chan struct{}
+}
+
+func (r recordingGateway) RegisterHTTP(context.Context, *runtime.ServeMux, string, []grpc.DialOption) error {
+	close(r.registered)
+	return nil
+}
+
+// The gateway of a server waits for the gRPC server of that server to serve before
+// it registers: the two are started at the same time, and a registrar is allowed
+// to call the gRPC server.
+func TestServer_GatewayWaitsForTheGRPCServerToServe(t *testing.T) {
+	registrar := recordingGateway{calls{func() error { return nil }}, make(chan struct{})}
+	srv := NewServer(
+		WithLogger(quietLogger()),
+		WithGRPCAddress(freeAddress(t)),
+		WithHTTPAddress(freeAddress(t)),
+		WithMetricsAddress(freeAddress(t)),
+		WithServices(registrar),
+	)
+	built := srv.buildProcesses()
+	var grpcServer *grpcserver.Server
+	var gatewayServer *gateway.Server
+	for _, process := range built.processes {
+		switch p := process.(type) {
+		case *grpcserver.Server:
+			grpcServer = p
+		case *gateway.Server:
+			gatewayServer = p
+		}
+	}
+	require.NotNil(t, grpcServer)
+	require.NotNil(t, gatewayServer)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, p := range []Process{grpcServer, gatewayServer} {
+		require.NoError(t, p.PreRun(ctx))
+		t.Cleanup(func() { _ = p.Shutdown(context.Background()) })
+	}
+	go func() { _ = gatewayServer.Run(ctx) }()
+
+	select {
+	case <-registrar.registered:
+		t.Fatal("the gateway registered before the gRPC server served")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	go func() { _ = grpcServer.Run(ctx) }()
+	receive(t, registrar.registered)
 }

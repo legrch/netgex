@@ -2,10 +2,13 @@ package server
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,7 +19,9 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 const (
@@ -384,4 +389,118 @@ func TestServer_InterceptorsErrorsThatPanicWhenReadAreAnsweredWithInternal(t *te
 			require.NoError(t, r.stop(t))
 		})
 	}
+}
+
+// Errors of the application whose methods panic: gRPC calls Is, As, Unwrap and
+// Error on the goroutine of the call when it answers, outside any chain, which
+// ends the process, unless the error has been made into a status already.
+type (
+	panickingIs     struct{}
+	panickingAs     struct{}
+	panickingUnwrap struct{}
+	panickingError  struct{}
+)
+
+func (panickingIs) Error() string     { return "is panics" }
+func (panickingIs) Is(error) bool     { panic("Is") }
+func (panickingAs) Error() string     { return "as panics" }
+func (panickingAs) As(any) bool       { panic("As") }
+func (panickingUnwrap) Error() string { return "unwrap panics" }
+func (panickingUnwrap) Unwrap() error { panic("Unwrap") }
+func (panickingError) Error() string  { panic("Error") }
+
+// Whatever method of a returned error panics, and whatever of them gRPC would
+// have called, the call is answered with codes.Internal, counted and logged, and
+// the server goes on: with logging and telemetry off, as they are by default, the
+// error is read by nothing but gRPC after the chain.
+func TestServer_ErrorsThatPanicWhenReadAreAnsweredWithInternal(t *testing.T) {
+	for name, failure := range map[string]error{
+		"typed nil with GRPCStatus": noPoison(),
+		"Is":                        panickingIs{},
+		"As":                        panickingAs{},
+		"Unwrap":                    panickingUnwrap{},
+		"Error":                     panickingError{},
+		"wrapping Is":               fmt.Errorf("call: %w", panickingIs{}),
+		"typed nil in a chain":      fmt.Errorf("call: %w", noPoison()),
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := &logBuffer{}
+			r := start(t, WithLogger(logs.logger()), WithServices(calls{func() error { return failure }}))
+			conn := dial(t, r.grpcAddress)
+
+			assertRecovered(t, callUnary(t, conn))
+			assertRecovered(t, callStream(t, conn))
+			assertRecovered(t, callUnary(t, conn)) // the server is still there
+
+			_, metrics := get(t, r.metricsURL+"/metrics")
+			assert.Contains(t, metrics, `netgex_grpc_panics_total{method="`+unaryMethod+`"} 2`)
+			assert.Contains(t, metrics, `netgex_grpc_panics_total{method="`+streamMethod+`"} 1`)
+			assert.Contains(t, logs.String(), `msg="panic in interceptor or handler"`)
+			require.NoError(t, r.stop(t))
+		})
+	}
+}
+
+// A handler's error is answered as gRPC would have answered it: the recovery
+// makes it a status error itself, and the code, the message and the details are
+// the ones the server gives without any recovery.
+func TestServer_ErrorsAreAnsweredAsGRPCAnswersThem(t *testing.T) {
+	withDetails, err := status.New(codes.FailedPrecondition, "not yet").WithDetails(wrapperspb.String("detail"))
+	require.NoError(t, err)
+	failure := new(atomic.Value) // of struct{ err error }
+	set := func(err error) { failure.Store(struct{ err error }{err}) }
+	handle := func() error { return failure.Load().(struct{ err error }).err }
+
+	recovering := start(t, WithServices(calls{handle}))
+	plain := start(t, WithRecovery(false), WithServices(calls{handle}))
+
+	for name, returned := range map[string]error{
+		"plain":                     errors.New("boom"),
+		"status":                    status.Error(codes.NotFound, "no such thing"),
+		"status with details":       withDetails.Err(),
+		"wrapped status":            fmt.Errorf("call: %w", status.Error(codes.PermissionDenied, "no")),
+		"canceled":                  context.Canceled,
+		"deadline exceeded":         context.DeadlineExceeded,
+		"wrapped canceled":          fmt.Errorf("call: %w", context.Canceled),
+		"wrapped deadline exceeded": fmt.Errorf("call: %w", context.DeadlineExceeded),
+		"joined":                    errors.Join(errors.New("a"), errors.New("b")),
+		"canceled status":           status.Error(codes.Canceled, "gone"),
+		"no error":                  nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			set(returned)
+			for call, invoke := range map[string]func(*testing.T, *grpc.ClientConn) error{"unary": callUnary, "stream": callStream} {
+				want := status.Convert(invoke(t, dial(t, plain.grpcAddress)))
+				got := status.Convert(invoke(t, dial(t, recovering.grpcAddress)))
+
+				assert.Equal(t, want.Code(), got.Code(), call+": code")
+				assert.Equal(t, want.Message(), got.Message(), call+": message")
+				assert.True(t, proto.Equal(want.Proto(), got.Proto()), "%s: the status differs: %v != %v", call, want.Proto(), got.Proto())
+			}
+		})
+	}
+	require.NoError(t, recovering.stop(t))
+	require.NoError(t, plain.stop(t))
+}
+
+// The interceptors of the application see the error the handler returned, not a
+// status made of it: one that maps the errors of the domain to codes must still
+// find them.
+func TestServer_ApplicationInterceptorsSeeTheErrorTheHandlerReturned(t *testing.T) {
+	errNoSuchThing := errors.New("no such thing")
+	mapping := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		resp, err := next(ctx, req)
+		if errors.Is(err, errNoSuchThing) {
+			return nil, status.Error(codes.NotFound, "mapped")
+		}
+		return resp, err
+	}
+	r := start(t, WithServices(calls{func() error { return fmt.Errorf("lookup: %w", errNoSuchThing) }}),
+		WithGRPCUnaryInterceptors(mapping))
+
+	err := callUnary(t, dial(t, r.grpcAddress))
+
+	assert.Equal(t, codes.NotFound, status.Code(err))
+	assert.Equal(t, "mapped", status.Convert(err).Message())
+	require.NoError(t, r.stop(t))
 }

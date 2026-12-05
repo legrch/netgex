@@ -145,24 +145,17 @@ func (s *Server) gatewayOptions() []gateway.Option {
 
 // Run starts the Server and all its processes
 func (s *Server) Run(ctx context.Context) error {
-	// What changes process-wide state waits for publish: the level of the default
-	// logger, with the OpenTelemetry providers
-	var setLogLevel func()
+	// The level of the default logger is the application's own setting, applied
+	// as it always was; what replaces a process-wide backend waits for Publish
 	if s.logger == nil {
 		s.logger = slog.Default()
-		setLogLevel = func() { slog.SetLogLoggerLevel(parseLogLevel(s.cfg.LogLevel)) }
+		slog.SetLogLoggerLevel(parseLogLevel(s.cfg.LogLevel))
 	}
 
 	s.logger.Info("starting application")
 
 	built := s.buildProcesses()
 	processes, healthServer := built.processes, built.health
-	publish := func() {
-		built.publish()
-		if setLogLevel != nil {
-			setLogLevel()
-		}
-	}
 
 	// Run PreRun for all processes. When one fails, those prepared before it are
 	// stopped again: preparing may have started providers, listeners or workers.
@@ -211,7 +204,7 @@ func (s *Server) Run(ctx context.Context) error {
 	// Display splash screen after processes have started
 	s.displaySplash()
 
-	errs := s.waitForStop(ctx, errCh, built.registered, publish)
+	errs := s.waitForStop(ctx, errCh, built.registered, built.publish)
 
 	// Report NOT_SERVING before anything drains, so that no new work is sent
 	// here in the meantime
@@ -281,50 +274,57 @@ func endedByStop(ctx, runCtx context.Context, err error) bool {
 	return (ctx.Err() != nil || runCtx.Err() != nil) && onlyAStop(err)
 }
 
+// maxStopChain bounds the walk of onlyAStop: a chain of wrappers that long, or
+// one that leads back to itself, is not a stop.
+const maxStopChain = 64
+
 // onlyAStop reports whether err is one of the errors of a stop, possibly wrapped
-// by single-error wrapping (fmt.Errorf with one %w). The chain is followed by
-// hand: errors.Is would also look inside a joined error, and a failure joined to
-// a stop would count as the stop. The shape of each error is checked before what
-// it says, so an error that carries a Canceled status and joins others is a
-// failure too. Unwrap and GRPCStatus are code of the application: one that
-// panics makes the answer false.
+// by single-error wrapping (fmt.Errorf with one %w). The whole chain is walked
+// by hand, and it is a stop only when the walk comes to its end without finding
+// anything else: errors.Is would also look inside a joined error, and a failure
+// joined to a stop would count as the stop.
+//
+// A chain is a stop when every node is either a wrapper of one error or one of
+// the errors of a stop, and the last node is one of those. A joined error, that is
+// a node with Unwrap() []error, a leaf that is none of them, a chain that ends in
+// an error of its own, and one that is too long or leads back to itself are not.
+// Unwrap and GRPCStatus are code of the application, and they run under one
+// recover: a panic in any of them makes the answer false, wherever in the chain
+// it is, and whatever the nodes before it said.
 func onlyAStop(err error) (stop bool) {
 	defer func() {
 		if recover() != nil {
 			stop = false
 		}
 	}()
-	for err != nil {
+	last := false // the last node seen is an error of a stop
+	for range maxStopChain {
+		if err == nil {
+			return last
+		}
 		if _, joined := err.(interface{ Unwrap() []error }); joined {
 			return false // it carries more than a stop
 		}
-		switch err { //nolint:errorlint // the sentinels are compared by identity on purpose
-		case context.Canceled, http.ErrServerClosed, grpc.ErrServerStopped:
-			return true
-		}
-		if canceledStatus(err) {
-			return true
-		}
+		last = isStop(err)
 		wrapper, ok := err.(interface{ Unwrap() error })
 		if !ok {
-			return false // a leaf
+			return last // a leaf
 		}
 		err = wrapper.Unwrap()
 	}
 	return false
 }
 
-// canceledStatus reports whether err is a status error with codes.Canceled, which
-// is what a gRPC client call, or a handler that passes on the error of one, returns
-// when its context ends. Only err itself is asked, not what it wraps: a status
-// that comes with other errors is read by the walk of onlyAStop. GRPCStatus is
-// code of the application, and a panic in it makes the answer false.
-func canceledStatus(err error) (canceled bool) {
-	defer func() {
-		if recover() != nil {
-			canceled = false
-		}
-	}()
+// isStop reports whether err itself, not what it wraps, is an error of a stop:
+// context.Canceled, http.ErrServerClosed and grpc.ErrServerStopped, or a status
+// error with codes.Canceled, which is what a gRPC client call, or a handler that
+// passes on the error of one, returns when its context ends. GRPCStatus is code of
+// the application, and its panic is that of the caller to recover.
+func isStop(err error) bool {
+	switch err { //nolint:errorlint // the sentinels are compared by identity on purpose
+	case context.Canceled, http.ErrServerClosed, grpc.ErrServerStopped:
+		return true
+	}
 	withStatus, ok := err.(interface{ GRPCStatus() *status.Status })
 	if !ok {
 		return false
@@ -417,7 +417,11 @@ func (s *Server) buildProcesses() *assembly {
 	// when one of them panics: the call becomes an Internal error below telemetry
 	// and logging, which record it like any other. A panic is counted and logged
 	// where it is first recovered, and the recoveries around that point see a call
-	// that returned.
+	// that returned. Every recovery reads the error a call returns inside its own
+	// guard, so that one that panics when read is recovered below the interceptors
+	// that read it again; the outer one, the last before gRPC, also answers with
+	// the status error gRPC would have made of it, so that gRPC meets no method of
+	// the application's.
 	var unary []grpc.UnaryServerInterceptor
 	var stream []grpc.StreamServerInterceptor
 	registry := prometheus.NewRegistry()
@@ -457,8 +461,8 @@ func (s *Server) buildProcesses() *assembly {
 	if recovery != nil {
 		unary = append(unary, recovery.Unary())
 		stream = append(stream, recovery.Stream())
-		outerUnary = append(outerUnary, recovery.Unary())
-		outerStream = append(outerStream, recovery.Stream())
+		outerUnary = append(outerUnary, recovery.OutermostUnary())
+		outerStream = append(outerStream, recovery.OutermostStream())
 	}
 
 	// Request logging comes right after the outer recovery, so it records the code
@@ -504,7 +508,7 @@ func (s *Server) buildProcesses() *assembly {
 		s.cfg.CloseTimeout,
 		s.cfg.GRPCAddress,
 		s.cfg.HTTPAddress,
-		s.gatewayOptions()...,
+		append(s.gatewayOptions(), gateway.WithServing(grpcServer.Serving()))...,
 	)
 
 	// Initialize metrics server
