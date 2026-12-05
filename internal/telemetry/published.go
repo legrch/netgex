@@ -72,6 +72,19 @@ func (t *retirableTracer) Start(ctx context.Context, name string, opts ...trace.
 	return t.delegate.Start(ctx, name, opts...)
 }
 
+// ForceFlush flushes the provider it delegates to, while it is not retired: what
+// the SDK's providers offer, and a caller that has the provider of the process asks
+// for, is not lost behind the provider of the server.
+func (p *retirableTracerProvider) ForceFlush(ctx context.Context) error {
+	if p.retired.Load() {
+		return nil
+	}
+	if flusher, ok := p.delegate.(interface{ ForceFlush(context.Context) error }); ok {
+		return flusher.ForceFlush(ctx)
+	}
+	return nil
+}
+
 // publishTracerProvider makes a provider that delegates to tp the process-wide
 // tracer provider, and returns the function that retires it.
 func publishTracerProvider(tp trace.TracerProvider) (retire func()) {
@@ -96,6 +109,17 @@ func (p *retirableMeterProvider) Meter(name string, opts ...metric.MeterOption) 
 		return metricnoop.NewMeterProvider().Meter(name, opts...)
 	}
 	return p.delegate.Meter(name, opts...)
+}
+
+// ForceFlush flushes the provider it delegates to, while it is not retired.
+func (p *retirableMeterProvider) ForceFlush(ctx context.Context) error {
+	if p.retired.Load() {
+		return nil
+	}
+	if flusher, ok := p.delegate.(interface{ ForceFlush(context.Context) error }); ok {
+		return flusher.ForceFlush(ctx)
+	}
+	return nil
 }
 
 // publishMeterProvider makes a provider that delegates to mp the process-wide

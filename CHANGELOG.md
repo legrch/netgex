@@ -171,6 +171,21 @@ defaults behave differently.
   the SDK binds to the first provider ever set, stays bound to the provider of that
   server: after it has stopped it records nothing, also in a later `Run` of the same
   or of another server in the process, since the binding is permanent.
+  The same holds for the metric instruments created at package level, such as a
+  `metric.Float64Counter` made with `otel.Meter` before the first publication: they
+  bind to the meter provider of the first server the process ever published, and
+  record nothing once that one has stopped. The providers that become global are
+  types of netgex (not the SDK's `*sdktrace.TracerProvider` and
+  `*sdkmetric.MeterProvider`): code that asserts the type of `otel.GetTracerProvider()`
+  or `otel.GetMeterProvider()` gets a netgex type, and `ForceFlush` called on either
+  is forwarded to the server's provider, until the provider is retired.
+  The logger that becomes the default with the `global` backend is the application's
+  own handler with the service attributes, not netgex's guarded wrapper: slog
+  redirects the `log` package into a default logger whose handler is not its own,
+  and a handler that writes through `log`, as the one a process has before it sets
+  its own, would then call itself and wait for a lock it holds. The guarded wrapper
+  is for the server's own use; a handler of the application that panics, which it
+  guards against there, is said to have dropped a record once, on standard error.
 - **The gRPC, gateway, metrics and pprof servers bind their addresses in
   `PreRun`, before they serve, not in `Run`.** An address that is taken now fails
   the start before any process runs, and before the telemetry providers are made
@@ -333,6 +348,19 @@ defaults behave differently.
   `WithCallSpans(false)` or `GRPC_CALL_SPANS_DISABLED=true`.
 
 ### Fixed
+- **An error is answered as gRPC answers it.** The first error in the chain, in the
+  order `errors.As` takes it, with a `GRPCStatus` method gives the code and the
+  details, with the text of the whole error; a nil status there is Unknown and
+  context errors are looked for. Otherwise DeadlineExceeded when any error of the
+  chain is `context.DeadlineExceeded` or says it is by its `Is` method, as the error
+  of a net dial does, then Canceled in the same way, then Unknown. At most 256
+  errors of a chain, the nil ones a join keeps among them, are looked at. An error
+  that cannot be compared is not compared. The error is read once for each call, and
+  logging, telemetry and the recovery at the outer end use that one reading: the code
+  on the wire, in the log and in the metrics are the same, and a panic in the
+  reading is counted once.
+- The log handler's `panic(nil)` under `GODEBUG=panicnil=1` is a panic like any
+  other for the guarded logger: no method returns a nil handler.
 - The spans of a server's calls go to its own trace exporter. Before, they used
   the global provider, which a second server in the same process replaces. Spans
   your code starts with `otel.Tracer` still use the global provider, which is

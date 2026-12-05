@@ -318,8 +318,11 @@ With two servers in one process, the one that published last owns the globals:
 if it stops first they record nothing while the other still runs. A tracer taken at
 package level with `otel.Tracer` before the first publication stays bound to the
 provider of the first server the process ever published, which records nothing
-once that server has stopped. The calls of each server are recorded with its own
-provider.
+once that server has stopped, and so does a metric instrument taken at package
+level with `otel.Meter`. The calls of each server are recorded with its own
+provider. The providers that become global are types of netgex, which forward
+`ForceFlush` to the server's providers; the default logger is the application's own
+handler with the service attributes.
 
 Four limits of this chain are accepted, and not bugs:
 

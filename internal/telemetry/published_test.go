@@ -655,3 +655,43 @@ func TestService_PublishSaysTheLoggerIsTheDefaultWithNoLockHeld(t *testing.T) {
 	assert.EqualValues(t, 1, asked.Load(), "the line was not written")
 	assert.EqualValues(t, 1, free.Load(), "the line was written with a lock held")
 }
+
+// flushing is a provider that counts the flushes it is asked for.
+type flushing struct {
+	tracenoop.TracerProvider
+	flushed atomic.Int32
+}
+
+func (f *flushing) ForceFlush(context.Context) error { f.flushed.Add(1); return nil }
+
+type flushingMeter struct {
+	metricnoop.MeterProvider
+	flushed atomic.Int32
+}
+
+func (f *flushingMeter) ForceFlush(context.Context) error { f.flushed.Add(1); return nil }
+
+// The providers a server makes global pass ForceFlush on to the SDK providers, as
+// the application that holds the global one would call it on the SDK's, until they
+// are retired.
+func TestService_PublishedProvidersForwardForceFlush(t *testing.T) {
+	setGlobals(t)
+	tracer, meter := &flushing{}, &flushingMeter{}
+	retireTracer, retireMeter := publishTracerProvider(tracer), publishMeterProvider(meter)
+
+	flusher, ok := otel.GetTracerProvider().(interface{ ForceFlush(context.Context) error })
+	require.True(t, ok, "the global tracer provider cannot be flushed")
+	require.NoError(t, flusher.ForceFlush(context.Background()))
+	meterFlusher, ok := otel.GetMeterProvider().(interface{ ForceFlush(context.Context) error })
+	require.True(t, ok, "the global meter provider cannot be flushed")
+	require.NoError(t, meterFlusher.ForceFlush(context.Background()))
+	assert.EqualValues(t, 1, tracer.flushed.Load())
+	assert.EqualValues(t, 1, meter.flushed.Load())
+
+	retireTracer()
+	retireMeter()
+	require.NoError(t, flusher.ForceFlush(context.Background()))
+	require.NoError(t, meterFlusher.ForceFlush(context.Background()))
+	assert.EqualValues(t, 1, tracer.flushed.Load(), "a retired provider flushed the one that stops")
+	assert.EqualValues(t, 1, meter.flushed.Load(), "a retired provider flushed the one that stops")
+}
