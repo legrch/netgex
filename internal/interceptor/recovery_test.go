@@ -6,7 +6,10 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -131,9 +134,71 @@ func TestRecovery_PanicNilWithTheOldSemantics(t *testing.T) {
 	if os.Getenv(panicNilChild) != "" {
 		t.Skip("this is the child process")
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestRecovery_PanicNil$", "-test.count=1")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRecovery_PanicNil$", "-test.count=1", "-test.v")
 	cmd.Env = append(os.Environ(), "GODEBUG=panicnil=1", panicNilChild+"=1")
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
-	assert.Contains(t, string(out), "PASS")
+	assert.Contains(t, string(out), "--- PASS: TestRecovery_PanicNil ", "the child did not run the test")
+}
+
+// runtime.Goexit is not a panic: the deferred functions run and the goroutine
+// ends. It is neither counted, logged nor reported to the panic handler.
+func TestRecovery_GoexitIsNotAPanic(t *testing.T) {
+	var logs strings.Builder
+	var seen atomic.Int32
+	registry := prometheus.NewRegistry()
+	recovery := NewRecovery(slog.New(slog.NewTextHandler(&logs, nil)), registry,
+		func(context.Context, string, any) { seen.Add(1) })
+	recovery.Expect(map[string]grpc.ServiceInfo{"netgex.test.Calls": {Methods: []grpc.MethodInfo{{Name: "Unary"}}}})
+
+	exits := map[string]func(){
+		"unary": func() {
+			_, _ = recovery.Unary()(context.Background(), nil, &grpc.UnaryServerInfo{FullMethod: served},
+				func(context.Context, any) (any, error) { runtime.Goexit(); return nil, nil })
+		},
+		"stream": func() {
+			_ = recovery.Stream()(nil, stubStream{}, &grpc.StreamServerInfo{FullMethod: served},
+				func(any, grpc.ServerStream) error { runtime.Goexit(); return nil })
+		},
+	}
+	for name, call := range exits {
+		t.Run(name, func(t *testing.T) {
+			ended, reachedAfter := make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(ended)
+				call()
+				close(reachedAfter) // not reached: the goroutine is gone
+			}()
+			<-ended
+			select {
+			case <-reachedAfter:
+				t.Fatal("the call returned, but it had exited its goroutine")
+			default:
+			}
+		})
+	}
+
+	assert.Equal(t, map[string]float64{served: 0, "unknown": 0}, panicCounts(t, registry), "a Goexit was counted as a panic")
+	assert.Zero(t, seen.Load(), "the panic handler was told of a Goexit")
+	assert.Empty(t, logs.String(), "a Goexit was logged as a panic")
+}
+
+// A panic caught by the innermost of several recoveries is recorded once:
+// the ones around it see a call that returned.
+func TestRecovery_APanicIsRecordedOnceThroughNestedRecoveries(t *testing.T) {
+	var seen atomic.Int32
+	registry := prometheus.NewRegistry()
+	recovery := NewRecovery(slog.New(slog.NewTextHandler(io.Discard, nil)), registry,
+		func(context.Context, string, any) { seen.Add(1) })
+	recovery.Expect(map[string]grpc.ServiceInfo{"netgex.test.Calls": {Methods: []grpc.MethodInfo{{Name: "Unary"}}}})
+
+	info := &grpc.UnaryServerInfo{FullMethod: served}
+	// outer(middle(inner(handler))): three recoveries around one panic.
+	inner := func(ctx context.Context, req any) (any, error) { return recovery.Unary()(ctx, req, info, boom) }
+	middle := func(ctx context.Context, req any) (any, error) { return recovery.Unary()(ctx, req, info, inner) }
+	_, err := recovery.Unary()(context.Background(), nil, info, middle)
+
+	assert.Equal(t, codes.Internal, status.Code(err))
+	assert.Equal(t, map[string]float64{served: 1, "unknown": 0}, panicCounts(t, registry), "the panic was counted more than once")
+	assert.EqualValues(t, 1, seen.Load())
 }

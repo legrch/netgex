@@ -54,17 +54,9 @@ func (r *Recovery) Expect(services map[string]grpc.ServiceInfo) {
 // Unary returns the interceptor for unary calls.
 func (r *Recovery) Unary() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (resp any, err error) {
-		// A panic is a call that did not return, not a recover() that returned
-		// something: panic(nil) makes recover() return nil under
-		// GODEBUG=panicnil=1
-		completed := false
-		defer func() {
-			if !completed {
-				resp, err = nil, r.recovered(ctx, info.FullMethod, recover())
-			}
-		}()
-		resp, err = next(ctx, req)
-		completed = true
+		guard(func() { resp, err = next(ctx, req) }, func(p any) {
+			resp, err = nil, r.recovered(ctx, info.FullMethod, p)
+		})
 		return resp, err
 	}
 }
@@ -72,15 +64,44 @@ func (r *Recovery) Unary() grpc.UnaryServerInterceptor {
 // Stream returns the interceptor for streaming calls.
 func (r *Recovery) Stream() grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) (err error) {
-		completed := false
+		guard(func() { err = next(srv, ss) }, func(p any) {
+			err = r.recovered(ss.Context(), info.FullMethod, p)
+		})
+		return err
+	}
+}
+
+// guard runs call and hands handle the value of a panic in it. A panic is a call
+// that did not return, which is not the same as a recover() that returned
+// something: panic(nil) makes recover() return nil under GODEBUG=panicnil=1, and
+// runtime.Goexit, which is not a panic at all, makes it return nil too, with the
+// deferred functions running on the way out.
+//
+// The two are told apart the way golang.org/x/sync/singleflight does it. The call
+// runs in a function of its own: after a panic that was recovered that function
+// returns, and the code below it runs, while Goexit leaves it for good and
+// never gets there. A Goexit is therefore not reported to handle, and goes on.
+//
+// A panic with a value is handled inside the deferred function, so that its
+// stack is still there for debug.Stack and for the application's panic handler.
+func guard(call func(), handle func(p any)) {
+	completed, handled := false, false
+	func() {
 		defer func() {
-			if !completed {
-				err = r.recovered(ss.Context(), info.FullMethod, recover())
+			if completed {
+				return
+			}
+			if p := recover(); p != nil {
+				handled = true
+				handle(p)
 			}
 		}()
-		err = next(srv, ss)
+		call()
 		completed = true
-		return err
+	}()
+	if !completed && !handled {
+		// panic(nil) under GODEBUG=panicnil=1: recovered, with no value.
+		handle(nil)
 	}
 }
 
@@ -109,17 +130,11 @@ func (r *Recovery) recovered(ctx context.Context, method string, p any) error {
 // for the handler to capture. A panic of the handler itself is logged, with its
 // own value rather than the one it was told about, and dropped.
 func (r *Recovery) notify(ctx context.Context, method string, p any) {
-	completed := false
-	defer func() {
-		if !completed {
-			failure := recover()
-			writeSafely(func() {
-				r.logger.WarnContext(ctx, "the panic handler panicked", "method", method, "panic", fmt.Sprint(failure))
-			})
-		}
-	}()
-	r.onPanic(ctx, method, p)
-	completed = true
+	guard(func() { r.onPanic(ctx, method, p) }, func(failure any) {
+		writeSafely(func() {
+			r.logger.WarnContext(ctx, "the panic handler panicked", "method", method, "panic", fmt.Sprint(failure))
+		})
+	})
 }
 
 // writeSafely runs a log call on the goroutine of a call, where a panic in the
