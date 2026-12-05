@@ -211,7 +211,7 @@ func (r *Recovery) recovered(ctx context.Context, method string, p any, stack []
 		r.logger.ErrorContext(ctx, "panic in interceptor or handler", "method", method, "panic", fmt.Sprint(p), "stack", string(stack))
 	})
 	if r.onPanic != nil {
-		r.notify(ctx, method, p)
+		r.notify(context.WithValue(ctx, stackKey{}, stack), method, p)
 	}
 
 	failure := status.Error(codes.Internal, "internal error")
@@ -222,6 +222,19 @@ func (r *Recovery) recovered(ctx context.Context, method string, p any, stack []
 		_, _ = rpcstatus.Finish(ctx, failure)
 	}
 	return failure
+}
+
+// stackKey carries the stack of the panic a panic handler is called for.
+type stackKey struct{}
+
+// PanicStack returns the stack of the panic that the application's panic handler
+// is being called for, from the context it is given, or nil outside one. It is the
+// stack of the site of the panic, also when that was in an error that panicked as
+// it was read, where the stack of the handler's own goroutine would be that of the
+// recovery.
+func PanicStack(ctx context.Context) []byte {
+	stack, _ := ctx.Value(stackKey{}).([]byte)
+	return stack
 }
 
 // notify calls the application's panic handler on the goroutine of the call. It

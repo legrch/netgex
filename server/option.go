@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/health"
 
 	"github.com/legrch/netgex/config"
+	"github.com/legrch/netgex/internal/interceptor"
 	"github.com/legrch/netgex/service"
 )
 
@@ -249,7 +250,10 @@ func WithRecovery(enabled bool) Option {
 //
 // The function runs on the goroutine of the panicking call, from inside the
 // recovery, so it can capture debug.Stack() and the stack is that of the panic.
-// Keep it short. A panic in it is logged as a warning and dropped. It has no
+// PanicStack(ctx) returns the stack of the panic from the context it is given: for
+// a panic that happened while the error of a call was read, in a method of the
+// error, debug.Stack() is the stack of the recovery, which is not where the
+// panic was. Keep it short. A panic in it is logged as a warning and dropped. It has no
 // effect with WithRecovery(false). The panic value may hold secrets or personal
 // data; do not pass it on unfiltered.
 func WithPanicHandler(handler func(ctx context.Context, method string, p any)) Option {
@@ -381,3 +385,10 @@ func WithOTEL(endpoint string, insecure bool) Option {
 		s.cfg.Telemetry.OTEL.MetricsEnabled = true
 	}
 }
+
+// PanicStack returns the stack of the panic that a function passed to
+// WithPanicHandler is being called for, taken from the context it is given, and nil
+// for any other context. Unlike debug.Stack(), it is the stack of the site of the
+// panic when the panic was in a method of an error that was read after the call
+// returned, which the recovery has to re-raise to handle it.
+func PanicStack(ctx context.Context) []byte { return interceptor.PanicStack(ctx) }

@@ -354,6 +354,39 @@ func TestServer_RequestLoggingSurvivesAnErrorThatPanicsWhenRead(t *testing.T) {
 	require.NoError(t, r.stop(t))
 }
 
+// stacks collects the stack PanicStack gives a panic handler.
+type stacks struct {
+	mu    sync.Mutex
+	stack []string
+}
+
+func (s *stacks) handle(ctx context.Context, _ string, _ any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stack = append(s.stack, string(PanicStack(ctx)))
+}
+
+// A panic in a method of the error of a call, read after the call returned, is
+// raised again by the recovery to be handled like any other, so the stack of the
+// goroutine is the one of the recovery. The panic handler is given the stack of the
+// panic itself.
+func TestServer_PanicHandlerGetsTheStackOfAPanicWhileTheErrorIsRead(t *testing.T) {
+	s := &stacks{}
+	r := start(t, WithPanicHandler(s.handle), WithServices(calls{noPoison}))
+	assertRecovered(t, callUnary(t, dial(t, r.grpcAddress)))
+	require.NoError(t, r.stop(t))
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	require.Len(t, s.stack, 1)
+	assert.Contains(t, s.stack[0], "(*poisoned).GRPCStatus", "the stack is not the one of the panic")
+}
+
+// Outside a panic handler there is no stack.
+func TestPanicStack_IsNilOutsideAPanicHandler(t *testing.T) {
+	assert.Nil(t, PanicStack(context.Background()))
+}
+
 // With request logging and telemetry off, as they are by default, the error of a
 // handler is read by gRPC alone, after the whole chain, and a typed nil error
 // whose GRPCStatus panics used to end the process. The recovery reads it first.
