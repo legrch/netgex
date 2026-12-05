@@ -49,6 +49,11 @@ func methodLabels(t *testing.T, registry *prometheus.Registry, family string) []
 	return labels
 }
 
+// stubStream is a stream with nothing but a context.
+type stubStream struct{ grpc.ServerStream }
+
+func (stubStream) Context() context.Context { return context.Background() }
+
 // A client chooses the method of a call. One that is not valid UTF-8 cannot be a
 // metric label, and recording it must not panic in the middle of the call.
 func TestMetricsInterceptors_DoNotPanicOnAMethodTheyCannotLabel(t *testing.T) {
@@ -65,7 +70,7 @@ func TestMetricsInterceptors_DoNotPanicOnAMethodTheyCannotLabel(t *testing.T) {
 
 	stream := s.MetricsStreamInterceptor()
 	require.NotPanics(t, func() {
-		_ = stream(nil, nil, &grpc.StreamServerInfo{FullMethod: bad}, func(any, grpc.ServerStream) error { return nil })
+		_ = stream(nil, stubStream{}, &grpc.StreamServerInfo{FullMethod: bad}, func(any, grpc.ServerStream) error { return nil })
 	})
 
 	assert.ElementsMatch(t, []string{"unknown", served}, methodLabels(t, registry, "netgex_grpc_requests_total"))

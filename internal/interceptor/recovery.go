@@ -53,33 +53,34 @@ func (r *Recovery) Expect(services map[string]grpc.ServiceInfo) {
 }
 
 // Unary returns the interceptor for unary calls, for any place in the chain but
-// the outermost one. The error the call returns is passed on as it is: the
-// interceptors around this one, and the application's own, read the error the
-// handler returned, not a copy of it. It is only checked to be readable, see
-// answer.
-func (r *Recovery) Unary() grpc.UnaryServerInterceptor { return r.unary(readable, false) }
+// the outermost one. It recovers panics and passes the error on as it is: the
+// interceptors around it, and the application's own, read the error the handler
+// returned, not a copy of it. It does not read the error itself.
+func (r *Recovery) Unary() grpc.UnaryServerInterceptor { return r.unary(false) }
 
 // Stream returns the interceptor for streaming calls, for any place in the chain
 // but the outermost one: see Unary.
-func (r *Recovery) Stream() grpc.StreamServerInterceptor { return r.stream(readable, false) }
+func (r *Recovery) Stream() grpc.StreamServerInterceptor { return r.stream(false) }
 
 // OutermostUnary returns the interceptor for unary calls that stands first in the
-// chain, with nothing but gRPC itself after it. The error is the status error
-// gRPC would have made of it, see answer.
-func (r *Recovery) OutermostUnary() grpc.UnaryServerInterceptor { return r.unary(answer, true) }
+// chain, with nothing but gRPC itself after it. It reads the final error of the
+// call once, see answer.
+func (r *Recovery) OutermostUnary() grpc.UnaryServerInterceptor { return r.unary(true) }
 
 // OutermostStream returns the interceptor for streaming calls that stands first
 // in the chain: see OutermostUnary.
-func (r *Recovery) OutermostStream() grpc.StreamServerInterceptor { return r.stream(answer, true) }
+func (r *Recovery) OutermostStream() grpc.StreamServerInterceptor { return r.stream(true) }
 
-func (r *Recovery) unary(finish func(context.Context, error) error, outermost bool) grpc.UnaryServerInterceptor {
+func (r *Recovery) unary(outermost bool) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (resp any, err error) {
 		if outermost {
-			ctx = rpcstatus.WithHolder(ctx)
+			ctx = rpcstatus.WithReports(ctx)
 		}
 		guard(func() {
 			resp, err = next(ctx, req)
-			err = finish(ctx, err)
+			if outermost {
+				err = answer(ctx, err)
+			}
 		}, func(p any, stack []byte) {
 			resp, err = nil, r.recovered(ctx, info.FullMethod, p, stack)
 		})
@@ -87,14 +88,16 @@ func (r *Recovery) unary(finish func(context.Context, error) error, outermost bo
 	}
 }
 
-func (r *Recovery) stream(finish func(context.Context, error) error, outermost bool) grpc.StreamServerInterceptor {
+func (r *Recovery) stream(outermost bool) grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) (err error) {
 		if outermost {
-			ss = &holdingStream{ServerStream: ss, ctx: rpcstatus.WithHolder(ss.Context())}
+			ss = &reportingStream{ServerStream: ss, ctx: rpcstatus.WithReports(ss.Context())}
 		}
 		guard(func() {
 			err = next(srv, ss)
-			err = finish(ss.Context(), err)
+			if outermost {
+				err = answer(ss.Context(), err)
+			}
 		}, func(p any, stack []byte) {
 			err = r.recovered(ss.Context(), info.FullMethod, p, stack)
 		})
@@ -102,68 +105,42 @@ func (r *Recovery) stream(finish func(context.Context, error) error, outermost b
 	}
 }
 
-// holdingStream is a stream whose context remembers what was made of the error of
-// the call.
-type holdingStream struct {
+// reportingStream is a stream whose context carries the observers of the call.
+type reportingStream struct {
 	grpc.ServerStream
 	ctx context.Context //nolint:containedctx // the stream's own context, as grpc's wrapper has
 }
 
-func (s *holdingStream) Context() context.Context { return s.ctx }
+func (s *reportingStream) Context() context.Context { return s.ctx }
 
-// readable is what every recovery but the outermost does with the error of a
-// call: it checks, inside the guarded call, the two methods gRPC and the
-// interceptors call first, GRPCStatus and Error, and returns the error unchanged.
-// They are code of the application, and a typed nil receiver makes them panic: a
-// panic in them is a panic of the call, here, recovered, counted, logged and
-// answered with codes.Internal, and not met by gRPC, which would end the process.
+// answer reads the final error of a call, once: the logging and the telemetry,
+// which stand inside this recovery, do not read it, they are told what was made
+// of it, so the code on the wire, in the log and in the metrics are one. It
+// returns the error the call is answered with, so that gRPC, which reads it again
+// on the goroutine of the call, outside the chain, where a panic ends the process,
+// finds no method of the application to call: GRPCStatus is the one it uses, and
+// it returns the status made here.
 //
-// It is one check of the error itself, never a walk of its chain: Unwrap, Is and
-// As are not called, so an error that wraps itself or whose tree has no end
-// reaches the interceptors of the application, which stand between these
-// recoveries, as it is. The chain is read where it must be, by the outermost
-// recovery, which answers the call, and by the logging and the telemetry, which
-// are guarded.
-func readable(_ context.Context, err error) error {
-	if err == nil {
-		return nil
-	}
-	if carrier, ok := err.(interface{ GRPCStatus() *status.Status }); ok {
-		_ = carrier.GRPCStatus()
-	}
-	_ = err.Error()
-	return err
-}
-
-// answer turns the error a call returned into the error it is answered with, so
-// that gRPC, which reads the error again on the goroutine of the call when it
-// answers, outside the chain, where a panic ends the process, finds no method of
-// the application to call: GRPCStatus is the one it uses, and it returns a status
-// that was made here, once. A panic while reading is a panic of the call, as for
-// readable.
-//
-// The mapping is that of gRPC itself, see rpcstatus.Of, so that an error that
-// behaves is answered with what it would have been. The error also wraps the
-// original, so that what stands outside the chain, an interceptor passed as the
-// single grpc.UnaryInterceptor server option, or a stats handler, can still find
-// the errors of the application with errors.Is and errors.As.
+// The status is the one gRPC would have made of the error, see rpcstatus.Of. The
+// error also wraps the original, so that what stands outside the chain, an
+// interceptor passed as the single grpc.UnaryInterceptor server option, or a stats
+// handler, can still find the errors of the application with errors.Is and
+// errors.As. A panic while reading it is a panic of the call, recovered, counted,
+// logged and answered with codes.Internal.
 func answer(ctx context.Context, err error) error {
-	if err == nil {
-		return nil
-	}
-	// The status was made once, perhaps by the request log or the telemetry that
-	// stand outside this recovery's call but inside the call; a panic of reading
-	// the error is one panic of the call, counted here whoever met it
-	st, failure := rpcstatus.Read(ctx, err)
+	st, failure := rpcstatus.Finish(ctx, err)
 	if failure != nil {
 		panic(heldPanic{failure})
+	}
+	if err == nil {
+		return nil
 	}
 	return &answered{status: st, text: st.Err().Error(), err: err}
 }
 
-// heldPanic is a panic of reading the error of a call that was met, and recorded,
-// by another reader before this recovery: it is raised again here, with the value
-// and the stack it had.
+// heldPanic is a panic of reading the error of a call, raised here so that it is
+// recovered, counted and logged like any other, with the value and the stack it
+// had.
 type heldPanic struct{ failure *rpcstatus.Failure }
 
 // answered is the error of a call as it is answered. It has no method that can

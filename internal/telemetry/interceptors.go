@@ -70,6 +70,28 @@ func (s *Service) rpcTracer() trace.Tracer {
 	return s.traces.Tracer("grpc.server")
 }
 
+// endSpan sets the status of the span of a call and ends it, once the status of the
+// call is known: the error is not read here, see rpcstatus.Observe.
+func endSpan(ctx context.Context, span trace.Span, err error) {
+	rpcstatus.Observe(ctx, err, func(rep rpcstatus.Report) {
+		if rep.Failed {
+			span.SetStatus(codes.Error, rep.Status.Message())
+			span.SetAttributes(attribute.String("error.code", rep.Status.Code().String()))
+		} else {
+			span.SetStatus(codes.Ok, "")
+		}
+		span.End()
+	})
+}
+
+// statusLabel is the value of the status label of the call metrics.
+func statusLabel(rep rpcstatus.Report) string {
+	if !rep.Failed {
+		return "success"
+	}
+	return rep.Status.Code().String()
+}
+
 // TracingUnaryInterceptor creates a gRPC unary interceptor for tracing
 func (s *Service) TracingUnaryInterceptor() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
@@ -87,20 +109,18 @@ func (s *Service) TracingUnaryInterceptor() grpc.UnaryServerInterceptor {
 			),
 			trace.WithSpanKind(trace.SpanKindServer),
 		)
-		defer span.End()
+		observed := false
+		defer func() {
+			if !observed { // the call did not return
+				span.End()
+			}
+		}()
 
 		// Handle request
 		resp, err := handler(ctx, req)
 
-		// Set status based on error
-		if err != nil {
-			st, _ := rpcstatus.Read(ctx, err)
-			span.SetStatus(codes.Error, st.Message())
-			span.SetAttributes(attribute.String("error.code", st.Code().String()))
-		} else {
-			span.SetStatus(codes.Ok, "")
-		}
-
+		observed = true
+		endSpan(ctx, span, err)
 		return resp, err
 	}
 }
@@ -123,7 +143,12 @@ func (s *Service) TracingStreamInterceptor() grpc.StreamServerInterceptor {
 			),
 			trace.WithSpanKind(trace.SpanKindServer),
 		)
-		defer span.End()
+		observed := false
+		defer func() {
+			if !observed { // the call did not return
+				span.End()
+			}
+		}()
 
 		// Wrap server stream to propagate the context
 		wrappedStream := &wrappedServerStream{
@@ -134,15 +159,8 @@ func (s *Service) TracingStreamInterceptor() grpc.StreamServerInterceptor {
 		// Handle stream
 		err := handler(srv, wrappedStream)
 
-		// Set status based on error
-		if err != nil {
-			st, _ := rpcstatus.Read(ctx, err)
-			span.SetStatus(codes.Error, st.Message())
-			span.SetAttributes(attribute.String("error.code", st.Code().String()))
-		} else {
-			span.SetStatus(codes.Ok, "")
-		}
-
+		observed = true
+		endSpan(ctx, span, err)
 		return err
 	}
 }
@@ -180,16 +198,11 @@ func (s *Service) MetricsUnaryInterceptor() grpc.UnaryServerInterceptor {
 		resp, err := handler(ctx, req)
 		duration := time.Since(startTime).Seconds()
 
-		// Record metrics
-		statusCode := "success"
-		if err != nil {
-			st, _ := rpcstatus.Read(ctx, err)
-			statusCode = st.Code().String()
-		}
-
 		method := s.served.Label(info.FullMethod)
-		grpcRequestsTotal.WithLabelValues(method, statusCode).Inc()
-		grpcRequestDuration.WithLabelValues(method).Observe(duration)
+		rpcstatus.Observe(ctx, err, func(rep rpcstatus.Report) {
+			grpcRequestsTotal.WithLabelValues(method, statusLabel(rep)).Inc()
+			grpcRequestDuration.WithLabelValues(method).Observe(duration)
+		})
 
 		return resp, err
 	}
@@ -228,16 +241,11 @@ func (s *Service) MetricsStreamInterceptor() grpc.StreamServerInterceptor {
 		err := handler(srv, ss)
 		duration := time.Since(startTime).Seconds()
 
-		// Record metrics
-		statusCode := "success"
-		if err != nil {
-			st, _ := rpcstatus.Read(ss.Context(), err)
-			statusCode = st.Code().String()
-		}
-
 		method := s.served.Label(info.FullMethod)
-		grpcStreamRequestsTotal.WithLabelValues(method, statusCode).Inc()
-		grpcStreamDuration.WithLabelValues(method).Observe(duration)
+		rpcstatus.Observe(ss.Context(), err, func(rep rpcstatus.Report) {
+			grpcStreamRequestsTotal.WithLabelValues(method, statusLabel(rep)).Inc()
+			grpcStreamDuration.WithLabelValues(method).Observe(duration)
+		})
 
 		return err
 	}

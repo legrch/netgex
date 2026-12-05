@@ -30,26 +30,24 @@ func StreamLogging(logger *slog.Logger) grpc.StreamServerInterceptor {
 	}
 }
 
-// logCall writes the line of a call and returns err as it is. The GRPCStatus or
-// Error method of an error of the application is code of the application, and may
-// panic, with a typed nil receiver for one: the code of such a call is logged as
-// Internal, which is what the recovery that stands outside answers it with. The
-// error is not replaced here: the recovery must see it to count the panic and
-// call the application's handler, whether logging is on or off.
+// logCall writes the line of a call once the call has been answered, and returns
+// err as it is. The error is not read here: the recovery that stands outside reads
+// it, once, and tells what was made of it, so the code logged is the one on the
+// wire. Without that recovery the error is read here, once.
 func logCall(ctx context.Context, logger *slog.Logger, method string, start time.Time, err error) error {
-	st, _ := rpcstatus.Read(ctx, err)
-	code := st.Code()
-
-	// Codes that mean the server failed, as opposed to refusing a request
-	level := slog.LevelInfo
-	switch code {
-	case codes.Internal, codes.Unknown, codes.DataLoss, codes.Unavailable:
-		level = slog.LevelError
-	}
-
 	duration := time.Since(start)
-	writeSafely(func() {
-		logger.Log(ctx, level, "rpc", "method", method, "code", code.String(), "duration", duration)
+	rpcstatus.Observe(ctx, err, func(rep rpcstatus.Report) {
+		code := rep.Status.Code()
+
+		// Codes that mean the server failed, as opposed to refusing a request
+		level := slog.LevelInfo
+		switch code {
+		case codes.Internal, codes.Unknown, codes.DataLoss, codes.Unavailable:
+			level = slog.LevelError
+		}
+		writeSafely(func() {
+			logger.Log(ctx, level, "rpc", "method", method, "code", code.String(), "duration", duration)
+		})
 	})
 	return err
 }

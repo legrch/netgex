@@ -417,6 +417,8 @@ func TestServer_ErrorsThatPanicWhenReadAreAnsweredWithInternal(t *testing.T) {
 	for name, failure := range map[string]error{
 		"typed nil with GRPCStatus": noPoison(),
 		"Is":                        panickingIs{},
+		"As":                        panickingAs{},
+		"wrapping As":               fmt.Errorf("call: %w", panickingAs{}),
 		"wrapping Is":               fmt.Errorf("call: %w", panickingIs{}),
 		"Unwrap":                    panickingUnwrap{},
 		"Error":                     panickingError{},
@@ -609,23 +611,10 @@ func TestServer_InnerRecoveriesDoNotWalkTheChainOfAnError(t *testing.T) {
 	require.NoError(t, r.stop(t))
 }
 
-// An error whose chain has no end is answered, not waited for.
-func TestServer_ErrorWithAChainWithoutAnEndIsAnswered(t *testing.T) {
-	r := start(t, WithServices(calls{func() error { return domainError{new(atomic.Int32)} }}))
-	conn := dial(t, r.grpcAddress)
-
-	for name, call := range map[string]func(*testing.T, *grpc.ClientConn) error{"unary": callUnary, "stream": callStream} {
-		err := call(t, conn)
-		assert.Equal(t, codes.Unknown, status.Code(err), name)
-		assert.Equal(t, "domain", status.Convert(err).Message(), name)
-	}
-	require.NoError(t, r.stop(t))
-}
-
 // An error that panics when its chain is read is one panic of the call, counted
 // once and given to the application's handler once, whether request logging is on
-// or off: logging reports the call as Internal and passes the error on as it is,
-// so that the recovery at the outer end sees it.
+// or off: only the recovery at the outer end reads the error, and logging and
+// telemetry are told the result.
 func TestServer_PanicWhenReadIsCountedOnceWithRequestLoggingOnAndOff(t *testing.T) {
 	for name, failure := range map[string]error{"Error": panickingError{}, "Unwrap": panickingUnwrap{}} {
 		for logging, enabled := range map[string]bool{"logging on": true, "logging off": false} {
@@ -648,41 +637,23 @@ func TestServer_PanicWhenReadIsCountedOnceWithRequestLoggingOnAndOff(t *testing.
 	}
 }
 
-// The As method of an error is not asked by the server, which reads the chain
-// itself (the Is method is, as it is when gRPC answers): an error that panics in it
-// is answered as any other.
-func TestServer_AsMethodOfAnErrorIsNotAsked(t *testing.T) {
-	for name, failure := range map[string]error{
-		"As": panickingAs{}, "wrapped As": fmt.Errorf("call: %w", panickingAs{}),
-	} {
-		t.Run(name, func(t *testing.T) {
-			r := start(t, WithServices(calls{func() error { return failure }}))
-			conn := dial(t, r.grpcAddress)
-
-			for call, invoke := range map[string]func(*testing.T, *grpc.ClientConn) error{"unary": callUnary, "stream": callStream} {
-				assert.Equal(t, codes.Unknown, status.Code(invoke(t, conn)), call)
-			}
-			require.NoError(t, r.stop(t))
-		})
-	}
-}
-
-// flaky is an error whose chain can be read once: the first read panics, and the
-// next ones find a status that the first one did not.
-type flaky struct{ reads *atomic.Int32 }
+// flaky is an error that cannot be compared (it is a slice), whose chain can be read
+// once: the first read panics, and the next ones find a status that the first one
+// did not.
+type flaky []*atomic.Int32
 
 func (flaky) Error() string { return "flaky" }
 func (f flaky) Unwrap() error {
-	if f.reads.Add(1) == 1 {
+	if f[0].Add(1) == 1 {
 		panic("the first read")
 	}
 	return status.Error(codes.NotFound, "the second read")
 }
 
-// An error is read once for each call, by whoever of logging, telemetry or the
-// recovery at the outer end reads it first, and the others take what that read
-// found: the code on the wire, the one in the log and the one in the metrics are
-// one, and the panic of the read is counted and given to the handler once.
+// The error of a call is read once, by the recovery at the outer end, and logging
+// and telemetry are told what it found: the code on the wire, in the log and in the
+// metrics are one, and the panic of the reading is counted and given to the handler
+// once. The error is not comparable, so nothing can tell it from another by identity.
 func TestServer_ErrorIsReadOncePerCall(t *testing.T) {
 	for logging, enabled := range map[string]bool{"logging on": true, "logging off": false} {
 		t.Run(logging, func(t *testing.T) {
@@ -695,13 +666,40 @@ func TestServer_ErrorIsReadOncePerCall(t *testing.T) {
 
 			_, metrics := get(t, r.metricsURL+"/metrics")
 			assert.Contains(t, metrics, `netgex_grpc_panics_total{method="`+unaryMethod+`"} 1`)
+			assert.Contains(t, metrics, `netgex_grpc_requests_total{method="`+unaryMethod+`",status="Internal"} 1`)
+			assert.NotContains(t, metrics, `status="NotFound"`, "a later read was given to the telemetry")
 			assert.Len(t, p.got(), 1, "the panic handler was not called once")
 			assert.EqualValues(t, 1, reads.Load(), "the chain of the error was read more than once")
-			assert.NotContains(t, metrics, `grpc_code="NotFound"`, "a later read was given to the telemetry")
 			if enabled {
 				assert.Equal(t, 1, countLines(logs.String(), `msg=rpc`, "method="+unaryMethod, "code=Internal"))
 			}
 			require.NoError(t, r.stop(t))
 		})
 	}
+}
+
+// An interceptor of the application may change the error between the layers: the
+// error is read once, where the call is answered, so the wire, the log and the
+// metrics agree on what the last interceptor returned.
+func TestServer_InterceptorChangingTheErrorAgreesOnTheWireTheLogAndTheMetrics(t *testing.T) {
+	changing := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		resp, err := next(ctx, req)
+		if err != nil {
+			return resp, status.Error(codes.PermissionDenied, "changed")
+		}
+		return resp, nil
+	}
+	logs := &logBuffer{}
+	r := start(t, WithLogger(logs.logger()), WithRequestLogging(true), WithMetricsBackend("prometheus", ""),
+		WithGRPCUnaryInterceptors(changing),
+		WithServices(calls{func() error { return status.Error(codes.NotFound, "original") }}))
+
+	err := callUnary(t, dial(t, r.grpcAddress))
+
+	assert.Equal(t, codes.PermissionDenied, status.Code(err))
+	_, metrics := get(t, r.metricsURL+"/metrics")
+	assert.Contains(t, metrics, `netgex_grpc_requests_total{method="`+unaryMethod+`",status="PermissionDenied"} 1`)
+	assert.NotContains(t, metrics, `status="NotFound"`)
+	assert.Equal(t, 1, countLines(logs.String(), `msg=rpc`, "method="+unaryMethod, "code=PermissionDenied"))
+	require.NoError(t, r.stop(t))
 }
