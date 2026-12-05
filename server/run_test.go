@@ -195,10 +195,10 @@ func (s *stuck) RegisterHTTP(_ context.Context, mux *runtime.ServeMux, _ string,
 // startStuck runs a server that cannot be stopped: a call is in a handler that
 // ignores its context, and a connection holds its handshake open, which keeps
 // gRPC from stopping, even by force.
-func startStuck(t *testing.T, svc *stuck) *running {
+func startStuck(t *testing.T, svc *stuck, closeTimeout ...time.Duration) *running {
 	t.Helper()
 	creds := newStallingCreds()
-	r := start(t, WithCloseTimeout(300*time.Millisecond), WithServices(svc),
+	r := start(t, WithCloseTimeout(append(closeTimeout, 300*time.Millisecond)[0]), WithServices(svc),
 		WithGRPCServerOptions(grpc.Creds(creds), grpc.ConnectionTimeout(time.Minute)))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -442,6 +442,182 @@ func TestServer_RunWaitAfterAnIncompleteStop(t *testing.T) {
 	running.Add(1)
 	t.Cleanup(running.Done)
 	began := time.Now()
-	s.collectRunErrors(&running, make(chan error), 50*time.Millisecond)
+	s.collectRunErrors(&running, make(chan error), 50*time.Millisecond, make([]atomic.Bool, 1))
 	assert.Less(t, time.Since(began), 5*time.Second)
+}
+
+// holding is a process whose Run, or Shutdown, or both, ignore their contexts
+// until the test lets them go.
+type holding struct {
+	release        chan struct{}
+	run, shutdown  bool
+	stopped        chan struct{}
+	shutdownCalled chan struct{}
+}
+
+func newHolding(t *testing.T, run, shutdown bool) *holding {
+	t.Helper()
+	h := &holding{
+		release: make(chan struct{}), run: run, shutdown: shutdown,
+		stopped: make(chan struct{}), shutdownCalled: make(chan struct{}),
+	}
+	t.Cleanup(func() { close(h.release) })
+	return h
+}
+
+func (*holding) PreRun(context.Context) error { return nil }
+func (h *holding) Run(ctx context.Context) error {
+	if h.run {
+		<-h.release
+		return nil
+	}
+	<-ctx.Done()
+	return nil
+}
+func (h *holding) Shutdown(context.Context) error {
+	close(h.shutdownCalled)
+	if h.shutdown {
+		<-h.release
+	}
+	close(h.stopped)
+	return nil
+}
+
+func runUntilCanceled(t *testing.T, srv *Server) error {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- srv.Run(ctx) }()
+	cancel()
+	select {
+	case err := <-result:
+		return err
+	case <-time.After(15 * time.Second):
+		t.Fatal("Run did not return")
+		return nil
+	}
+}
+
+// A process whose Run is still going after it was stopped is a failure of the
+// run, named by its index, not a line in the log.
+func TestServer_RunReportsAProcessThatIsStillRunning(t *testing.T) {
+	stubborn := newHolding(t, true, false)
+	srv := newRunServer(t, stubborn)
+	srv.cfg.CloseTimeout = 200 * time.Millisecond
+
+	err := runUntilCanceled(t, srv)
+
+	require.ErrorIs(t, err, ErrProcessStillRunning)
+	assert.Contains(t, err.Error(), "process ")
+}
+
+// A Shutdown that ignores its context does not keep the others from stopping: it
+// is given its budget, reported as a timeout, and the next process is stopped.
+func TestServer_ShutdownThatIgnoresItsContextIsHeldToItsBudget(t *testing.T) {
+	previous := shutdownSlack
+	shutdownSlack = 100 * time.Millisecond
+	t.Cleanup(func() { shutdownSlack = previous })
+
+	hung := newHolding(t, false, true)
+	neighbor := prepared{stopped: make(chan struct{})}
+	srv := newRunServer(t, neighbor, hung) // stopped last to first: hung goes first
+	srv.cfg.CloseTimeout = 200 * time.Millisecond
+
+	err := runUntilCanceled(t, srv)
+
+	require.ErrorIs(t, err, ErrShutdownTimeout)
+	receive(t, neighbor.stopped) // the process after the hung one was still stopped
+}
+
+// If shutdown reaches the gRPC server before its Run reaches Serve, Serve
+// returns ErrServerStopped. That is a clean stop, not a failure.
+func TestServer_ServeAfterStopIsNotAFailure(t *testing.T) {
+	srv := newRunServer(t, lateServe{})
+
+	require.NoError(t, runUntilCanceled(t, srv))
+}
+
+// lateServe stops a gRPC server and only then serves with it, as a Run that is
+// slow to reach Serve does when the stop has already begun.
+type lateServe struct{}
+
+func (lateServe) PreRun(context.Context) error   { return nil }
+func (lateServe) Shutdown(context.Context) error { return nil }
+func (lateServe) Run(ctx context.Context) error {
+	<-ctx.Done()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lis.Close() }()
+	srv := grpc.NewServer()
+	srv.Stop()
+	return fmt.Errorf("server error: %w", srv.Serve(lis))
+}
+
+// An error that looks like those of a stop but comes before the stop is a real
+// failure: a process that gives up with context.Canceled or http.ErrServerClosed
+// on its own is not stopped.
+func TestServer_CanceledBeforeTheStopIsAFailure(t *testing.T) {
+	for name, early := range map[string]error{
+		"context.Canceled":     context.Canceled,
+		"http.ErrServerClosed": http.ErrServerClosed,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newRunServer(t, failing{early})
+
+			result := make(chan error, 1)
+			go func() { result <- srv.Run(context.Background()) }()
+
+			require.ErrorIs(t, receive(t, result), early)
+		})
+	}
+}
+
+func TestEndedByStop(t *testing.T) {
+	ended, live := func() context.Context {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		return ctx
+	}(), context.Background()
+
+	assert.True(t, endedByStop(ended, live, context.Canceled), "the caller's context ended")
+	assert.True(t, endedByStop(live, ended, http.ErrServerClosed), "the context of the processes ended")
+	assert.True(t, endedByStop(ended, ended, fmt.Errorf("server error: %w", grpc.ErrServerStopped)))
+	assert.False(t, endedByStop(live, live, context.Canceled), "nothing has stopped yet")
+	assert.False(t, endedByStop(ended, ended, net.ErrClosed), "net.ErrClosed is a failure")
+	assert.False(t, endedByStop(ended, ended, errors.New("other")))
+}
+
+// A dropped error is logged: at debug when it is the bare error of a stop, and
+// at info when something wraps it.
+func TestServer_DroppedErrorsAreLoggedByTheirKind(t *testing.T) {
+	var logs logBuffer
+	s := NewServer(WithLogger(logs.logger()))
+
+	s.logDropped(1, context.Canceled)
+	s.logDropped(2, http.ErrServerClosed)
+	assert.Empty(t, logs.String(), "a routine end was logged above debug")
+
+	s.logDropped(3, fmt.Errorf("worker: %w", context.Canceled))
+	assert.Contains(t, logs.String(), "process ended by the stop")
+	assert.Contains(t, logs.String(), "index=3")
+}
+
+// Run holds to the short wait after a stop that did not complete: with a close
+// timeout well above it, the wait for the processes does not take that long.
+func TestServer_RunDoesNotWaitAFullCloseTimeoutAfterAnIncompleteStop(t *testing.T) {
+	const closeTimeout = 3 * time.Second
+	svc := newStuck(t)
+	r := startStuck(t, svc, closeTimeout)
+
+	began := time.Now()
+	err := r.stop(t)
+	elapsed := time.Since(began)
+
+	require.ErrorIs(t, err, ErrForcedStopIncomplete)
+	require.ErrorIs(t, err, ErrProcessStillRunning)
+	// The drain, the forced stop and the short wait: 3 s + 1 s + 1 s. Waiting a
+	// whole close timeout for the processes would take 7 s.
+	assert.Less(t, elapsed, 6*time.Second, "Run waited a full close timeout for processes after an incomplete stop")
 }

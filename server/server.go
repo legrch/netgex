@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/legrch/netgex/config"
@@ -166,6 +167,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	// Start all processes
 	var running sync.WaitGroup
+	finished := make([]atomic.Bool, len(processes))
 	for i, p := range processes {
 		process := p
 		index := i
@@ -173,10 +175,11 @@ func (s *Server) Run(ctx context.Context) error {
 		running.Add(1)
 		go func() {
 			defer running.Done()
+			defer finished[index].Store(true)
 			s.logger.Info("starting process", "index", index)
 			if err := process.Run(runCtx); err != nil {
-				if endedByStop(runCtx, err) {
-					s.logger.Debug("process ended by the stop", "index", index, "error", err)
+				if endedByStop(ctx, runCtx, err) {
+					s.logDropped(index, err)
 					return
 				}
 				errCh <- fmt.Errorf("process %d error: %w", index, err)
@@ -211,21 +214,46 @@ func (s *Server) Run(ctx context.Context) error {
 	// A process that failed at the same moment, or while the others were
 	// stopping, has its error queued: it is as much a failure of the run as the
 	// one that was seen first
-	errs = append(errs, s.collectRunErrors(&running, errCh, s.runWait(shutdownErrs))...)
+	errs = append(errs, s.collectRunErrors(&running, errCh, s.runWait(shutdownErrs), finished)...)
 	errs = append(errs, shutdownErrs...)
 
 	s.logger.Info("application stopped")
 	return joinErrors(errs)
 }
 
-// endedByStop reports whether a Run that returned err did so because the
-// server stopped it. A worker that returns ctx.Err() when its context ends, and
-// an HTTP server that returns http.ErrServerClosed once it is shut down, have
-// done what they were asked to, and 1.2.0 did not count that as a failure. Any
-// other error after the stop is one.
-func endedByStop(runCtx context.Context, err error) bool {
-	return runCtx.Err() != nil &&
-		(errors.Is(err, context.Canceled) || errors.Is(err, http.ErrServerClosed))
+// ErrProcessStillRunning is wrapped by the error Run returns for a process whose
+// Run method has not returned by the time the server gave up waiting for it after
+// stopping it. The error names the process by its index. Test for it with
+// errors.Is.
+var ErrProcessStillRunning = errors.New("process still running after it was stopped")
+
+// ErrShutdownTimeout is wrapped by the error Run returns for a process whose
+// Shutdown did not return within its budget, which is CLOSE_TIMEOUT plus a short
+// allowance, however it treated the context it was given. The server stops waiting
+// for it and goes on to the next process. Test for it with errors.Is.
+var ErrShutdownTimeout = errors.New("shutdown did not return in time")
+
+// endedByStop reports whether a Run that returned err did so because the server
+// stopped it, which is so once the context of the caller or that of the processes
+// has ended. A worker that returns ctx.Err() when its context ends, an HTTP
+// server that returns http.ErrServerClosed once it is shut down, and a gRPC
+// server whose Serve began after its Stop (grpc.ErrServerStopped) have done what
+// they were asked to, and 1.2.0 did not count that as a failure. Any other error
+// after the stop, net.ErrClosed included, is one.
+func endedByStop(ctx, runCtx context.Context, err error) bool {
+	return (ctx.Err() != nil || runCtx.Err() != nil) &&
+		(errors.Is(err, context.Canceled) || errors.Is(err, http.ErrServerClosed) || errors.Is(err, grpc.ErrServerStopped))
+}
+
+// logDropped notes an error of a stopped process that is not a failure. A bare
+// context.Canceled or http.ErrServerClosed is routine; anything wrapping them is
+// worth a line, as it may be hiding something.
+func (s *Server) logDropped(index int, err error) {
+	level := slog.LevelInfo
+	if err == context.Canceled || err == http.ErrServerClosed { //nolint:errorlint // bare values only
+		level = slog.LevelDebug
+	}
+	s.logger.Log(context.Background(), level, "process ended by the stop", "index", index, "error", err)
 }
 
 // forcedStopRunWait is how long Run waits for the processes' Run functions after
@@ -248,20 +276,28 @@ func (s *Server) runWait(shutdownErrs []error) time.Duration {
 // collectRunErrors waits for the processes' Run to return, and returns what they
 // reported. Every Run ends once its process has been stopped, so the wait is
 // short; but a Run that does not return must not keep the server from
-// returning, and is waited for no longer than wait.
-func (s *Server) collectRunErrors(running *sync.WaitGroup, errCh chan error, wait time.Duration) []error {
+// returning, and is waited for no longer than wait. It is not left out of the
+// result: each process that is still running is reported by its index.
+func (s *Server) collectRunErrors(
+	running *sync.WaitGroup, errCh chan error, wait time.Duration, finished []atomic.Bool,
+) []error {
 	done := make(chan struct{})
 	go func() {
 		running.Wait()
 		close(done)
 	}()
+	var errs []error
 	select {
 	case <-done:
 	case <-time.After(wait):
-		s.logger.Warn("a process is still running after it was stopped", "waited", wait)
+		for i := range finished {
+			if !finished[i].Load() {
+				errs = append(errs, fmt.Errorf("process %d: %w", i, ErrProcessStillRunning))
+			}
+		}
+		s.logger.Warn("a process is still running after it was stopped", "waited", wait, "processes", len(errs))
 	}
 
-	var errs []error
 	for {
 		select {
 		case err := <-errCh:
@@ -415,7 +451,7 @@ func (s *Server) shutdown(ctx context.Context, processes []Process) []error {
 	// Shutdown all processes in reverse order
 	for i := len(processes) - 1; i >= 0; i-- {
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.CloseTimeout)
-		err := processes[i].Shutdown(shutdownCtx)
+		err := s.shutdownWithin(shutdownCtx, i, processes[i])
 		cancel()
 		if err != nil {
 			s.logger.Error("shutdown error", "error", err)
@@ -424,6 +460,29 @@ func (s *Server) shutdown(ctx context.Context, processes []Process) []error {
 	}
 
 	return errs
+}
+
+// shutdownSlack is what a process gets beyond the CLOSE_TIMEOUT of its context
+// before Run stops waiting for its Shutdown: the gRPC server, for one, drains for
+// the whole of CLOSE_TIMEOUT and then needs a second to force its stop.
+var shutdownSlack = 2 * time.Second
+
+// shutdownWithin runs the Shutdown of a process and holds it to its budget. A
+// Shutdown that ignores its context would otherwise keep Run, and every process
+// after it, from stopping. It is left running, and Run reports it.
+func (s *Server) shutdownWithin(ctx context.Context, index int, process Process) error {
+	result := make(chan error, 1)
+	go func() { result <- process.Shutdown(ctx) }()
+
+	budget := s.cfg.CloseTimeout + shutdownSlack
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case err := <-result:
+		return err
+	case <-timer.C:
+		return fmt.Errorf("process %d: %w within %s", index, ErrShutdownTimeout, budget)
+	}
 }
 
 // displaySplash prints the splash screen, unless it is disabled
