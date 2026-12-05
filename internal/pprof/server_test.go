@@ -245,9 +245,31 @@ func TestHandler_RoutingWithTheGo121Mux(t *testing.T) {
 	if os.Getenv(godebugEnv) != "" {
 		t.Skip("this is the child process")
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestHandler_Routing$", "-test.count=1")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHandler_Routing$", "-test.count=1", "-test.v")
 	cmd.Env = append(os.Environ(), "GODEBUG=httpmuxgo121=1", godebugEnv+"=1")
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
-	assert.Contains(t, string(out), "PASS")
+	assert.Contains(t, string(out), "--- PASS: TestHandler_Routing ", "the child did not run the test")
+}
+
+// The address is bound in PreRun and given back by a Shutdown that no Run came
+// before.
+func TestServer_PreRunBindsTheAddress(t *testing.T) {
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := taken.Addr().String()
+
+	srv := NewServer(logger, address)
+	require.Error(t, srv.PreRun(context.Background()), "the address is taken")
+	require.NoError(t, taken.Close())
+
+	require.NoError(t, srv.PreRun(context.Background()))
+	_, err = net.Listen("tcp", address)
+	require.Error(t, err, "PreRun did not bind the address")
+
+	require.NoError(t, srv.Shutdown(context.Background()))
+	again, err := net.Listen("tcp", address)
+	require.NoError(t, err, "Shutdown did not release the address")
+	require.NoError(t, again.Close())
 }

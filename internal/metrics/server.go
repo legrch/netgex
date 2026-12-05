@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -20,6 +21,9 @@ type Server struct {
 	closeTimeout time.Duration
 	handler      http.Handler
 	mux          *http.ServeMux
+	// listener is bound in PreRun, so that an address that is taken fails the
+	// start before anything is published or started
+	listener net.Listener
 }
 
 // DefaultPath is where metrics are always served.
@@ -82,15 +86,20 @@ func (l errorLog) Println(v ...any) {
 	l.logger.Error("metrics gathering error", "error", strings.TrimSpace(fmt.Sprintln(v...)))
 }
 
-// PreRun prepares the metrics server
-func (*Server) PreRun(_ context.Context) error {
+// PreRun binds the address of the metrics server
+func (m *Server) PreRun(_ context.Context) error {
+	lis, err := net.Listen("tcp", m.server.Addr)
+	if err != nil {
+		return fmt.Errorf("metrics server error: %w", err)
+	}
+	m.listener = lis
 	return nil
 }
 
 // Run starts the metrics server
 func (m *Server) Run(_ context.Context) error {
 	m.logger.Info("starting metrics server", "address", m.server.Addr)
-	if err := m.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if err := m.serve(); err != nil && err != http.ErrServerClosed {
 		return fmt.Errorf("metrics server error: %w", err)
 	}
 	return nil
@@ -99,6 +108,8 @@ func (m *Server) Run(_ context.Context) error {
 // Shutdown gracefully stops the metrics server
 func (m *Server) Shutdown(ctx context.Context) error {
 	m.logger.Info("shutting down metrics server")
+	// A server that never began to serve does not know of the listener
+	defer m.closeListener()
 
 	shutdownCtx, cancel := context.WithTimeout(ctx, m.closeTimeout)
 	defer cancel()
@@ -108,4 +119,21 @@ func (m *Server) Shutdown(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// serve serves the address bound in PreRun, or binds it, for a Run that no
+// PreRun came before.
+func (m *Server) serve() error {
+	if m.listener == nil {
+		return m.server.ListenAndServe()
+	}
+	return m.server.Serve(m.listener)
+}
+
+// closeListener releases the address; closing it again after the server has
+// done so is harmless.
+func (m *Server) closeListener() {
+	if m.listener != nil {
+		_ = m.listener.Close()
+	}
 }

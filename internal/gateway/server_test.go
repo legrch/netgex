@@ -2,7 +2,9 @@ package gateway
 
 import (
 	"context"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"testing"
@@ -195,7 +197,7 @@ func TestServer_PreRun(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	closeTimeout := 5 * time.Second
 	grpcAddress := ":50051"
-	httpAddress := ":8081"
+	httpAddress := "127.0.0.1:0"
 
 	// Create server
 	srv := NewServer(logger, closeTimeout, grpcAddress, httpAddress)
@@ -205,6 +207,29 @@ func TestServer_PreRun(t *testing.T) {
 
 	// Assert
 	assert.NoError(t, err)
+	assert.NoError(t, srv.Shutdown(context.Background()))
+}
+
+// The address is bound in PreRun and given back by a Shutdown that no Run came
+// before.
+func TestServer_PreRunBindsTheAddress(t *testing.T) {
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := taken.Addr().String()
+
+	srv := NewServer(logger, time.Second, ":50051", address)
+	require.Error(t, srv.PreRun(context.Background()), "the address is taken")
+	require.NoError(t, taken.Close())
+
+	require.NoError(t, srv.PreRun(context.Background()))
+	_, err = net.Listen("tcp", address)
+	require.Error(t, err, "PreRun did not bind the address")
+
+	require.NoError(t, srv.Shutdown(context.Background()))
+	again, err := net.Listen("tcp", address)
+	require.NoError(t, err, "Shutdown did not release the address")
+	require.NoError(t, again.Close())
 }
 
 func TestServer_Run_RegisterHTTPError(t *testing.T) {

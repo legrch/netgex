@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 
 	"net/http/pprof"
@@ -15,6 +16,9 @@ import (
 type Server struct {
 	logger *slog.Logger
 	server *http.Server
+	// listener is bound in PreRun, so that an address that is taken fails the
+	// start before anything is published or started
+	listener net.Listener
 }
 
 // NewServer creates a new pprof server. It serves the pprof handlers and
@@ -63,26 +67,50 @@ func getOnly(next http.HandlerFunc) http.Handler {
 	})
 }
 
-// PreRun prepares the pprof server
-func (*Server) PreRun(_ context.Context) error {
+// PreRun binds the address of the pprof server
+func (p *Server) PreRun(_ context.Context) error {
+	lis, err := net.Listen("tcp", p.server.Addr)
+	if err != nil {
+		return fmt.Errorf("pprof server error: %w", err)
+	}
+	p.listener = lis
 	return nil
 }
 
 // Run starts the pprof server
 func (p *Server) Run(_ context.Context) error {
 	p.logger.Info("starting pprof server", "address", p.server.Addr)
-	if err := p.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if err := p.serve(); err != nil && err != http.ErrServerClosed {
 		return fmt.Errorf("pprof server error: %w", err)
 	}
 	return nil
 }
 
+// serve serves the address bound in PreRun, or binds it, for a Run that no
+// PreRun came before.
+func (p *Server) serve() error {
+	if p.listener == nil {
+		return p.server.ListenAndServe()
+	}
+	return p.server.Serve(p.listener)
+}
+
 // Shutdown gracefully stops the pprof server
 func (p *Server) Shutdown(ctx context.Context) error {
 	p.logger.Info("shutting down pprof server")
+	// A server that never began to serve does not know of the listener
+	defer p.closeListener()
 	if err := p.server.Shutdown(ctx); err != nil {
 		// A running CPU profile or trace outlives any deadline; close it.
 		return fmt.Errorf("pprof server shutdown error: %w", errors.Join(err, p.server.Close()))
 	}
 	return nil
+}
+
+// closeListener releases the address; closing it again after the server has
+// done so is harmless.
+func (p *Server) closeListener() {
+	if p.listener != nil {
+		_ = p.listener.Close()
+	}
 }

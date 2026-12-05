@@ -144,7 +144,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	s.logger.Info("starting application")
 
-	processes, healthServer := s.buildProcesses()
+	processes, healthServer, publish := s.buildProcesses()
 
 	// Run PreRun for all processes. When one fails, those prepared before it are
 	// stopped again: preparing may have started providers, listeners or workers.
@@ -155,6 +155,11 @@ func (s *Server) Run(ctx context.Context) error {
 			return joinErrors(errs)
 		}
 	}
+
+	// Every process is prepared and holds its address. Only now do the
+	// OpenTelemetry providers become the process-wide ones: a start that failed
+	// above leaves nothing behind that points at providers about to be stopped.
+	publish()
 
 	// Create error channel, with room for every process: none blocks on it
 	errCh := make(chan error, len(processes))
@@ -350,9 +355,11 @@ func joinErrors(errs []error) error {
 // buildProcesses assembles the processes of one run. Everything it creates,
 // including the Prometheus registry, belongs to that run only, so one program
 // can run more than one server. The health service is nil when health checks
-// are disabled.
-func (s *Server) buildProcesses() ([]Process, *health.Server) {
-	processes := slices.Clone(s.processes)
+// are disabled. publish, never nil, makes the telemetry providers the
+// process-wide ones, and is to be called once every process has been prepared.
+func (s *Server) buildProcesses() (processes []Process, healthServer *health.Server, publish func()) {
+	processes = slices.Clone(s.processes)
+	publish = func() {}
 	// The chain, outermost first: the outer recovery and request logging, then
 	// what the telemetry service records, then a middle recovery, then the
 	// interceptors of the application, then the inner recovery, then the handler.
@@ -378,6 +385,7 @@ func (s *Server) buildProcesses() ([]Process, *health.Server) {
 	if s.telemetryEnabled {
 		telemetryService := telemetry.NewService(s.logger, s.cfg, registry)
 		registered = append(registered, telemetryService.Expect)
+		publish = telemetryService.Publish
 		processes = append(processes, telemetryService)
 		unary = append(unary, telemetryService.GetUnaryInterceptors()...)
 		stream = append(stream, telemetryService.GetStreamInterceptors()...)
@@ -415,7 +423,6 @@ func (s *Server) buildProcesses() ([]Process, *health.Server) {
 		grpc.ChainStreamInterceptor(outerStream...),
 	}, s.grpcServerOptions...)
 
-	var healthServer *health.Server
 	if s.cfg.HealthCheckEnabled {
 		if healthServer = s.healthServer; healthServer == nil {
 			healthServer = health.NewServer()
@@ -466,7 +473,7 @@ func (s *Server) buildProcesses() ([]Process, *health.Server) {
 		diagnostics = append(diagnostics, pprof.NewServer(s.logger, s.cfg.PprofAddress))
 	}
 
-	return append(diagnostics, processes...), healthServer
+	return append(diagnostics, processes...), healthServer, publish
 }
 
 // shutdown stops the processes in reverse order and returns every error they

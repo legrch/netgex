@@ -38,8 +38,8 @@ type Service struct {
 	profiler interface{ Stop() error }
 	// otelProvider is the unified OpenTelemetry provider if enabled
 	otelProvider interface{ Shutdown(context.Context) error }
-	// publish are the changes to the process-wide OpenTelemetry state that PreRun
-	// makes once it has succeeded
+	// publish are the changes to the process-wide OpenTelemetry state that
+	// PreRun prepares and Publish makes
 	publish []func()
 	// served is what call metrics may be labeled with; any other method is
 	// recorded as rpcmethod.Unknown
@@ -69,9 +69,9 @@ func (s *Service) PreRun(ctx context.Context) (err error) {
 	// A failure part-way leaves the providers that did start running, with no
 	// one to stop them: the server returns without calling Shutdown on a process
 	// whose preparation failed. Nothing has been published to the process-wide
-	// OpenTelemetry state by then: that happens only once everything is up, so
-	// there is nothing to take back, and a failure cannot overwrite what another
-	// server installed in the meantime.
+	// OpenTelemetry state by then: that happens in Publish, once the whole server
+	// is up, so there is nothing to take back, and a failure cannot overwrite what
+	// another server installed in the meantime.
 	defer func() {
 		if err == nil {
 			return
@@ -113,13 +113,19 @@ func (s *Service) PreRun(ctx context.Context) (err error) {
 		return fmt.Errorf("failed to set up profiling: %w", err)
 	}
 
-	// Everything is up: now the providers become the process-wide ones
+	return nil
+}
+
+// Publish makes the providers the process-wide OpenTelemetry ones. It is called
+// once the whole server has been prepared, not at the end of PreRun: a server
+// that fails to start after this service was prepared, over a port that is taken,
+// would otherwise leave the globals, which the SDK binds the first time they
+// are set, pointing at providers that are about to be stopped.
+func (s *Service) Publish() {
 	for _, set := range s.publish {
 		set()
 	}
 	s.publish = nil
-
-	return nil
 }
 
 // afterPreRun queues a change to the process-wide OpenTelemetry state, which

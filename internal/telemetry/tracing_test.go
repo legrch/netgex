@@ -190,6 +190,23 @@ func TestService_FailedPreRunLeavesTheGlobalProvidersAlone(t *testing.T) {
 	}
 }
 
+// A prepared service has not touched the process-wide providers: they are made
+// the process-wide ones by Publish, which the server calls once every one of its
+// processes has been prepared.
+func TestService_PublishMakesTheProvidersGlobal(t *testing.T) {
+	tracer := tracenoop.NewTracerProvider()
+	otel.SetTracerProvider(tracer)
+	otel.SetMeterProvider(metricnoop.NewMeterProvider())
+	t.Cleanup(func() { otel.SetTracerProvider(tracer) })
+
+	s, _ := startTracing(t, true)
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+	assert.Equal(t, tracer, otel.GetTracerProvider(), "PreRun replaced the tracer provider")
+
+	s.Publish()
+	assert.NotEqual(t, tracer, otel.GetTracerProvider(), "Publish did not replace it")
+}
+
 // onMessage is a log handler that runs a function when a message is logged.
 type onMessage struct {
 	slog.Handler
@@ -260,11 +277,11 @@ const bindingChild = "NETGEX_TELEMETRY_BINDING_CHILD"
 // process, so this runs in a process of its own.
 func TestService_FailedPreRunDoesNotBindTheDefaultProviders(t *testing.T) {
 	if os.Getenv(bindingChild) == "" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestService_FailedPreRunDoesNotBindTheDefaultProviders$", "-test.count=1")
+		cmd := exec.Command(os.Args[0], "-test.run=^TestService_FailedPreRunDoesNotBindTheDefaultProviders$", "-test.count=1", "-test.v")
 		cmd.Env = append(os.Environ(), bindingChild+"=1")
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, string(out))
-		assert.Contains(t, string(out), "PASS")
+		assert.Contains(t, string(out), "--- PASS: TestService_FailedPreRunDoesNotBindTheDefaultProviders ", "the child did not run the test")
 		return
 	}
 

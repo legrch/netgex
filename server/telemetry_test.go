@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -175,4 +176,41 @@ lines:
 		count++
 	}
 	return count
+}
+
+// A server that fails to start, over an address that another server holds, has
+// prepared its telemetry by then, and must not leave its providers, which are
+// about to be stopped, as the process-wide ones: the first server's tracer goes
+// on working for the whole process.
+func TestServer_FailedStartLeavesTheGlobalProvidersAlone(t *testing.T) {
+	previous := otel.GetTracerProvider()
+	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+
+	c := &collector{}
+	endpoint := httptest.NewServer(c)
+	t.Cleanup(endpoint.Close)
+	collectorAddress := strings.TrimPrefix(endpoint.URL, "http://")
+
+	a := start(t, WithTelemetry(), WithOTEL(collectorAddress, true), WithServices(calls{func() error { return nil }}))
+	published := otel.GetTracerProvider()
+
+	// B prepares its telemetry before it fails on the gRPC address of A
+	b := NewServer(
+		WithLogger(quietLogger()),
+		WithGRPCAddress(a.grpcAddress),
+		WithHTTPAddress(freeAddress(t)),
+		WithMetricsAddress(freeAddress(t)),
+		WithPprofAddress(freeAddress(t)),
+		WithCloseTimeout(2*time.Second),
+		WithTelemetry(), WithOTEL(collectorAddress, true),
+	)
+	err := b.Run(context.Background())
+
+	require.ErrorContains(t, err, "address already in use")
+	assert.Same(t, published, otel.GetTracerProvider(), "the failed server replaced the tracer provider")
+
+	_, span := otel.Tracer("application").Start(context.Background(), "span-after-the-failed-start")
+	span.End()
+	require.NoError(t, a.stop(t)) // flushes the spans
+	assert.True(t, c.saw("span-after-the-failed-start"), "the tracer no longer goes through the running server")
 }

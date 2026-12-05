@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -65,6 +66,9 @@ type Server struct {
 	// begins and would cut the requests still in flight.
 	drained     context.Context
 	markDrained context.CancelFunc
+	// listener is bound in PreRun, so that an address that is taken fails the
+	// start before anything is published or started
+	listener net.Listener
 }
 
 // HTTPServer exposes the listener this gateway will serve with, so a caller can
@@ -164,8 +168,14 @@ func WithJSONConfig(config *JSONConfig) Option {
 	}
 }
 
-// PreRun prepares the gateway server
-func (*Server) PreRun(_ context.Context) error {
+// PreRun binds the address of the gateway server
+func (s *Server) PreRun(_ context.Context) error {
+	lis, err := net.Listen("tcp", s.server.Addr)
+	if err != nil {
+		return fmt.Errorf("gateway server error: %w", err)
+	}
+	s.listener = lis
+
 	return nil
 }
 
@@ -236,7 +246,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	// Start the HTTP server
 	s.logger.Info("starting gRPC-Gateway server", "address", s.server.Addr)
-	if err := s.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if err := s.serve(); err != nil && err != http.ErrServerClosed {
 		return fmt.Errorf("gateway server error: %w", err)
 	}
 
@@ -251,6 +261,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	defer cancel()
 
 	defer s.markDrained()
+	// A server that never began to serve does not know of the listener
+	defer s.closeListener()
 
 	if err := s.server.Shutdown(shutdownCtx); err != nil {
 		// The drain ran out of time: cut the remaining connections rather
@@ -328,4 +340,21 @@ func (s *Server) registerSwaggerHandler(mux *http.ServeMux) {
 	// Register swagger handler
 	mux.Handle("/swagger/", httpSwagger.Handler(swaggerOptions...))
 	s.logger.Info("swagger UI enabled", "basePath", s.swaggerBasePath)
+}
+
+// serve serves the address bound in PreRun, or binds it, for a Run that no
+// PreRun came before.
+func (s *Server) serve() error {
+	if s.listener == nil {
+		return s.server.ListenAndServe()
+	}
+	return s.server.Serve(s.listener)
+}
+
+// closeListener releases the address; closing it again after the server has
+// done so is harmless.
+func (s *Server) closeListener() {
+	if s.listener != nil {
+		_ = s.listener.Close()
+	}
 }

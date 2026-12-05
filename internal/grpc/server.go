@@ -46,6 +46,9 @@ type Server struct {
 	// finish at once, and no call may start in the meantime
 	refusing   chan struct{}
 	refuseOnce sync.Once
+	// listener is bound in PreRun, so that an address that is taken fails the
+	// start before anything is published or started; Run serves it
+	listener net.Listener
 }
 
 // NewServer creates a new gRPC server
@@ -147,8 +150,14 @@ func WithRegisteredHook(hook func(map[string]grpc.ServiceInfo)) Option {
 	}
 }
 
-// PreRun prepares the gRPC server
+// PreRun prepares the gRPC server and binds its address
 func (s *Server) PreRun(_ context.Context) error {
+	lis, err := net.Listen("tcp", s.address)
+	if err != nil {
+		return fmt.Errorf("failed to listen: %w", err)
+	}
+	s.listener = lis
+
 	// Prepare server options
 
 	opts := slices.Concat(
@@ -229,10 +238,12 @@ func newServer(opts []grpc.ServerOption) (srv *grpc.Server, ok bool) {
 
 // Run starts the gRPC server
 func (s *Server) Run(_ context.Context) error {
-	// Create listener
-	lis, err := net.Listen("tcp", s.address)
-	if err != nil {
-		return fmt.Errorf("failed to listen: %w", err)
+	lis := s.listener
+	if lis == nil {
+		var err error
+		if lis, err = net.Listen("tcp", s.address); err != nil {
+			return fmt.Errorf("failed to listen: %w", err)
+		}
 	}
 
 	// Whoever registered a service on the server after PreRun is counted in as
@@ -282,6 +293,10 @@ var ErrForcedStopIncomplete = errors.New("grpc: forced stop did not complete")
 func (s *Server) Shutdown(_ context.Context) error {
 	s.logger.Info("shutting down gRPC server")
 
+	// The address was bound in PreRun. A stop closes the listener of a server
+	// that is serving it; one that never began to is closed here.
+	defer s.closeListener()
+
 	// Create a channel to signal completion
 	stopped := make(chan struct{})
 
@@ -318,6 +333,14 @@ func (s *Server) Shutdown(_ context.Context) error {
 		s.logger.Error("the gRPC server has not finished stopping, not waiting for it")
 		return fmt.Errorf("%w: stop still in progress after %s; a handler may still be running",
 			ErrForcedStopIncomplete, forceStopGrace)
+	}
+}
+
+// closeListener releases the address. Closing it again, once the stop has done
+// so, is harmless.
+func (s *Server) closeListener() {
+	if s.listener != nil {
+		_ = s.listener.Close()
 	}
 }
 

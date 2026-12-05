@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -177,34 +178,44 @@ func TestServer_RunAndShutdown(t *testing.T) {
 	}
 }
 
-func TestServer_Run_ListenError(t *testing.T) {
-	// Arrange
+// The address is bound in PreRun, so that an address that is taken fails the
+// start before anything is published or started, and a server that fails to bind
+// never gets as far as Run.
+func TestServer_PreRun_ListenError(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	closeTimeout := 5 * time.Second
 
 	// Use a port that's already in use to cause an error
 	listener, err := net.Listen("tcp", ":0")
 	require.NoError(t, err)
 	defer listener.Close()
-	address := listener.Addr().String()
 
-	// Create server
-	srv := NewServer(
-		logger,
-		closeTimeout,
-		address,
-	)
+	srv := NewServer(logger, 5*time.Second, listener.Addr().String())
 
-	// PreRun
 	err = srv.PreRun(context.Background())
-	require.NoError(t, err)
 
-	// Act
-	err = srv.Run(context.Background())
-
-	// Assert
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to listen")
+}
+
+// A server that was prepared and is stopped without ever running gives its
+// address back: gRPC does not know of a listener it was never given.
+func TestServer_ShutdownReleasesTheAddressOfAServerThatNeverRan(t *testing.T) {
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := probe.Addr().String()
+	require.NoError(t, probe.Close())
+
+	srv := NewServer(logger, time.Second, address)
+	require.NoError(t, srv.PreRun(context.Background()))
+	_, err = net.Listen("tcp", address)
+	require.Error(t, err, "PreRun did not bind the address")
+
+	require.NoError(t, srv.Shutdown(context.Background()))
+
+	again, err := net.Listen("tcp", address)
+	require.NoError(t, err, "Shutdown did not release the address")
+	require.NoError(t, again.Close())
 }
 
 func TestServer_Shutdown_GracefulStop(t *testing.T) {
