@@ -2,7 +2,6 @@ package telemetry
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 
@@ -12,6 +11,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/legrch/netgex/config"
+	"github.com/legrch/netgex/internal/errjoin"
 	"github.com/legrch/netgex/internal/rpcmethod"
 )
 
@@ -80,7 +80,7 @@ func (s *Service) PreRun(ctx context.Context) (err error) {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.config.CloseTimeout)
 		defer cancel()
 		if shutdownErr := s.Shutdown(cleanup); shutdownErr != nil {
-			err = errors.Join(err, shutdownErr)
+			err = errjoin.Join(err, shutdownErr)
 		}
 	}()
 
@@ -181,12 +181,5 @@ func (s *Service) Shutdown(ctx context.Context) error {
 
 	// One error is returned as it is; several are joined, so that errors.Is and
 	// errors.As reach each of them
-	switch len(errs) {
-	case 0:
-		return nil
-	case 1:
-		return errs[0]
-	default:
-		return errors.Join(errs...)
-	}
+	return errjoin.Join(errs...)
 }

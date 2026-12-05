@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/encoding/protojson"
 
+	"github.com/legrch/netgex/internal/errjoin"
 	"github.com/legrch/netgex/service"
 )
 
@@ -66,6 +67,8 @@ type Server struct {
 	// begins and would cut the requests still in flight.
 	drained     context.Context
 	markDrained context.CancelFunc
+	// closeBackends ends the backend connections of the registered handlers
+	closeBackends context.CancelFunc
 	// listener is bound in PreRun, so that an address that is taken fails the
 	// start before anything is published or started
 	listener net.Listener
@@ -168,10 +171,16 @@ func WithJSONConfig(config *JSONConfig) Option {
 	}
 }
 
-// PreRun binds the address of the gateway server
-func (s *Server) PreRun(_ context.Context) error {
+// PreRun builds the gateway, registers the services on it and binds its address:
+// everything that can fail in starting it, so that a start that fails does so
+// before anything is published or serving.
+func (s *Server) PreRun(ctx context.Context) error {
+	if err := s.prepare(ctx); err != nil {
+		return err
+	}
 	lis, err := net.Listen("tcp", s.server.Addr)
 	if err != nil {
+		s.closeBackends()
 		return fmt.Errorf("gateway server error: %w", err)
 	}
 	s.listener = lis
@@ -179,8 +188,12 @@ func (s *Server) PreRun(_ context.Context) error {
 	return nil
 }
 
-// Run starts the gRPC-Gateway server
-func (s *Server) Run(ctx context.Context) error {
+// prepare creates the handler of the server. It is a no-op once it has been done.
+func (s *Server) prepare(ctx context.Context) error {
+	if s.server.Handler != nil {
+		return nil
+	}
+
 	// Create JSON marshaling options
 	jsonOpts := runtime.WithMarshalerOption(runtime.MIMEWildcard, &runtime.JSONPb{
 		MarshalOptions: protojson.MarshalOptions{
@@ -207,6 +220,7 @@ func (s *Server) Run(ctx context.Context) error {
 	// Generated handlers close their backend connection when this context is
 	// done, so it keeps the values of ctx and ends only after the drain.
 	backendCtx, closeBackends := context.WithCancel(context.WithoutCancel(ctx))
+	s.closeBackends = closeBackends
 	context.AfterFunc(s.drained, closeBackends)
 
 	// While the handlers are being registered, ctx still cancels the work
@@ -215,6 +229,8 @@ func (s *Server) Run(ctx context.Context) error {
 	// Register all service handlers
 	for _, registrar := range s.registrars {
 		if err := registrar.RegisterHTTP(backendCtx, gwmux, s.grpcAddress, opts); err != nil {
+			detach()
+			closeBackends()
 			return fmt.Errorf("failed to register gateway: %w", err)
 		}
 	}
@@ -244,6 +260,16 @@ func (s *Server) Run(ctx context.Context) error {
 	// Set the handler
 	s.server.Handler = handler
 
+	return nil
+}
+
+// Run starts the gRPC-Gateway server
+func (s *Server) Run(ctx context.Context) error {
+	// A Run that no PreRun came before prepares itself
+	if err := s.prepare(ctx); err != nil {
+		return err
+	}
+
 	// Start the HTTP server
 	s.logger.Info("starting gRPC-Gateway server", "address", s.server.Addr)
 	if err := s.serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -267,7 +293,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if err := s.server.Shutdown(shutdownCtx); err != nil {
 		// The drain ran out of time: cut the remaining connections rather
 		// than leave them to outlive the server.
-		return fmt.Errorf("gateway server shutdown error: %w", errors.Join(err, s.server.Close()))
+		return fmt.Errorf("gateway server shutdown error: %w", errjoin.Join(err, s.server.Close()))
 	}
 
 	return nil

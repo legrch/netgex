@@ -27,6 +27,7 @@ import (
 	"github.com/legrch/netgex/internal/metrics"
 	"github.com/legrch/netgex/internal/pprof"
 
+	"github.com/legrch/netgex/internal/errjoin"
 	grpcserver "github.com/legrch/netgex/internal/grpc"
 )
 
@@ -339,24 +340,8 @@ func (s *Server) collectRunErrors(
 	}
 }
 
-// joinErrors returns nil for no error, the error itself, unwrapped, for exactly
-// one, and errors.Join of them for more, so that errors.Is finds each of them.
-func joinErrors(errs []error) error {
-	var present []error
-	for _, err := range errs {
-		if err != nil {
-			present = append(present, err)
-		}
-	}
-	switch len(present) {
-	case 0:
-		return nil
-	case 1:
-		return present[0]
-	default:
-		return errors.Join(present...)
-	}
-}
+// joinErrors joins the errors of a run: see errjoin.Join.
+func joinErrors(errs []error) error { return errjoin.Join(errs...) }
 
 // buildProcesses assembles the processes of one run. Everything it creates,
 // including the Prometheus registry, belongs to that run only, so one program

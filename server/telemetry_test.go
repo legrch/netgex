@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,9 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -192,7 +195,7 @@ func TestServer_FailedStartLeavesTheGlobalProvidersAlone(t *testing.T) {
 	collectorAddress := strings.TrimPrefix(endpoint.URL, "http://")
 
 	a := start(t, WithTelemetry(), WithOTEL(collectorAddress, true), WithServices(calls{func() error { return nil }}))
-	published := otel.GetTracerProvider()
+	published := awaitPublished(t, previous)
 
 	// B prepares its telemetry before it fails on the gRPC address of A
 	b := NewServer(
@@ -213,4 +216,52 @@ func TestServer_FailedStartLeavesTheGlobalProvidersAlone(t *testing.T) {
 	span.End()
 	require.NoError(t, a.stop(t)) // flushes the spans
 	assert.True(t, c.saw("span-after-the-failed-start"), "the tracer no longer goes through the running server")
+}
+
+// awaitPublished waits for a server to make its tracer provider the global one,
+// which it does after the listeners accept, and returns it.
+func awaitPublished(t *testing.T, previous trace.TracerProvider) trace.TracerProvider {
+	t.Helper()
+	require.Eventually(t, func() bool { return otel.GetTracerProvider() != previous },
+		5*time.Second, 10*time.Millisecond, "the server did not publish its tracer provider")
+	return otel.GetTracerProvider()
+}
+
+// failingGateway registers on the gRPC server and fails to register on the gateway.
+type failingGateway struct{ calls }
+
+func (failingGateway) RegisterHTTP(context.Context, *runtime.ServeMux, string, []grpc.DialOption) error {
+	return errors.New("cannot register")
+}
+
+// Whatever can fail in starting is done before the providers are published: a
+// gateway that cannot register its handlers fails the start of the second server,
+// and the first one keeps the process-wide providers.
+func TestServer_FailedGatewayRegistrationLeavesTheGlobalProvidersAlone(t *testing.T) {
+	previous := otel.GetTracerProvider()
+	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+
+	c := &collector{}
+	endpoint := httptest.NewServer(c)
+	t.Cleanup(endpoint.Close)
+	collectorAddress := strings.TrimPrefix(endpoint.URL, "http://")
+
+	a := start(t, WithTelemetry(), WithOTEL(collectorAddress, true), WithServices(calls{func() error { return nil }}))
+	published := awaitPublished(t, previous)
+
+	b := NewServer(
+		WithLogger(quietLogger()),
+		WithGRPCAddress(freeAddress(t)),
+		WithHTTPAddress(freeAddress(t)),
+		WithMetricsAddress(freeAddress(t)),
+		WithPprofAddress(freeAddress(t)),
+		WithCloseTimeout(2*time.Second),
+		WithTelemetry(), WithOTEL(collectorAddress, true),
+		WithServices(failingGateway{calls{func() error { return nil }}}),
+	)
+	err := b.Run(context.Background())
+
+	require.ErrorContains(t, err, "cannot register")
+	assert.Same(t, published, otel.GetTracerProvider(), "the failed server replaced the tracer provider")
+	require.NoError(t, a.stop(t))
 }

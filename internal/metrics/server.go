@@ -12,6 +12,8 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/legrch/netgex/internal/errjoin"
 )
 
 // Server represents a server for exposing Prometheus metrics
@@ -115,7 +117,7 @@ func (m *Server) Shutdown(ctx context.Context) error {
 	defer cancel()
 
 	if err := m.server.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("metrics server shutdown error: %w", errors.Join(err, m.server.Close()))
+		return fmt.Errorf("metrics server shutdown error: %w", errjoin.Join(err, m.server.Close()))
 	}
 
 	return nil

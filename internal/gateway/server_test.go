@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -280,4 +281,30 @@ func TestServer_Shutdown(t *testing.T) {
 
 	// Assert
 	assert.NoError(t, err)
+}
+
+// A drain that runs out of time, when closing the connections then succeeds, is
+// one failure and comes back as one: not as a join of the drain error and nil.
+func TestServer_ShutdownReturnsTheDrainErrorAlone(t *testing.T) {
+	srv := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), 100*time.Millisecond, ":50051", "127.0.0.1:0")
+	require.NoError(t, srv.PreRun(context.Background()))
+	go func() { _ = srv.Run(context.Background()) }()
+
+	// A request that has begun and does not end keeps the drain from finishing
+	conn, err := net.Dial("tcp", srv.listener.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	_, err = io.WriteString(conn, "GET /debug/pprof/ HTTP/1.1\r\nHost: test\r\n")
+	require.NoError(t, err)
+	time.Sleep(200 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	err = srv.Shutdown(ctx)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	for chain := err; chain != nil; chain = errors.Unwrap(chain) {
+		_, joined := chain.(interface{ Unwrap() []error }) //nolint:errorlint // looking for the join itself
+		require.False(t, joined, "the drain error comes joined to nil: %v", chain)
+	}
 }
