@@ -66,8 +66,8 @@ defaults behave differently.
 - **CORS headers are sent only with `WithGatewayCORS`.** Without it, earlier
   versions answered every origin with `Access-Control-Allow-Origin: *`. To keep
   that, pass `WithGatewayCORS(cors.Options{})`.
-- **The pprof port serves the pprof handlers only,** on a mux of its own, GET and
-  HEAD only, and no longer `http.DefaultServeMux`. What the application
+- **The pprof port serves the pprof handlers only,** on a mux of its own, GET only
+  (HEAD and other methods get 405), and no longer `http.DefaultServeMux`. What the application
   registered there is not reachable on it: a `/metrics` handler, and also
   expvar's `/debug/vars`, fgprof and statsviz, which register on the default mux
   and were served on the pprof port before. To keep one of them, mount its

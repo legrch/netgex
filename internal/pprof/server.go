@@ -33,8 +33,9 @@ func NewServer(logger *slog.Logger, address string) *Server {
 
 // handler routes what net/http/pprof serves on the default mux: the index, which
 // also serves the named profiles such as heap and goroutine, and the four
-// handlers with a route of their own. Like there, only GET and HEAD are served,
-// and any other method gets 405.
+// handlers with a route of their own. Only GET is served, and any other method
+// gets 405, HEAD included: net/http/pprof would start a CPU profile or a trace
+// for a HEAD request and discard what it recorded.
 //
 // The routes are plain patterns, with the method checked here, rather than
 // "GET /path" patterns: GODEBUG=httpmuxgo121=1 turns the mux back into the one
@@ -50,11 +51,11 @@ func handler() http.Handler {
 	return mux
 }
 
-// getOnly refuses every method but GET and HEAD with 405.
+// getOnly refuses every method but GET with 405.
 func getOnly(next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
 			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 			return
 		}

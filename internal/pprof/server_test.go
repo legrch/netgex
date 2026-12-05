@@ -150,8 +150,8 @@ func TestServer_DoesNotServeTheDefaultMux(t *testing.T) {
 	}
 }
 
-// The handlers answer GET, and HEAD with it, as net/http/pprof does on the
-// default mux. Anything else is refused, rather than starting a CPU profile.
+// The handlers answer GET. Anything else is refused, HEAD included, rather than
+// starting a CPU profile for a request that cannot read it.
 func TestServer_RoutesOnlyGET(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -165,7 +165,7 @@ func TestServer_RoutesOnlyGET(t *testing.T) {
 	for _, path := range []string{"/debug/pprof/", "/debug/pprof/heap", "/debug/pprof/cmdline", "/debug/pprof/symbol"} {
 		for method, want := range map[string]int{
 			http.MethodGet:    http.StatusOK,
-			http.MethodHead:   http.StatusOK,
+			http.MethodHead:   http.StatusMethodNotAllowed,
 			http.MethodPost:   http.StatusMethodNotAllowed,
 			http.MethodDelete: http.StatusMethodNotAllowed,
 		} {
@@ -193,7 +193,7 @@ func checkRouting(t *testing.T) {
 	for _, path := range []string{"/debug/pprof/", "/debug/pprof/heap", "/debug/pprof/cmdline", "/debug/pprof/symbol"} {
 		for method, want := range map[string]int{
 			http.MethodGet:     http.StatusOK,
-			http.MethodHead:    http.StatusOK,
+			http.MethodHead:    http.StatusMethodNotAllowed,
 			http.MethodPost:    http.StatusMethodNotAllowed,
 			http.MethodDelete:  http.StatusMethodNotAllowed,
 			http.MethodOptions: http.StatusMethodNotAllowed,
@@ -201,6 +201,15 @@ func checkRouting(t *testing.T) {
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, httptest.NewRequest(method, path, http.NoBody))
 			assert.Equal(t, want, rec.Code, method+" "+path)
+		}
+	}
+	// Nothing but GET starts a profile or a trace
+	for _, path := range []string{"/debug/pprof/profile?seconds=1", "/debug/pprof/trace?seconds=1"} {
+		for _, method := range []string{http.MethodHead, http.MethodPost} {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(method, path, http.NoBody))
+			assert.Equal(t, http.StatusMethodNotAllowed, rec.Code, method+" "+path)
+			assert.Equal(t, http.MethodGet, rec.Header().Get("Allow"))
 		}
 	}
 	// A route that does not exist stays a 404, whatever the method
