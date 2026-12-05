@@ -190,6 +190,12 @@ func (s *Server) Run(ctx context.Context) error {
 	// before the server has noticed and set stopping.
 	var stopping atomic.Bool
 
+	// failed is set by a process that fails, before it queues its error: what
+	// publishes the process-wide state looks at it, with its lock held, and a start
+	// in which a process has failed publishes nothing, however late the error is
+	// seen
+	var failed atomic.Bool
+
 	// Start all processes
 	var running sync.WaitGroup
 	finished := make([]atomic.Bool, len(processes))
@@ -207,6 +213,7 @@ func (s *Server) Run(ctx context.Context) error {
 					s.logDropped(index, err)
 					return
 				}
+				failed.Store(true)
 				errCh <- fmt.Errorf("process %d error: %w", index, err)
 			}
 		}()
@@ -218,7 +225,7 @@ func (s *Server) Run(ctx context.Context) error {
 	// Display splash screen after processes have started
 	s.displaySplash()
 
-	errs := s.waitForStop(ctx, errCh, built.registered, built.publish)
+	errs := s.waitForStop(ctx, errCh, &failed, built.registered, built.publish)
 	stopping.Store(true)
 
 	// Report NOT_SERVING before anything drains, so that no new work is sent
@@ -273,14 +280,15 @@ func (*Server) logSafely(write func()) {
 // one that failed leaves nothing behind that points at providers about to be
 // stopped.
 func (s *Server) waitForStop(
-	ctx context.Context, errCh <-chan error, registered <-chan struct{}, publish func(context.Context),
+	ctx context.Context, errCh <-chan error, failed *atomic.Bool, registered <-chan struct{},
+	publish func(context.Context, *atomic.Bool),
 ) []error {
 	for {
 		select {
 		case <-registered:
 			registered = nil
-			if ctx.Err() == nil && len(errCh) == 0 {
-				publish(ctx)
+			if ctx.Err() == nil && !failed.Load() {
+				publish(ctx, failed)
 			}
 		case <-ctx.Done():
 			s.logger.Info("context canceled, shutting down")
@@ -513,7 +521,7 @@ func joinErrors(errs []error) error { return errjoin.Join(errs...) }
 // process-wide ones, and is to be called once every process has been prepared.
 func (s *Server) buildProcesses() *assembly {
 	processes := slices.Clone(s.processes)
-	publish := func(context.Context) {}
+	publish := func(context.Context, *atomic.Bool) {}
 	// The chain, outermost first: the outer recovery, then request logging, then
 	// what the telemetry service records, then a middle recovery, then the
 	// interceptors of the application, then the inner recovery, then the handler.
@@ -649,7 +657,7 @@ type assembly struct {
 	health *health.Server
 	// publish, never nil, makes the telemetry providers the process-wide ones. It
 	// is to be called once the start has succeeded
-	publish func(context.Context)
+	publish func(context.Context, *atomic.Bool)
 	// registered is closed once the gateway has registered its handlers
 	registered <-chan struct{}
 }

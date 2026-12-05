@@ -34,13 +34,7 @@ func (s *Service) setupLogging(_ context.Context) error {
 
 		// Set as default logger if requested
 		if cfg.Backend == backendGlobal {
-			logger := s.logger
-			s.afterPreRun(func() func() {
-				slog.SetDefault(safelog.Inner(logger))
-				// Said by Publish, once it holds no lock
-				s.loggerPublished.Store(true)
-				return func() {}
-			})
+			s.defaultLogger = safelog.Inner(s.logger)
 		}
 
 		s.logger.Info("using existing logger provided via WithLogger")
@@ -97,11 +91,7 @@ func (s *Service) setupLogging(_ context.Context) error {
 
 	// Set as global default logger if requested
 	if cfg.Backend == backendGlobal {
-		s.afterPreRun(func() func() {
-			slog.SetDefault(safelog.Inner(logger))
-			s.loggerPublished.Store(true)
-			return func() {}
-		})
+		s.defaultLogger = safelog.Inner(logger)
 	}
 
 	// If we're using a backend like OTLP, we'd configure it here

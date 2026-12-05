@@ -437,7 +437,8 @@ func TestWaitForStop_PublishesOnlyAStartThatSucceeded(t *testing.T) {
 		published := make(chan struct{}, 1)
 		done := make(chan []error, 1)
 		go func() {
-			done <- srv.waitForStop(ctx, make(chan error, 1), registered(), func(context.Context) { published <- struct{}{} })
+			done <- srv.waitForStop(ctx, make(chan error, 1), new(atomic.Bool), registered(),
+				func(context.Context, *atomic.Bool) { published <- struct{}{} })
 		}()
 
 		receive(t, published)
@@ -450,7 +451,8 @@ func TestWaitForStop_PublishesOnlyAStartThatSucceeded(t *testing.T) {
 		cancel()
 		var publications int
 		for range 200 {
-			srv.waitForStop(ctx, make(chan error, 1), registered(), func(context.Context) { publications++ })
+			srv.waitForStop(ctx, make(chan error, 1), new(atomic.Bool), registered(),
+				func(context.Context, *atomic.Bool) { publications++ })
 		}
 		assert.Zero(t, publications, "an abandoned start was published")
 	})
@@ -459,9 +461,11 @@ func TestWaitForStop_PublishesOnlyAStartThatSucceeded(t *testing.T) {
 		failure := errors.New("process failed")
 		var publications int
 		for range 200 {
-			errCh := make(chan error, 1)
+			errCh, failed := make(chan error, 1), new(atomic.Bool)
+			failed.Store(true) // as a process does, before it queues its error
 			errCh <- failure
-			errs := srv.waitForStop(context.Background(), errCh, registered(), func(context.Context) { publications++ })
+			errs := srv.waitForStop(context.Background(), errCh, failed, registered(),
+				func(context.Context, *atomic.Bool) { publications++ })
 			require.Equal(t, []error{failure}, errs)
 		}
 		assert.Zero(t, publications, "a start with a failed process was published")
@@ -471,7 +475,8 @@ func TestWaitForStop_PublishesOnlyAStartThatSucceeded(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		var publications int
-		srv.waitForStop(ctx, make(chan error, 1), make(chan struct{}), func(context.Context) { publications++ })
+		srv.waitForStop(ctx, make(chan error, 1), new(atomic.Bool), make(chan struct{}),
+			func(context.Context, *atomic.Bool) { publications++ })
 		assert.Zero(t, publications)
 	})
 }

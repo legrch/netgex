@@ -98,8 +98,8 @@ func TestService_CallSpansStayWithTheirServer(t *testing.T) {
 			second, secondCollector := startTracing(t, unified)
 			// Both are published, so that the second one really takes the global
 			// provider from the first and gives it back when it stops
-			first.Publish(context.Background())
-			second.Publish(context.Background())
+			first.Publish(context.Background(), nil)
+			second.Publish(context.Background(), nil)
 			require.Same(t, second.traces, delegateOf(t), "the second server did not take the global provider")
 
 			call(t, first, "/test.First/Early")
@@ -232,7 +232,7 @@ func TestService_PublishMakesTheProvidersGlobal(t *testing.T) {
 	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
 	assert.Equal(t, tracer, otel.GetTracerProvider(), "PreRun replaced the tracer provider")
 
-	s.Publish(context.Background())
+	s.Publish(context.Background(), nil)
 	assert.NotEqual(t, tracer, otel.GetTracerProvider(), "Publish did not replace it")
 }
 
@@ -375,7 +375,7 @@ func TestService_GlobalLoggerIsPublishedNotPrepared(t *testing.T) {
 	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
 	assert.Same(t, previous, slog.Default(), "PreRun replaced the default logger")
 
-	s.Publish(context.Background())
+	s.Publish(context.Background(), nil)
 	assert.NotSame(t, previous, slog.Default(), "Publish did not replace it")
 }
 

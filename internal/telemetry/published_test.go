@@ -140,7 +140,7 @@ func TestService_ShutdownRetiresTheGlobals(t *testing.T) {
 	known := setGlobals(t)
 	s := otelService(t)
 
-	s.Publish(context.Background())
+	s.Publish(context.Background(), nil)
 	require.NotSame(t, known.tracer, otel.GetTracerProvider(), "Publish did not replace the tracer provider")
 	tracerIsNoop, meterIsNoop := isNoop()
 	require.False(t, tracerIsNoop)
@@ -191,7 +191,7 @@ func (s *spyingStop) Shutdown(ctx context.Context) error {
 func TestService_GlobalsAreRetiredBeforeTheProvidersStop(t *testing.T) {
 	setGlobals(t)
 	s := otelService(t)
-	s.Publish(context.Background())
+	s.Publish(context.Background(), nil)
 	published := otel.GetTracerProvider()
 
 	spy := &spyingStop{provider: s.tracer}
@@ -206,7 +206,7 @@ func TestService_GlobalsAreRetiredBeforeTheProvidersStop(t *testing.T) {
 func TestService_GlobalsTheApplicationSetItselfAreLeftAlone(t *testing.T) {
 	setGlobals(t)
 	s := otelService(t)
-	s.Publish(context.Background())
+	s.Publish(context.Background(), nil)
 
 	own, ownMeter, ownPropagator := newMarked(), metricnoop.NewMeterProvider(), propagation.Baggage{}
 	ownLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -230,8 +230,8 @@ func TestService_ServersStoppedInEitherOrderLeaveNoStoppedProvider(t *testing.T)
 		t.Run(name, func(t *testing.T) {
 			setGlobals(t)
 			servers := []*Service{otelService(t), otelService(t)}
-			servers[0].Publish(context.Background())
-			servers[1].Publish(context.Background())
+			servers[0].Publish(context.Background(), nil)
+			servers[1].Publish(context.Background(), nil)
 			require.Same(t, servers[1].traces, delegateOf(t))
 
 			require.NoError(t, servers[firstToStop].Shutdown(context.Background()))
@@ -334,7 +334,7 @@ func TestService_ServersPublishingAndStoppingConcurrentlyLeaveNothingPublished(t
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				s.Publish(context.Background())
+				s.Publish(context.Background(), nil)
 				_ = s.Shutdown(context.Background())
 			}()
 		}
@@ -369,7 +369,7 @@ func TestService_PropagatorTakenBeforePublishIsSilentAfterShutdown(t *testing.T)
 	early := otel.GetTextMapPropagator() // the default one, before anything is set
 	earlyTracer := otel.Tracer("early")
 	s := otelService(t)
-	s.Publish(context.Background())
+	s.Publish(context.Background(), nil)
 	require.Contains(t, injectedWith(t, early), "traceparent", "the early propagator does not reach the published one")
 	_, span := earlyTracer.Start(context.Background(), "while published")
 	require.True(t, span.IsRecording(), "the early tracer does not reach the published provider")
@@ -403,7 +403,7 @@ func TestService_PublishAbandonedInTheMiddleRetiresWhatItPublished(t *testing.T)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); s.Publish(ctx) }()
+	go func() { defer close(done); s.Publish(ctx, nil) }()
 	<-blocking
 	cancel()
 	close(release)
@@ -523,7 +523,7 @@ func TestService_ShutdownNeverOverwritesWhatTheApplicationInstalls(t *testing.T)
 	setGlobals(t)
 	for range 300 {
 		s := fakeServer(tracenoop.NewTracerProvider())
-		s.Publish(context.Background())
+		s.Publish(context.Background(), nil)
 
 		own, ownMeter, ownPropagator := newMarked(), metricnoop.NewMeterProvider(), propagation.Baggage{}
 		start := make(chan struct{})
@@ -573,7 +573,7 @@ func TestService_TracersOfAStoppedServerDoNotReachItsProvider(t *testing.T) {
 	setGlobals(t)
 	provider := &countingProvider{}
 	s := fakeServer(provider)
-	s.Publish(context.Background())
+	s.Publish(context.Background(), nil)
 	handedOut := otel.Tracer("handed out while the server ran")
 	_, span := handedOut.Start(context.Background(), "while it ran")
 	span.End()
@@ -650,7 +650,7 @@ func TestService_PublishSaysTheLoggerIsTheDefaultWithNoLockHeld(t *testing.T) {
 	require.NoError(t, service.PreRun(context.Background()))
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 
-	service.Publish(context.Background())
+	service.Publish(context.Background(), nil)
 
 	assert.EqualValues(t, 1, asked.Load(), "the line was not written")
 	assert.EqualValues(t, 1, free.Load(), "the line was written with a lock held")
@@ -694,4 +694,70 @@ func TestService_PublishedProvidersForwardForceFlush(t *testing.T) {
 	require.NoError(t, meterFlusher.ForceFlush(context.Background()))
 	assert.EqualValues(t, 1, tracer.flushed.Load(), "a retired provider flushed the one that stops")
 	assert.EqualValues(t, 1, meter.flushed.Load(), "a retired provider flushed the one that stops")
+}
+
+// stuckWriter is the output of package log, holding the lock of the package while it
+// is written to, which is what a log handler that writes through package log does
+// when it is called by the package itself.
+type stuckWriter struct{ entered, release chan struct{} }
+
+func (w stuckWriter) Write(p []byte) (int, error) {
+	close(w.entered)
+	<-w.release
+	return len(p), nil
+}
+
+// A server whose logger cannot be made the default, because package log is held
+// for good, is stuck there alone: slog.SetDefault is called with no lock of the
+// process held, so another server publishes its providers meanwhile.
+func TestService_StuckDefaultLoggerDoesNotBlockAnotherServersPublication(t *testing.T) {
+	setGlobals(t)
+	writer := stuckWriter{make(chan struct{}), make(chan struct{})}
+	log.SetOutput(writer)
+	go log.Print("holds the lock of package log")
+	<-writer.entered
+
+	cfg := config.NewConfig()
+	cfg.Telemetry.Logging.Enabled = true
+	cfg.Telemetry.Logging.Backend = backendGlobal
+	stuck := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), cfg, prometheus.NewRegistry())
+	require.NoError(t, stuck.PreRun(context.Background()))
+	t.Cleanup(func() { _ = stuck.Shutdown(context.Background()) })
+	stuckDone := make(chan struct{})
+	go func() { defer close(stuckDone); stuck.Publish(context.Background(), nil) }()
+	time.Sleep(200 * time.Millisecond) // it is in SetDefault by now
+
+	other, published := quietService(), new(atomic.Bool)
+	other.afterPreRun(func() func() { published.Store(true); return func() {} })
+	otherDone := make(chan struct{})
+	go func() { defer close(otherDone); other.Publish(context.Background(), nil) }()
+
+	select {
+	case <-otherDone:
+		assert.True(t, published.Load())
+	case <-time.After(5 * time.Second):
+		t.Error("a server stuck in slog.SetDefault blocks the publication of another")
+	}
+	close(writer.release)
+	<-stuckDone
+	<-otherDone
+}
+
+// A process that fails while the publication waits for the lock of the process,
+// held by another server's, has set its flag before it queued its error: nothing is
+// installed once the lock is had.
+func TestService_PublishDoesNotInstallWhatAProcessFailedMeanwhile(t *testing.T) {
+	s, installed := quietService(), new(atomic.Bool)
+	s.afterPreRun(func() func() { installed.Store(true); return func() {} })
+	failed := new(atomic.Bool)
+
+	globalsMu.Lock()
+	done := make(chan struct{})
+	go func() { defer close(done); s.Publish(context.Background(), failed) }()
+	failed.Store(true)
+	globalsMu.Unlock()
+	<-done
+
+	assert.False(t, installed.Load(), "a start in which a process failed installed its providers")
+	assert.Empty(t, s.retire)
 }
