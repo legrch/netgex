@@ -51,12 +51,31 @@ func (r *Recovery) Expect(services map[string]grpc.ServiceInfo) {
 	r.panics.WithLabelValues(rpcmethod.Unknown)
 }
 
-// Unary returns the interceptor for unary calls.
-func (r *Recovery) Unary() grpc.UnaryServerInterceptor {
+// Unary returns the interceptor for unary calls, for any place in the chain but
+// the outermost one. The error the call returns is passed on as it is: the
+// interceptors around this one, and the application's own, read the error the
+// handler returned, not a copy of it. It is only checked to be readable, see
+// answer.
+func (r *Recovery) Unary() grpc.UnaryServerInterceptor { return r.unary(readable) }
+
+// Stream returns the interceptor for streaming calls, for any place in the chain
+// but the outermost one: see Unary.
+func (r *Recovery) Stream() grpc.StreamServerInterceptor { return r.stream(readable) }
+
+// OutermostUnary returns the interceptor for unary calls that stands first in the
+// chain, with nothing but gRPC itself after it. The error is the status error
+// gRPC would have made of it, see answer.
+func (r *Recovery) OutermostUnary() grpc.UnaryServerInterceptor { return r.unary(answer) }
+
+// OutermostStream returns the interceptor for streaming calls that stands first
+// in the chain: see OutermostUnary.
+func (r *Recovery) OutermostStream() grpc.StreamServerInterceptor { return r.stream(answer) }
+
+func (r *Recovery) unary(finish func(error) error) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (resp any, err error) {
 		guard(func() {
 			resp, err = next(ctx, req)
-			readable(err)
+			err = finish(err)
 		}, func(p any, stack []byte) {
 			resp, err = nil, r.recovered(ctx, info.FullMethod, p, stack)
 		})
@@ -64,12 +83,11 @@ func (r *Recovery) Unary() grpc.UnaryServerInterceptor {
 	}
 }
 
-// Stream returns the interceptor for streaming calls.
-func (r *Recovery) Stream() grpc.StreamServerInterceptor {
+func (r *Recovery) stream(finish func(error) error) grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) (err error) {
 		guard(func() {
 			err = next(srv, ss)
-			readable(err)
+			err = finish(err)
 		}, func(p any, stack []byte) {
 			err = r.recovered(ss.Context(), info.FullMethod, p, stack)
 		})
@@ -77,16 +95,41 @@ func (r *Recovery) Stream() grpc.StreamServerInterceptor {
 	}
 }
 
-// readable reads err the way gRPC will when it answers with it, and the way the
-// interceptors around this one do: its Error and GRPCStatus methods are code of
-// the application, and a typed nil receiver makes them panic. Done inside the
-// guarded call, a panic in them is a panic of the call, recovered, counted and
-// answered with codes.Internal here, below everything that would read the error
-// again, and not at the end of the chain, where gRPC would end the process.
-func readable(err error) {
-	if err != nil {
-		_, _ = status.FromError(err)
+// readable is what every recovery but the outermost does with the error of a
+// call: it reads it the way answer does, inside the guarded call, and returns it
+// unchanged. The error is code of the application: its Error, GRPCStatus, Unwrap,
+// Is and As methods can panic, a typed nil receiver makes them. A panic in them is
+// a panic of the call, here, below everything that would read the error again:
+// recovered, counted, logged and answered with codes.Internal, and not met by the
+// logging or the telemetry, or by gRPC, which would end the process.
+func readable(err error) error {
+	_ = answer(err)
+	return err
+}
+
+// answer turns the error a call returned into the status error it is answered
+// with, so that gRPC, which reads the error again on the goroutine of the call
+// when it answers, outside the chain, where a panic ends the process, finds no
+// method of the application to call. A panic while reading is a panic of the call,
+// as for readable.
+//
+// The mapping is that of gRPC itself, so that an error that behaves is answered
+// with what it would have been: a status error keeps its code, message and
+// details, a context error becomes Canceled or DeadlineExceeded as
+// status.FromContextError says, and any other error is Unknown with its text.
+func answer(err error) error {
+	if err == nil {
+		return nil
 	}
+	st, ok := status.FromError(err)
+	if !ok {
+		st = status.FromContextError(err)
+	}
+	if answered := st.Err(); answered != nil {
+		return answered
+	}
+	// A status that says OK is no error to answer with; the call failed
+	return status.Error(codes.Unknown, err.Error())
 }
 
 // guard runs call and hands handle the value of a panic in it. A panic is a call
