@@ -68,8 +68,9 @@ type Server struct {
 	// begins and would cut the requests still in flight.
 	drained     context.Context
 	markDrained context.CancelFunc
-	// closeBackends ends the backend connections of the registered handlers
-	closeBackends context.CancelFunc
+	// serving, when set, is closed once the gRPC server serves: Run registers the
+	// handlers after that
+	serving <-chan struct{}
 	// registered is closed once the services are registered
 	registered     chan struct{}
 	registeredOnce sync.Once
@@ -115,6 +116,16 @@ func NewServer(
 	}
 
 	return s
+}
+
+// WithServing sets the signal that the gRPC server the gateway talks to is
+// serving, which is when the services are registered on the gateway: a registrar
+// may call that server, and a call made before it serves waits for a handshake
+// that does not begin until then. Without it the gateway registers at once.
+func WithServing(serving <-chan struct{}) Option {
+	return func(s *Server) {
+		s.serving = serving
+	}
 }
 
 // WithServices sets the service registrars for the gateway
@@ -225,7 +236,6 @@ func (s *Server) prepare(ctx context.Context) error {
 	// Generated handlers close their backend connection when this context is
 	// done, so it keeps the values of ctx and ends only after the drain.
 	backendCtx, closeBackends := context.WithCancel(context.WithoutCancel(ctx))
-	s.closeBackends = closeBackends
 	context.AfterFunc(s.drained, closeBackends)
 
 	// While the handlers are being registered, ctx still cancels the work
@@ -271,6 +281,17 @@ func (s *Server) prepare(ctx context.Context) error {
 
 // Run starts the gRPC-Gateway server
 func (s *Server) Run(ctx context.Context) error {
+	// The gRPC server accepts connections once it serves: a registrar that calls
+	// it, to wait for its readiness for one, would have to wait for the handshake
+	// otherwise, and a call with a deadline of its own would fail.
+	if s.serving != nil {
+		select {
+		case <-s.serving:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
 	if err := s.prepare(ctx); err != nil {
 		s.logger.Error("the gateway handlers were not registered", "error", err)
 		return err

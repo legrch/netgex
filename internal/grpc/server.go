@@ -42,6 +42,9 @@ type Server struct {
 	// connectionTimeout bounds how long a new connection may take to finish its
 	// handshake; zero means the default, see PreRun
 	connectionTimeout time.Duration
+	// serving is closed immediately before the server starts to serve
+	serving     chan struct{}
+	servingOnce sync.Once
 	// refusing is closed once the drain period is over: a forced stop may not
 	// finish at once, and no call may start in the meantime
 	refusing   chan struct{}
@@ -65,6 +68,7 @@ func NewServer(
 		reflectionEnabled:  false,
 		healthCheckEnabled: true, // Enable health checks by default
 		refusing:           make(chan struct{}),
+		serving:            make(chan struct{}),
 	}
 
 	// Apply options
@@ -239,6 +243,13 @@ func newServer(opts []grpc.ServerOption) (srv *grpc.Server, ok bool) {
 	return grpc.NewServer(opts...), true
 }
 
+// Serving returns a channel that is closed immediately before the server starts
+// to serve the listener it has bound. A call to the server made before that
+// would wait for a handshake that does not begin until then; whoever needs to
+// call the server waits for this first. It is never closed when Run fails before
+// it gets there.
+func (s *Server) Serving() <-chan struct{} { return s.serving }
+
 // Run starts the gRPC server
 func (s *Server) Run(_ context.Context) error {
 	// The address is bound, and the server built, in PreRun
@@ -255,6 +266,7 @@ func (s *Server) Run(_ context.Context) error {
 
 	// Start server
 	s.logger.Info("starting gRPC server", "address", s.address)
+	s.servingOnce.Do(func() { close(s.serving) })
 	if err := s.server.Serve(lis); err != nil {
 		return fmt.Errorf("server error: %w", err)
 	}

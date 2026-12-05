@@ -18,6 +18,9 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
 	mocksvc "github.com/legrch/netgex/internal/mocks/service"
 	"github.com/legrch/netgex/service"
@@ -320,5 +323,107 @@ func TestServer_ShutdownReturnsTheDrainErrorAlone(t *testing.T) {
 	for chain := err; chain != nil; chain = errors.Unwrap(chain) {
 		_, joined := chain.(interface{ Unwrap() []error })
 		require.False(t, joined, "the drain error comes joined to nil: %v", chain)
+	}
+}
+
+// healthRegistrar is a registrar that calls the gRPC server while it registers,
+// as one that waits for it to be ready does, with a deadline of its own and not
+// waiting for the connection.
+type healthRegistrar struct {
+	deadline time.Duration
+	calledAt chan time.Time
+	err      chan error
+}
+
+func (healthRegistrar) RegisterGRPC(*grpc.Server) {}
+
+func (h healthRegistrar) RegisterHTTP(_ context.Context, _ *runtime.ServeMux, address string, _ []grpc.DialOption) error {
+	h.calledAt <- time.Now()
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err == nil {
+		defer func() { _ = conn.Close() }()
+		ctx, cancel := context.WithTimeout(context.Background(), h.deadline)
+		defer cancel()
+		_, err = healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{})
+	}
+	h.err <- err
+	return err
+}
+
+// bindDelayed binds a gRPC server and serves it after delay, closing serving
+// right before, as the server of netgex does.
+func bindDelayed(t *testing.T, delay time.Duration) (address string, serving <-chan struct{}) {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := grpc.NewServer()
+	healthpb.RegisterHealthServer(srv, health.NewServer())
+	t.Cleanup(srv.Stop)
+
+	ready := make(chan struct{})
+	go func() {
+		time.Sleep(delay)
+		close(ready)
+		_ = srv.Serve(lis)
+	}()
+	return lis.Addr().String(), ready
+}
+
+// The gateway registers its handlers once the gRPC server serves: its address is
+// bound long before, and a registrar that calls the server with a deadline and
+// without waiting for the connection would fail in the gap.
+func TestServer_RegistersOnceTheGRPCServerServes(t *testing.T) {
+	const delay = time.Second
+	address, serving := bindDelayed(t, delay)
+	registrar := healthRegistrar{deadline: 300 * time.Millisecond, calledAt: make(chan time.Time, 1), err: make(chan error, 1)}
+
+	srv := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), time.Second, address, "127.0.0.1:0",
+		WithServices(registrar), WithServing(serving))
+	require.NoError(t, srv.PreRun(context.Background()))
+	began := time.Now()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = srv.Shutdown(context.Background())
+	})
+
+	select {
+	case <-srv.Registered():
+	case err := <-done:
+		t.Fatalf("the gateway failed to register: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the gateway did not register")
+	}
+	assert.GreaterOrEqual(t, (<-registrar.calledAt).Sub(began), delay-100*time.Millisecond,
+		"the gateway registered before the gRPC server served")
+	require.NoError(t, <-registrar.err)
+}
+
+// A stop before the gRPC server serves ends the gateway without registering.
+func TestServer_StopBeforeTheGRPCServerServesRegistersNothing(t *testing.T) {
+	registrar := healthRegistrar{deadline: time.Second, calledAt: make(chan time.Time, 1), err: make(chan error, 1)}
+	srv := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), time.Second, "127.0.0.1:1", "127.0.0.1:0",
+		WithServices(registrar), WithServing(make(chan struct{})))
+	require.NoError(t, srv.PreRun(context.Background()))
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(ctx) }()
+	cancel()
+
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the gateway did not stop")
+	}
+	assert.Empty(t, registrar.calledAt, "the gateway registered before the gRPC server served")
+	select {
+	case <-srv.Registered():
+		t.Fatal("the gateway reports it registered")
+	default:
 	}
 }

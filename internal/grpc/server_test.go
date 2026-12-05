@@ -288,4 +288,42 @@ func TestServer_RunBeforePreRun(t *testing.T) {
 	srv := NewServer(slog.New(slog.NewJSONHandler(io.Discard, nil)), time.Second, "127.0.0.1:0")
 
 	require.ErrorIs(t, srv.Run(context.Background()), ErrRunBeforePreRun)
+	assert.False(t, closed(srv.Serving()), "a server that did not serve reports that it does")
+}
+
+func closed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// The server tells when it serves: not when it is prepared, with its address
+// bound but nobody accepting connections, but once it runs.
+func TestServer_ServingIsClosedOnceTheServerRuns(t *testing.T) {
+	registrar := mocksvc.NewRegistrar(t)
+	registrar.EXPECT().RegisterGRPC(mock.Anything).Return()
+	srv := NewServer(slog.New(slog.NewJSONHandler(io.Discard, nil)), time.Second, "127.0.0.1:0",
+		WithServices(registrar), WithHealthCheck(true))
+	require.NoError(t, srv.PreRun(context.Background()))
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+	address := srv.listener.Addr().String()
+	assert.False(t, closed(srv.Serving()), "a prepared server reports that it serves")
+
+	go func() { _ = srv.Run(context.Background()) }()
+
+	select {
+	case <-srv.Serving():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server never reported that it serves")
+	}
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = grpc_health_v1.NewHealthClient(conn).Check(ctx, &grpc_health_v1.HealthCheckRequest{})
+	require.NoError(t, err)
 }
