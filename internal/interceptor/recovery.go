@@ -54,8 +54,8 @@ func (r *Recovery) Expect(services map[string]grpc.ServiceInfo) {
 // Unary returns the interceptor for unary calls.
 func (r *Recovery) Unary() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (resp any, err error) {
-		guard(func() { resp, err = next(ctx, req) }, func(p any) {
-			resp, err = nil, r.recovered(ctx, info.FullMethod, p)
+		guard(func() { resp, err = next(ctx, req) }, func(p any, stack []byte) {
+			resp, err = nil, r.recovered(ctx, info.FullMethod, p, stack)
 		})
 		return resp, err
 	}
@@ -64,8 +64,8 @@ func (r *Recovery) Unary() grpc.UnaryServerInterceptor {
 // Stream returns the interceptor for streaming calls.
 func (r *Recovery) Stream() grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) (err error) {
-		guard(func() { err = next(srv, ss) }, func(p any) {
-			err = r.recovered(ss.Context(), info.FullMethod, p)
+		guard(func() { err = next(srv, ss) }, func(p any, stack []byte) {
+			err = r.recovered(ss.Context(), info.FullMethod, p, stack)
 		})
 		return err
 	}
@@ -83,17 +83,23 @@ func (r *Recovery) Stream() grpc.StreamServerInterceptor {
 // never gets there. A Goexit is therefore not reported to handle, and goes on.
 //
 // A panic with a value is handled inside the deferred function, so that its
-// stack is still there for debug.Stack and for the application's panic handler.
-func guard(call func(), handle func(p any)) {
+// stack is still there for the application's panic handler. The stack is taken
+// there in every case, for a panic(nil) too, which is handled once the guarded
+// function has returned and has no stack left by then: it is the stack of the
+// site of the panic, not that of the handling.
+func guard(call func(), handle func(p any, stack []byte)) {
 	completed, handled := false, false
+	var abnormalStack []byte
 	func() {
 		defer func() {
 			if completed {
 				return
 			}
-			if p := recover(); p != nil {
+			p := recover()
+			abnormalStack = debug.Stack()
+			if p != nil {
 				handled = true
-				handle(p)
+				handle(p, abnormalStack)
 			}
 		}()
 		call()
@@ -101,7 +107,7 @@ func guard(call func(), handle func(p any)) {
 	}()
 	if !completed && !handled {
 		// panic(nil) under GODEBUG=panicnil=1: recovered, with no value.
-		handle(nil)
+		handle(nil, abnormalStack)
 	}
 }
 
@@ -112,11 +118,10 @@ func guard(call func(), handle func(p any)) {
 // would take the process down with the very call it was meant to save. The
 // counter is therefore labeled from the set of served methods and never with
 // the name of the call, which may hold bytes a label cannot.
-func (r *Recovery) recovered(ctx context.Context, method string, p any) error {
+func (r *Recovery) recovered(ctx context.Context, method string, p any, stack []byte) error {
 	r.panics.WithLabelValues(r.served.Label(method)).Inc()
-	stack := string(debug.Stack())
 	writeSafely(func() {
-		r.logger.ErrorContext(ctx, "panic in interceptor or handler", "method", method, "panic", fmt.Sprint(p), "stack", stack)
+		r.logger.ErrorContext(ctx, "panic in interceptor or handler", "method", method, "panic", fmt.Sprint(p), "stack", string(stack))
 	})
 	if r.onPanic != nil {
 		r.notify(ctx, method, p)
@@ -130,7 +135,7 @@ func (r *Recovery) recovered(ctx context.Context, method string, p any) error {
 // for the handler to capture. A panic of the handler itself is logged, with its
 // own value rather than the one it was told about, and dropped.
 func (r *Recovery) notify(ctx context.Context, method string, p any) {
-	guard(func() { r.onPanic(ctx, method, p) }, func(failure any) {
+	guard(func() { r.onPanic(ctx, method, p) }, func(failure any, _ []byte) {
 		writeSafely(func() {
 			r.logger.WarnContext(ctx, "the panic handler panicked", "method", method, "panic", fmt.Sprint(failure))
 		})

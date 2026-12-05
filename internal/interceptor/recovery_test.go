@@ -92,6 +92,10 @@ type stubStream struct{ grpc.ServerStream }
 
 func (stubStream) Context() context.Context { return context.Background() }
 
+func nilPanickingHandler(context.Context, any) (any, error) { panic(nil) }
+
+func nilPanickingStream() error { panic(nil) }
+
 const panicNilChild = "NETGEX_PANICNIL_CHILD"
 
 // A panic is recovered whatever its value: under GODEBUG=panicnil=1, panic(nil)
@@ -99,8 +103,9 @@ const panicNilChild = "NETGEX_PANICNIL_CHILD"
 // as if it had returned.
 func TestRecovery_PanicNil(t *testing.T) {
 	var seen []any
+	var logs strings.Builder
 	registry := prometheus.NewRegistry()
-	recovery := NewRecovery(slog.New(slog.NewTextHandler(io.Discard, nil)), registry,
+	recovery := NewRecovery(slog.New(slog.NewTextHandler(&logs, nil)), registry,
 		func(_ context.Context, _ string, p any) {
 			seen = append(seen, p)
 			panic("the panic handler fails too") // and it is not a panic(nil) either
@@ -117,13 +122,18 @@ func TestRecovery_PanicNil(t *testing.T) {
 	}
 
 	resp, err := recovery.Unary()(context.Background(), nil, &grpc.UnaryServerInfo{FullMethod: served},
-		func(context.Context, any) (any, error) { panic(nil) })
+		nilPanickingHandler)
 	assert.Nil(t, resp)
 	assert.Equal(t, codes.Internal, status.Code(err), "a unary call that panicked with nil was not recovered")
 
 	err = recovery.Stream()(nil, stubStream{}, &grpc.StreamServerInfo{FullMethod: served},
-		func(any, grpc.ServerStream) error { panic(nil) })
+		func(any, grpc.ServerStream) error { return nilPanickingStream() })
 	assert.Equal(t, codes.Internal, status.Code(err), "a stream that panicked with nil was not recovered")
+
+	// The log has the stack of the site of the panic, also where recover() gave
+	// nothing to take it from
+	assert.Contains(t, logs.String(), "nilPanickingHandler", "the stack of a unary panic is not in the log")
+	assert.Contains(t, logs.String(), "nilPanickingStream", "the stack of a stream panic is not in the log")
 
 	assert.Len(t, seen, 2, "the panic handler was not told")
 	assert.Equal(t, map[string]float64{served: 2, "unknown": 0}, panicCounts(t, registry))
