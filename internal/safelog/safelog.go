@@ -3,21 +3,18 @@ package safelog
 
 import (
 	"context"
-	"fmt"
-	"io"
 	"log/slog"
-	"os"
-	"sync"
+	"sync/atomic"
 )
 
 // New returns a logger whose handler cannot panic: the handler of the application
 // is code of the application, and it is called from the lifecycle of the server, at
 // the start, at a rollback after a failed start, and from goroutines of its own
 // during a shutdown, where a panic would end the process, or end a rollback half way
-// and leave listeners bound. A record whose handler panics is dropped; the first one
-// is said to be, once per process, on standard error, and nothing more is written
-// about the others: writing about each to another output would bring that output's
-// failures in.
+// and leave listeners bound. A record whose handler panics is dropped, silently:
+// nothing is written about it, to any output, and the panic value is not even
+// formatted, since either would bring the failures of that output, or of the value's
+// own methods, in. Dropped counts them.
 //
 // The logger is for the server's own use. It is never made the default logger of
 // the process, see Inner: slog redirects the log package into a default logger
@@ -48,20 +45,11 @@ func Inner(logger *slog.Logger) *slog.Logger {
 	return logger
 }
 
-// notice is where the first dropped record is told of, and noticed that it was.
-// The variables are set by the test of this package only.
-var (
-	noticeOut  io.Writer = os.Stderr
-	noticeOnce           = new(sync.Once)
-)
+var dropCount atomic.Int64
 
-// dropped tells, once, that a record was lost to a handler that panicked.
-func dropped(failure any) {
-	noticeOnce.Do(func() {
-		defer func() { _ = recover() }()
-		_, _ = fmt.Fprintf(noticeOut, "netgex: a log handler panicked (%v); the records it fails on are dropped\n", failure)
-	})
-}
+// Dropped is how many records, and derived handlers, were lost to a handler that
+// panicked, in this process.
+func Dropped() int64 { return dropCount.Load() }
 
 // handler wraps the handler of the application. Each method tells a panic from a
 // call that returned by a flag, not by the value of recover(): panic(nil) under
@@ -72,7 +60,8 @@ func (h handler) Enabled(ctx context.Context, level slog.Level) (enabled bool) {
 	completed := false
 	defer func() {
 		if !completed {
-			dropped(recover())
+			_ = recover() // not formatted, not written
+			dropCount.Add(1)
 			enabled = false
 		}
 	}()
@@ -86,7 +75,8 @@ func (h handler) Handle(ctx context.Context, record slog.Record) (err error) {
 	completed := false
 	defer func() {
 		if !completed {
-			dropped(recover())
+			_ = recover() // not formatted, not written
+			dropCount.Add(1)
 			err = nil
 		}
 	}()
@@ -99,7 +89,8 @@ func (h handler) WithAttrs(attrs []slog.Attr) (derived slog.Handler) {
 	completed := false
 	defer func() {
 		if !completed {
-			dropped(recover())
+			_ = recover() // not formatted, not written
+			dropCount.Add(1)
 			derived = h
 		}
 	}()
@@ -112,7 +103,8 @@ func (h handler) WithGroup(name string) (derived slog.Handler) {
 	completed := false
 	defer func() {
 		if !completed {
-			dropped(recover())
+			_ = recover() // not formatted, not written
+			dropCount.Add(1)
 			derived = h
 		}
 	}()

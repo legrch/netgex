@@ -6,8 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
-	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -80,22 +79,32 @@ func TestNew_SurvivesAHandlerThatPanicsWithNil(t *testing.T) {
 	assert.NotPanics(t, func() { slog.New(h).With("a", 1).WithGroup("g").Error("x") })
 }
 
-// The first record the handler drops is told of on standard error, once.
-func TestNew_TellsOnceThatARecordWasDropped(t *testing.T) {
-	var out bytes.Buffer
-	previousOut, previousOnce := noticeOut, noticeOnce
-	noticeOut, noticeOnce = &out, new(sync.Once)
-	t.Cleanup(func() { noticeOut, noticeOnce = previousOut, previousOnce })
+// A dropped record is counted, and nothing is written about it anywhere, nor the
+// value of the panic formatted: the handler panics with a value whose String method
+// would be called by a formatter.
+type tripwire struct{ formatted *atomic.Bool }
 
-	logger := New(slog.New(broken{}))
+func (t tripwire) String() string { t.formatted.Store(true); return "tripwire" }
+
+func TestNew_CountsDroppedRecordsAndWritesNothing(t *testing.T) {
+	formatted := new(atomic.Bool)
+	logger := New(slog.New(tripping{tripwire{formatted}}))
+	before := Dropped()
+
 	logger.Info("one")
-	logger.Info("two")
-	logger.With("a", 1).Info("three")
+	logger.With("a", 1).Info("two")
 
-	assert.Equal(t, 1, strings.Count(out.String(), "\n"), out.String())
-	assert.Contains(t, out.String(), "netgex: a log handler panicked")
-	assert.Contains(t, out.String(), "Enabled", "the value of the panic is not told")
+	assert.Equal(t, int64(3), Dropped()-before, "one for each Info, whose Enabled panics, and one for WithAttrs")
+	assert.False(t, formatted.Load(), "the value of the panic was formatted")
 }
+
+// tripping panics with the value it was given on every call.
+type tripping struct{ value any }
+
+func (h tripping) Enabled(context.Context, slog.Level) bool  { panic(h.value) }
+func (h tripping) Handle(context.Context, slog.Record) error { panic(h.value) }
+func (h tripping) WithAttrs([]slog.Attr) slog.Handler        { panic(h.value) }
+func (h tripping) WithGroup(string) slog.Handler             { panic(h.value) }
 
 // Inner is the logger as the application's handler writes it, with what was added
 // to the logger since, and it is not the wrapper.
