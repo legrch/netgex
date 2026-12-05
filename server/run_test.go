@@ -895,7 +895,24 @@ func TestChainHas(t *testing.T) {
 	assert.False(t, chainHas(selfWrapping{}, target), "a chain that wraps itself does not end")
 	assert.False(t, chainHas(panickingIsError{}, target), "the Is method of the application is not asked")
 	assert.False(t, chainHas(fmt.Errorf("a: %w", (*brokenWrapper)(nil)), target), "an Unwrap that panics ends the walk")
-	assert.False(t, chainHas(wide(20), target), "a tree of a million errors is not walked")
+
+	// The budget is one for the whole walk: a tree of a million errors, and a join of
+	// a million leaves, are looked at no longer than a short chain is
+	for name, tree := range map[string]error{"a tree": wide(20), "a flat join": flat(1_000_000)} {
+		began := time.Now()
+		found := chainHas(tree, target)
+		assert.False(t, found, name)
+		assert.Less(t, time.Since(began), 100*time.Millisecond, "%s: the walk was not bounded", name)
+	}
+}
+
+// flat is a join of n leaves.
+func flat(n int) error {
+	leaves := make([]error, n)
+	for i := range leaves {
+		leaves[i] = errors.New("leaf")
+	}
+	return errors.Join(leaves...)
 }
 
 // stoppedBadly is a process whose Shutdown returns what the test says, and that

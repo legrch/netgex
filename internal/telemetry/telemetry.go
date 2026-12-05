@@ -213,7 +213,7 @@ func (*Service) Run(ctx context.Context) error {
 
 // providerContext returns the context a provider is stopped with: it ends after
 // the time that is left of ctx or shutdownGrace, whichever is longer, counted from
-// now, and it does not end when ctx is cancelled. A ctx with no deadline that has
+// now, and it does not end when ctx is canceled. A ctx with no deadline that has
 // not ended is used as it is.
 func providerContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	grace := shutdownGrace

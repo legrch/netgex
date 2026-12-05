@@ -116,12 +116,18 @@ defaults behave differently.
   not wrapped in a join. The telemetry service joins its own shutdown errors the
   same way. When a process fails to prepare, the error is logged first, and the
   processes prepared before it are stopped again, also when it panics, a
-  `RegisterGRPC` of a service for one, before the panic goes on, so the addresses
+  `RegisterGRPC` of a service for one, and when it ends the goroutine with
+  `runtime.Goexit` or panics with `panic(nil)` under `GODEBUG=panicnil=1`, which
+  `recover` cannot tell from no panic: the preparation is taken for one that did
+  not finish because it did not return, whatever its value. The rollback does not
+  depend on the logger, and the panic goes on, so the addresses
   that were bound are free again (the process that panicked is not stopped: it
   has not finished preparing, and the gRPC server releases its own address
   itself): `Shutdown` is called on a
   process that was prepared and never ran, so a `Process` must cope with that.
-  The telemetry service stops the providers it had started, and makes its
+  The telemetry service stops the providers it had started, also after a panic or
+  a `runtime.Goexit` in its preparation, and registers each for that as soon as it
+  exists, and makes its
   providers and propagators the global OpenTelemetry ones only once every process
   of the server has been prepared and the gateway has registered its handlers, so
   a server that fails to start leaves the globals, and another server's
@@ -140,10 +146,24 @@ defaults behave differently.
   would go on delegating to one that has stopped. A global that the application, or
   another server, set since is left alone, whatever order two servers stop in. The
   default logger is never touched on the way out: the configured logger, and the
-  `log` package that follows it, stay to the end, as in 1.2.0. A start that is
-  abandoned just as it publishes, the context having ended between the check and
-  the call, publishes anyway, and the shutdown that follows retires it: the
-  window is harmless.
+  `log` package that follows it, stay to the end, as in 1.2.0. Publishing
+  and retiring run under one lock for the whole process, so a server that stops
+  cannot overwrite what another server published between its check and its
+  replacement. A start that is abandoned in the middle of its publication, the
+  context having ended, publishes no more and retires what it had published; one
+  that ends between the check and the call publishes, and the shutdown that
+  follows retires it. A propagator that was taken before the server published its
+  own, the default one of the SDK for one, which is bound to the first propagator
+  ever set, injects and extracts nothing once the server has stopped.
+  Two limits of the SDK remain. With two servers in one process, if the one that
+  published last stops first, the globals become providers that do nothing while the
+  other still runs: what the first one's stop took is not given back, and the
+  spans that application code starts with `otel.Tracer` are not recorded until it
+  sets a provider of its own; the calls of each server keep their own provider. And a
+  `trace.Tracer` that was taken at package level before the first publication, which
+  the SDK binds to the first provider ever set, stays bound to it: after that
+  server has stopped it records nothing, also in a later `Run` of the same or of
+  another server in the process.
 - **The gRPC, gateway, metrics and pprof servers bind their addresses in
   `PreRun`, before they serve, not in `Run`.** An address that is taken now fails
   the start before any process runs, and before the telemetry providers are made
@@ -174,9 +194,11 @@ defaults behave differently.
   HTTP server and a gRPC server whose `Serve` began after its stop return when
   they are stopped: not failures, and a clean stop returns nil as in 1.2.0. They
   count only once this server has begun to stop, which is set before the processes
-  are told to: the same errors before that fail `Run`, a `context.Canceled` that
-  a process returns on its own while the server runs, or after the context given
-  to `Run` ended and before `Run` noticed, included.
+  are told to, or once the context given to `Run` has ended, which is the same
+  thing said a moment earlier: a worker that watches that context and returns its
+  error does so before `Run` has noticed, and has not failed. The same errors
+  before either fail `Run`: a `context.Canceled` that a process returns on its own
+  while the server runs is its own.
   Any other error a `Run` returns after the stop is reported, which 1.2.0
   ignored, `net.ErrClosed` for one, and so is an error joined to one of those: it
   carries more than the stop (`errors.Join(ctx.Err(), flushErr)`), and the rest is
@@ -204,15 +226,18 @@ defaults behave differently.
   wrapping `server.ErrShutdownTimeout`, and the next process is stopped. The errors
   a process returns are looked at by the server on its own terms: a bounded walk
   under a recover, so one that wraps itself, or whose `Unwrap` panics, neither
-  hangs `Run` nor ends the process.
+  hangs `Run` nor ends the process. The budget of that walk, 256 errors, is one
+  for the whole tree of an error, not for each branch, and the walk stops looking at
+  the siblings once it is spent: a join of a million errors is answered at once.
 - **Every process stops with a context of its own that allows `CLOSE_TIMEOUT`,
   instead of one shared by all.** After a slow drain the telemetry service, and
   the processes from `WithProcesses`, used to receive an expired context, and the
   OpenTelemetry providers shut down without flushing. The telemetry service also
-  looks at the context at the turn of each provider, the trace provider and then
-  the meter provider: one that finds it ended, because the one before it used all
-  the time or because it was given an ended one, gets one second of its own, so
-  the SDK stops its worker and flushes rather than returning at once. The worst
+  gives each provider, the trace provider and then the meter provider, a context
+  made when its turn comes: it lasts the time that is left or one second,
+  whichever is longer, and does not end with the one the service was given, which
+  the SDK would otherwise find ended in the middle of its flush, or at once when
+  an earlier provider used all the time. The worst
   case of a shutdown is longer now: the gateway, the gRPC server and every other process
   can each use their full `CLOSE_TIMEOUT` in turn. Raise the kill or termination
   grace period of your platform (Kubernetes `terminationGracePeriodSeconds`, for
@@ -231,11 +256,18 @@ defaults behave differently.
   now it does, and so does a call in which one of them panics: the recovery below
   telemetry makes it `codes.Internal` there, so it has its metric, its span with an
   error status and its completion log line. A panic is counted and logged once,
-  where it is first recovered. The outer recovery wraps the request
+  where it is first recovered: for an error that panics only when its chain is read,
+  that is the outer recovery, which the request log and the telemetry leave to it,
+  reporting the call as `Internal` and passing the error on as it is, with request
+  logging on and off alike, and the panic handler is called once. The outer recovery wraps the request
   logging too, and a call whose returned error panics when its code is read (a
   typed nil receiver in its `GRPCStatus` or `Error` method) is answered with
-  `codes.Internal` instead of ending the process. Every recovery reads the returned
-  error inside its own guard, and the outer one, the last before gRPC, answers with
+  `codes.Internal` instead of ending the process. The recoveries before your
+  interceptors look at the error itself in one guarded step, its `GRPCStatus` and
+  `Error` methods, and never walk its chain: an error that wraps itself reaches
+  your interceptors as the handler returned it. The outer one, the last before
+  gRPC, reads the chain, as do the request log, the span and the metric, which
+  report an error that panics when read as `Internal`, and it answers with
   the status error gRPC would have made of it (the code, message and details of a
   status error; `Canceled` or `DeadlineExceeded` for a context error, also when
   wrapped; `Unknown` for any other, and for a non-nil error that carries a status
@@ -246,14 +278,14 @@ defaults behave differently.
   and wraps the original: a single `grpc.UnaryInterceptor` or
   `grpc.StreamInterceptor` server option, which stands outside the chain, and a
   stats handler, find the errors of your domain with `errors.Is` and `errors.As`.
-  The request log, the span and the metric of a call record the same code as the
-  caller gets, a context error returned by a handler included, which was recorded
-  as `Unknown` by the metric and the span before. This holds with request logging
-  and telemetry off, which is the default. Your interceptors and the other
-  recoveries see the error the handler returned, not a copy of it, so one that
-  maps the errors of your domain to codes still finds them. A panic that only the outer recovery catches (one in
-  the telemetry, or in an interceptor passed as a server option) gets the panic
-  log line but no `rpc` completion line, as the logging does not see that call. Accepted limits: a single
+  This holds with request logging and telemetry off, which is the default. Your
+  interceptors and the other recoveries see the error the handler returned, not a
+  copy of it, so one that maps the errors of your domain to codes still finds them.
+  A panic that only the outer recovery catches (one in an interceptor passed as a
+  server option) gets the panic log line but no `rpc` completion line, as the
+  logging does not see that call. An error whose chain has more than 256 errors in
+  all, or has no end, is not walked for its code: the status it carries itself is
+  used, and `Unknown` otherwise. Accepted limits: a single
   `grpc.UnaryInterceptor` or `grpc.StreamInterceptor` server option stands outside
   the recovery, so a panic in it is not recovered; interceptors you pass as
   `grpc.ChainUnaryInterceptor` or `grpc.ChainStreamInterceptor` server options
@@ -270,6 +302,15 @@ defaults behave differently.
   `recover` returns nil: a call is recovered because it did not return, not
   because of the value. `runtime.Goexit` in a handler is not a panic: it is not
   counted, logged or reported to `WithPanicHandler`.
+- **The code recorded for a call that ends with a context error changed.** The
+  `status` label of `<namespace>_grpc_requests_total` and
+  `<namespace>_grpc_stream_requests_total`, the `error.code` attribute of the call
+  span, and the code of the request log line are now the code the caller gets: a
+  handler that returns `context.Canceled`, or an error wrapping it, is recorded as
+  `Canceled`, and `context.DeadlineExceeded` as `DeadlineExceeded`. They were
+  recorded as `Unknown` before. Dashboards and alerts that select
+  `status="Unknown"` to find such calls need the new codes. This holds with
+  recovery turned off too.
 - **With `WithOTEL`, the server records a span for every call.** Until now the
   unified OpenTelemetry configuration started a provider and recorded no call
   spans unless `TRACING_ENABLED` was also set. Now every RPC gets one server

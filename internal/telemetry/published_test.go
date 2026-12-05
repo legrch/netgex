@@ -363,7 +363,10 @@ func TestService_ServersPublishingAndStoppingConcurrentlyLeaveNothingPublished(t
 	}
 }
 
-const propagatorChild = "NETGEX_PROPAGATOR_CHILD"
+const (
+	propagatorChild = "NETGEX_PROPAGATOR_CHILD"
+	propagatorTest  = "TestService_PropagatorTakenBeforePublishIsSilentAfterShutdown"
+)
 
 // A propagator taken before the server published its own, which is the default
 // one of the SDK, a proxy bound for good to the first propagator ever set, stops
@@ -371,11 +374,11 @@ const propagatorChild = "NETGEX_PROPAGATOR_CHILD"
 // binding happens once per process.
 func TestService_PropagatorTakenBeforePublishIsSilentAfterShutdown(t *testing.T) {
 	if os.Getenv(propagatorChild) == "" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestService_PropagatorTakenBeforePublishIsSilentAfterShutdown$", "-test.count=1", "-test.v")
+		cmd := exec.Command(os.Args[0], "-test.run=^"+propagatorTest+"$", "-test.count=1", "-test.v")
 		cmd.Env = append(os.Environ(), propagatorChild+"=1")
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, string(out))
-		assert.Contains(t, string(out), "--- PASS: TestService_PropagatorTakenBeforePublishIsSilentAfterShutdown ", "the child did not run the test")
+		assert.Contains(t, string(out), "--- PASS: "+propagatorTest+" ", "the child did not run the test")
 		return
 	}
 
@@ -426,6 +429,7 @@ type panicOn struct {
 	how func()
 }
 
+//nolint:gocritic // the slog.Handler interface takes the record by value
 func (h panicOn) Handle(ctx context.Context, r slog.Record) error {
 	if r.Message == h.msg {
 		h.how()

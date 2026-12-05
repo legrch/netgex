@@ -179,7 +179,9 @@ func (s *Server) Run(ctx context.Context) error {
 	// stopping is set when this server begins to stop, before the processes are
 	// told to. A process that ends with the error of a stop has not failed once
 	// it is set, and not before: a context.Canceled that comes while the server is
-	// running is the process's own.
+	// running is the process's own. The caller's context ending is the same thing
+	// said earlier: a process that watches it, and returns its error, can do so
+	// before the server has noticed and set stopping.
 	var stopping atomic.Bool
 
 	// Start all processes
@@ -195,7 +197,7 @@ func (s *Server) Run(ctx context.Context) error {
 			defer finished[index].Store(true)
 			s.logger.Info("starting process", "index", index)
 			if err := process.Run(runCtx); err != nil {
-				if endedByStop(stopping.Load(), err) {
+				if endedByStop(stopping.Load() || ctx.Err() != nil, err) {
 					s.logDropped(index, err)
 					return
 				}
@@ -231,19 +233,31 @@ func (s *Server) Run(ctx context.Context) error {
 	return joinErrors(errs)
 }
 
-// preRun prepares processes[i]. A panic in it, in the RegisterGRPC of a service
-// for one, is not what ends a start without a trace: the processes prepared before
-// it have bound their addresses, and are stopped again, which releases them, as for
-// an error, before the panic goes on.
+// preRun prepares processes[i]. A PreRun that does not return, by a panic, a
+// panic(nil) under GODEBUG=panicnil=1, which recover() does not tell from none, or
+// runtime.Goexit, has not prepared it: the processes prepared before it have bound
+// their addresses, and are stopped again, which releases them, as for an error,
+// before the panic goes on. It is told by the PreRun not having returned, not by
+// the value of a recover, and the rollback does not depend on the logger.
 func (s *Server) preRun(ctx context.Context, processes []Process, i int) error {
+	returned := false
 	defer func() {
-		if p := recover(); p != nil {
-			s.logger.Error("panic in pre-run", "process", i, "panic", fmt.Sprint(p))
-			s.shutdown(ctx, processes[:i])
-			panic(p)
+		if returned {
+			return
 		}
+		s.logSafely(func() { s.logger.Error("pre-run did not return", "process", i) })
+		s.shutdown(ctx, processes[:i])
 	}()
-	return processes[i].PreRun(ctx)
+	err := processes[i].PreRun(ctx)
+	returned = true
+	return err
+}
+
+// logSafely runs a log call, and drops the panic of a log handler: it is called
+// where a panic would end the rollback of a start or of a stop half way.
+func (*Server) logSafely(write func()) {
+	defer func() { _ = recover() }()
+	write()
 }
 
 // waitForStop waits for the context to end or for a process to fail, and returns
@@ -395,6 +409,9 @@ func chainHas(err, target error) (found bool) {
 			return walk(wrapper.Unwrap())
 		case interface{ Unwrap() []error }:
 			for _, inner := range wrapper.Unwrap() {
+				if budget == 0 {
+					break // the siblings that are left are not looked at
+				}
 				if walk(inner) {
 					return true
 				}
@@ -648,7 +665,7 @@ func (s *Server) shutdown(ctx context.Context, processes []Process) []error {
 		err := s.shutdownWithin(shutdownCtx, i, processes[i])
 		cancel()
 		if err != nil {
-			s.logger.Error("shutdown error", "error", err)
+			s.logSafely(func() { s.logger.Error("shutdown error", "error", err) })
 			errs = append(errs, err)
 		}
 	}

@@ -1,0 +1,193 @@
+package server
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"os/exec"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+)
+
+// leavingService does not return from RegisterGRPC, which the gRPC server calls
+// in its PreRun, after the diagnostic servers have bound their addresses: it ends
+// the preparation the way its how says.
+type leavingService struct {
+	calls
+	how func()
+}
+
+func (l leavingService) RegisterGRPC(*grpc.Server) { l.how() }
+
+// panicOnLog is a log handler that panics on one message.
+type panicOnLog struct {
+	slog.Handler
+	msg string
+}
+
+//nolint:gocritic // the slog.Handler interface takes the record by value
+func (h panicOnLog) Handle(ctx context.Context, record slog.Record) error {
+	if record.Message == h.msg {
+		panic("the log handler panics")
+	}
+	return h.Handler.Handle(ctx, record)
+}
+
+// preRunServer is a server whose gRPC service leaves the preparation by how, and
+// the addresses it binds.
+func preRunServer(t *testing.T, logger *slog.Logger, how func()) (srv *Server, addresses map[string]string) {
+	t.Helper()
+	addresses = map[string]string{
+		"grpc": freeAddress(t), "metrics": freeAddress(t), "pprof": freeAddress(t), "http": freeAddress(t),
+	}
+	return NewServer(
+		WithLogger(logger),
+		WithGRPCAddress(addresses["grpc"]),
+		WithHTTPAddress(addresses["http"]),
+		WithMetricsAddress(addresses["metrics"]),
+		WithPprofAddress(addresses["pprof"]), WithPprof(true),
+		WithCloseTimeout(time.Second),
+		WithServices(leavingService{calls{func() error { return nil }}, how}),
+	), addresses
+}
+
+func assertAddressesReleased(t *testing.T, addresses map[string]string) {
+	t.Helper()
+	for name, address := range addresses {
+		listener, err := net.Listen("tcp", address)
+		if assert.NoError(t, err, "the address of the %s server is still bound", name) {
+			_ = listener.Close()
+		}
+	}
+}
+
+// A PreRun that does not return, by runtime.Goexit, has not prepared its process:
+// the ones prepared before it are stopped, as for an error. It does not depend on
+// the value a recover returns, for there is none.
+func TestServer_GoexitInPreRunReleasesTheAddresses(t *testing.T) {
+	srv, addresses := preRunServer(t, quietLogger(), runtime.Goexit)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Run(context.Background())
+		t.Error("Run returned: the start went on")
+	}()
+	receive(t, done)
+
+	assertAddressesReleased(t, addresses)
+}
+
+// The rollback does not depend on the logger: one that panics when it is told of
+// the failed preparation costs it nothing, and the panic of the preparation goes on.
+func TestServer_PanicInPreRunReleasesTheAddressesWithAPanickingLogger(t *testing.T) {
+	logger := slog.New(panicOnLog{Handler: slog.NewTextHandler(io.Discard, nil), msg: "pre-run did not return"})
+	srv, addresses := preRunServer(t, logger, func() { panic("cannot register") })
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_ = srv.Run(context.Background())
+	}()
+
+	require.Equal(t, "cannot register", recovered, "the panic did not go on")
+	assertAddressesReleased(t, addresses)
+}
+
+const nilPanicChild = "NETGEX_NIL_PANIC_CHILD"
+
+// panic(nil) under GODEBUG=panicnil=1 is a panic that recover() reports as none:
+// the preparation did not return, and does not count as one that succeeded. It
+// runs in a process of its own, with the setting.
+func TestServer_PanicNilInPreRunIsNotASuccessfulStart(t *testing.T) {
+	if os.Getenv(nilPanicChild) == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestServer_PanicNilInPreRunIsNotASuccessfulStart$", "-test.count=1", "-test.v")
+		cmd.Env = append(os.Environ(), nilPanicChild+"=1", "GODEBUG=panicnil=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		assert.Contains(t, string(out), "--- PASS: TestServer_PanicNilInPreRunIsNotASuccessfulStart ", "the child did not run the test")
+		return
+	}
+
+	srv, addresses := preRunServer(t, quietLogger(), func() { panic(nil) })
+	// A start that went on would serve until this ends
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	returned := false
+	func() {
+		defer func() { _ = recover() }() // nil under the setting
+		_ = srv.Run(ctx)
+		returned = true
+	}()
+
+	assert.False(t, returned, "Run took a panic(nil) in PreRun for a start that succeeded")
+	assertAddressesReleased(t, addresses)
+}
+
+// callerWorker is a process that watches the caller's context, not the one the
+// server gives it, and returns its error when it ends.
+type callerWorker struct {
+	caller   context.Context
+	returned chan struct{}
+}
+
+func (callerWorker) PreRun(context.Context) error   { return nil }
+func (callerWorker) Shutdown(context.Context) error { return nil }
+func (w callerWorker) Run(context.Context) error {
+	defer close(w.returned)
+	<-w.caller.Done()
+	return w.caller.Err()
+}
+
+// gateOnLog is a log handler that holds back one message until the gate is open,
+// and a little after it.
+type gateOnLog struct {
+	slog.Handler
+	msg  string
+	gate <-chan struct{}
+}
+
+//nolint:gocritic // the slog.Handler interface takes the record by value
+func (h gateOnLog) Handle(ctx context.Context, record slog.Record) error {
+	if record.Message == h.msg {
+		<-h.gate
+		time.Sleep(100 * time.Millisecond)
+	}
+	return h.Handler.Handle(ctx, record)
+}
+
+// A process that watches the caller's context and returns its error the moment it
+// ends, before the server has noticed and said it is stopping, has done what it was
+// asked to: the caller's context ending is a stop as much as the flag is. The
+// server is held back until the process has returned, so that it is always first.
+func TestServer_ProcessReturningTheCallersErrorBeforeTheServerNoticesHasNotFailed(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	worker := callerWorker{caller: ctx, returned: make(chan struct{})}
+	logger := slog.New(gateOnLog{
+		Handler: slog.NewTextHandler(io.Discard, nil), msg: "context canceled, shutting down", gate: worker.returned,
+	})
+	srv := NewServer(
+		WithLogger(logger),
+		WithGRPCAddress(freeAddress(t)),
+		WithHTTPAddress(freeAddress(t)),
+		WithMetricsAddress(freeAddress(t)),
+		WithPprofAddress(freeAddress(t)),
+		WithCloseTimeout(2*time.Second),
+		WithProcesses(worker),
+	)
+	result := make(chan error, 1)
+	go func() { result <- srv.Run(ctx) }()
+	time.Sleep(3 * StartupDelay)
+	cancel()
+
+	require.NoError(t, receive(t, result), "a process that returned the error of the caller's context failed")
+}

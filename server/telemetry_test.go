@@ -326,12 +326,15 @@ func (failingAfterPublish) Shutdown(context.Context) error { return nil }
 func (f failingAfterPublish) Run(ctx context.Context) error {
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
+	// One deadline for the whole wait: a timer made at each poll would never run out
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
 	for !f.published() {
 		select {
 		case <-ticker.C:
 		case <-ctx.Done():
 			return nil
-		case <-time.After(5 * time.Second):
+		case <-deadline.C:
 			return errors.New("the providers were not published")
 		}
 	}
@@ -376,7 +379,10 @@ func TestServer_ProcessFailingAfterThePublicationRetiresTheGlobals(t *testing.T)
 	srv.cfg.Telemetry.Logging.Enabled = true
 	srv.cfg.Telemetry.Logging.Backend = "global"
 
-	err := srv.Run(context.Background())
+	// The test must end whatever the server does
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	err := srv.Run(ctx)
 
 	require.ErrorIs(t, err, failure)
 	_, isNoop := otel.GetTracerProvider().(tracenoop.TracerProvider)

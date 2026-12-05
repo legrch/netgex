@@ -298,7 +298,10 @@ telemetry, recovery, your interceptors, recovery again next to the handler, the
 handler. Telemetry is ahead of your interceptors, so a call one of them rejects is
 still traced and counted, and so is one that panics: the recovery below telemetry
 turns that panic into `codes.Internal` there. A panic is counted and logged once,
-where it is first recovered.
+where it is first recovered. The recoveries before your interceptors look only at
+the error itself (its `GRPCStatus` and `Error` methods), never at its chain; the
+outer one reads the chain and answers the call, and so counts an error that
+panics when its chain is read, once, whether request logging is on or off.
 
 The gateway registers its handlers (`RegisterHTTP` of each service) in `Run`,
 after the gRPC server has signaled that it serves (immediately before `Serve`), so
@@ -310,6 +313,11 @@ providers do, the tracer provider, meter provider and propagator it published
 become ones that do nothing, wherever they are still the ones it set; what
 the application set itself is left alone. The default logger is never touched on
 the way out. `LOG_LEVEL` is applied to the default logger at the start of `Run`.
+With two servers in one process, if the one that published last stops first, the
+globals become providers that do nothing while the other still runs, and a tracer taken at
+package level with `otel.Tracer` before the first publication stays bound to the
+first provider the process ever set, which records nothing once that server has
+stopped. The calls of each server are recorded with its own provider.
 
 Four limits of this chain are accepted, and not bugs:
 
