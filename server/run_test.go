@@ -600,7 +600,28 @@ func TestEndedByStop(t *testing.T) {
 	assert.False(t, endedByStop(ended, ended, errors.Join(canceled, errors.New("flush failed"))),
 		"a Canceled status joined to a failure is a failure")
 	assert.False(t, endedByStop(ended, ended, (*poisoned)(nil)), "a status that panics when read is not a stop")
+
+	// The shape first: an error that says Canceled and joins others hides them
+	assert.False(t, endedByStop(ended, ended, canceledJoin{errs: []error{errors.New("flush failed")}}),
+		"a Canceled status on a join is a failure")
+	assert.False(t, endedByStop(ended, ended, fmt.Errorf("x: %w", canceledJoin{})), "wrapped, too")
+	// Unwrap is code of the application as well
+	assert.False(t, endedByStop(ended, ended, (*brokenWrapper)(nil)), "an Unwrap that panics is not a stop")
+	assert.False(t, endedByStop(ended, ended, fmt.Errorf("x: %w", (*brokenWrapper)(nil))))
 }
+
+// canceledJoin has a Canceled status and carries other errors.
+type canceledJoin struct{ errs []error }
+
+func (canceledJoin) Error() string              { return "canceled and more" }
+func (canceledJoin) GRPCStatus() *status.Status { return status.New(codes.Canceled, "canceled") }
+func (c canceledJoin) Unwrap() []error          { return c.errs }
+
+// brokenWrapper panics in Unwrap when its receiver is nil.
+type brokenWrapper struct{ inner error }
+
+func (*brokenWrapper) Error() string   { return "broken" }
+func (b *brokenWrapper) Unwrap() error { return b.inner }
 
 // A stop joined to a failure is a failure: the flush error must not be lost
 // because the error it travels with is an ordinary stop.

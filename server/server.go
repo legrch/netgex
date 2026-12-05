@@ -262,9 +262,20 @@ func endedByStop(ctx, runCtx context.Context, err error) bool {
 // onlyAStop reports whether err is one of the errors of a stop, possibly wrapped
 // by single-error wrapping (fmt.Errorf with one %w). The chain is followed by
 // hand: errors.Is would also look inside a joined error, and a failure joined to
-// a stop would count as the stop.
-func onlyAStop(err error) bool {
+// a stop would count as the stop. The shape of each error is checked before what
+// it says, so an error that carries a Canceled status and joins others is a
+// failure too. Unwrap and GRPCStatus are code of the application: one that
+// panics makes the answer false.
+func onlyAStop(err error) (stop bool) {
+	defer func() {
+		if recover() != nil {
+			stop = false
+		}
+	}()
 	for err != nil {
+		if _, joined := err.(interface{ Unwrap() []error }); joined {
+			return false // it carries more than a stop
+		}
 		switch err { //nolint:errorlint // the sentinels are compared by identity on purpose
 		case context.Canceled, http.ErrServerClosed, grpc.ErrServerStopped:
 			return true
@@ -274,7 +285,7 @@ func onlyAStop(err error) bool {
 		}
 		wrapper, ok := err.(interface{ Unwrap() error })
 		if !ok {
-			return false // a leaf, or a joined error (Unwrap() []error)
+			return false // a leaf
 		}
 		err = wrapper.Unwrap()
 	}
