@@ -15,6 +15,7 @@ import (
 	"github.com/legrch/netgex/config"
 	"github.com/legrch/netgex/internal/errjoin"
 	"github.com/legrch/netgex/internal/rpcmethod"
+	"github.com/legrch/netgex/internal/safelog"
 )
 
 // Names of the backends the configuration can select.
@@ -168,7 +169,7 @@ func (s *Service) Publish(ctx context.Context) {
 	// Only what this server published is installed, and it is installed when this
 	// returns, by this server or by the one that was first: a worker that starts next
 	// takes its tracers and instruments from globals that stay as they are
-	if !process.install(ctx, kinds) {
+	if !process.install(ctx, kinds) || abandoned() {
 		s.unpublish()
 		return
 	}
@@ -273,18 +274,15 @@ func providerContext(ctx context.Context) (context.Context, context.CancelFunc) 
 
 // logSafely writes an informational line, and survives a logger that panics.
 func (s *Service) logSafely(msg string) {
-	defer func() { _ = recover() }()
-	s.logger.Info(msg)
+	safelog.Call(func() { s.logger.Info(msg) })
 }
 
 // Shutdown gracefully terminates telemetry components
 func (s *Service) Shutdown(ctx context.Context) error {
-	// The rollback of a failed start runs this, and must not depend on a logger
-	// that panics
-	s.logSafely("shutting down telemetry services")
-
-	// First the process-wide providers of this service are retired
+	// First the process-wide providers of this service are retired: the rollback
+	// of a failed start runs this, and releases before it logs
 	s.unpublish()
+	s.logSafely("shutting down telemetry services")
 
 	var errs []error
 	stop := func(name string, provider interface{ Shutdown(context.Context) error }) {

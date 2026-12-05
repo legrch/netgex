@@ -793,10 +793,12 @@ func TestService_ReentrantErrorHandlerDeadlocksOnlyOpenTelemetry(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 	}
 
-	assert.True(t, globalsMu.TryLock(), "the lock of the publications is held by a setter of a global")
-	globalsMu.Unlock()
-	assert.True(t, stuck.mu.TryLock(), "the lock of the service is held by a setter of a global")
-	stuck.mu.Unlock()
+	if assert.True(t, globalsMu.TryLock(), "the lock of the publications is held by a setter of a global") {
+		globalsMu.Unlock()
+	}
+	if assert.True(t, stuck.mu.TryLock(), "the lock of the service is held by a setter of a global") {
+		stuck.mu.Unlock()
+	}
 
 	other, published := quietService(), new(atomic.Bool)
 	other.afterPreRun(0, func() func() { published.Store(true); return func() {} })
