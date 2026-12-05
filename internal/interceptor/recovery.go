@@ -82,7 +82,7 @@ func (r *Recovery) unary(outermost bool) grpc.UnaryServerInterceptor {
 				err = answer(ctx, err)
 			}
 		}, func(p any, stack []byte) {
-			resp, err = nil, r.recovered(ctx, info.FullMethod, p, stack)
+			resp, err = nil, r.recovered(ctx, info.FullMethod, p, stack, outermost)
 		})
 		return resp, err
 	}
@@ -99,7 +99,7 @@ func (r *Recovery) stream(outermost bool) grpc.StreamServerInterceptor {
 				err = answer(ss.Context(), err)
 			}
 		}, func(p any, stack []byte) {
-			err = r.recovered(ss.Context(), info.FullMethod, p, stack)
+			err = r.recovered(ss.Context(), info.FullMethod, p, stack, outermost)
 		})
 		return err
 	}
@@ -202,7 +202,7 @@ func guard(call func(), handle func(p any, stack []byte)) {
 // would take the process down with the very call it was meant to save. The
 // counter is therefore labeled from the set of served methods and never with
 // the name of the call, which may hold bytes a label cannot.
-func (r *Recovery) recovered(ctx context.Context, method string, p any, stack []byte) error {
+func (r *Recovery) recovered(ctx context.Context, method string, p any, stack []byte, outermost bool) error {
 	if held, ok := p.(heldPanic); ok {
 		p, stack = held.failure.Value, held.failure.Stack
 	}
@@ -214,7 +214,14 @@ func (r *Recovery) recovered(ctx context.Context, method string, p any, stack []
 		r.notify(ctx, method, p)
 	}
 
-	return status.Error(codes.Internal, "internal error")
+	failure := status.Error(codes.Internal, "internal error")
+	if outermost {
+		// A panic that only this recovery met, in an interceptor passed as a server
+		// option, leaves the layers inside waiting to be told how the call ended:
+		// it ended as Internal. Told already, they are not told again.
+		_, _ = rpcstatus.Finish(ctx, failure)
+	}
+	return failure
 }
 
 // notify calls the application's panic handler on the goroutine of the call. It

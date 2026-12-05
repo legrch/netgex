@@ -678,9 +678,10 @@ func TestServer_ErrorIsReadOncePerCall(t *testing.T) {
 	}
 }
 
-// An interceptor of the application may change the error between the layers: the
-// error is read once, where the call is answered, so the wire, the log and the
-// metrics agree on what the last interceptor returned.
+// An interceptor may change the error between the layers: one passed as a server
+// option stands outside request logging and telemetry, which see the error of the
+// handler. The error is read once, where the call is answered, so the wire, the log
+// and the metrics agree on what the last interceptor returned.
 func TestServer_InterceptorChangingTheErrorAgreesOnTheWireTheLogAndTheMetrics(t *testing.T) {
 	changing := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
 		resp, err := next(ctx, req)
@@ -691,7 +692,7 @@ func TestServer_InterceptorChangingTheErrorAgreesOnTheWireTheLogAndTheMetrics(t 
 	}
 	logs := &logBuffer{}
 	r := start(t, WithLogger(logs.logger()), WithRequestLogging(true), WithMetricsBackend("prometheus", ""),
-		WithGRPCUnaryInterceptors(changing),
+		WithGRPCServerOptions(grpc.ChainUnaryInterceptor(changing)),
 		WithServices(calls{func() error { return status.Error(codes.NotFound, "original") }}))
 
 	err := callUnary(t, dial(t, r.grpcAddress))

@@ -5,6 +5,7 @@ package rpcstatus
 import (
 	"context"
 	"runtime/debug"
+	"sync"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -59,10 +60,16 @@ type Report struct {
 	Status *status.Status
 }
 
-// reports are the functions waiting for the report of one call, which is made
-// once, by the recovery that answers it. They are added on the goroutine of the
-// call, as its interceptors return.
-type reports struct{ fns []func(Report) }
+// reports are the functions waiting for the report of one call, which is made once,
+// by the recovery that answers it. An interceptor that returns before the layers
+// below it have, one that runs them on a goroutine of its own and gives up at a
+// deadline, lets them finish after the report was made: those read their error
+// themselves.
+type reports struct {
+	mu       sync.Mutex
+	fns      []func(Report)
+	finished bool
+}
 
 type reportsKey struct{}
 
@@ -72,13 +79,18 @@ func WithReports(ctx context.Context) context.Context {
 }
 
 // Observe arranges for fn to be called with how the call ended: by Finish when
-// the context is one of WithReports, so that the error is not read by whoever
-// observes it, and at once otherwise, with the error read here, once for this
-// observer. fn is called on the goroutine of the call, and must not panic.
+// the context is one of WithReports and the call has not been answered yet, so that
+// the error is not read by whoever observes it, and at once otherwise, with the
+// error read here, once for this observer. fn must not panic.
 func Observe(ctx context.Context, err error, fn func(Report)) {
 	if r, ok := ctx.Value(reportsKey{}).(*reports); ok {
-		r.fns = append(r.fns, fn)
-		return
+		r.mu.Lock()
+		if !r.finished {
+			r.fns = append(r.fns, fn)
+			r.mu.Unlock()
+			return
+		}
+		r.mu.Unlock()
 	}
 	rep, _ := reportOf(err)
 	fn(rep)
@@ -86,17 +98,20 @@ func Observe(ctx context.Context, err error, fn func(Report)) {
 
 // Finish reads err, the final error of a call, once, hands the report to whoever
 // observes it and returns the status, which is Internal with the failure when the
-// error panicked. err may be nil.
+// error panicked. err may be nil. A second call reports to no one again.
 func Finish(ctx context.Context, err error) (*status.Status, *Failure) {
 	rep, failure := reportOf(err)
 	if r, ok := ctx.Value(reportsKey{}).(*reports); ok {
-		for _, fn := range r.fns {
+		r.mu.Lock()
+		fns := r.fns
+		r.fns, r.finished = nil, true
+		r.mu.Unlock()
+		for _, fn := range fns {
 			func() {
 				defer func() { _ = recover() }() // an observer does not fail the call
 				fn(rep)
 			}()
 		}
-		r.fns = nil
 	}
 	return rep.Status, failure
 }
