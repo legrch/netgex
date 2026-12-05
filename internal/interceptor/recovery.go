@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/legrch/netgex/internal/rpcmethod"
+	"github.com/legrch/netgex/internal/rpcstatus"
 )
 
 // Recovery turns a panic into codes.Internal. gRPC runs handlers on goroutines
@@ -107,30 +108,37 @@ func readable(err error) error {
 	return err
 }
 
-// answer turns the error a call returned into the status error it is answered
-// with, so that gRPC, which reads the error again on the goroutine of the call
-// when it answers, outside the chain, where a panic ends the process, finds no
-// method of the application to call. A panic while reading is a panic of the call,
-// as for readable.
+// answer turns the error a call returned into the error it is answered with, so
+// that gRPC, which reads the error again on the goroutine of the call when it
+// answers, outside the chain, where a panic ends the process, finds no method of
+// the application to call: GRPCStatus is the one it uses, and it returns a status
+// that was made here, once. A panic while reading is a panic of the call, as for
+// readable.
 //
-// The mapping is that of gRPC itself, so that an error that behaves is answered
-// with what it would have been: a status error keeps its code, message and
-// details, a context error becomes Canceled or DeadlineExceeded as
-// status.FromContextError says, and any other error is Unknown with its text.
+// The mapping is that of gRPC itself, see rpcstatus.Of, so that an error that
+// behaves is answered with what it would have been. The error also wraps the
+// original, so that what stands outside the chain, an interceptor passed as the
+// single grpc.UnaryInterceptor server option, or a stats handler, can still find
+// the errors of the application with errors.Is and errors.As.
 func answer(err error) error {
 	if err == nil {
 		return nil
 	}
-	st, ok := status.FromError(err)
-	if !ok {
-		st = status.FromContextError(err)
-	}
-	if answered := st.Err(); answered != nil {
-		return answered
-	}
-	// A status that says OK is no error to answer with; the call failed
-	return status.Error(codes.Unknown, err.Error())
+	st := rpcstatus.Of(err)
+	return &answered{status: st, text: st.Err().Error(), err: err}
 }
+
+// answered is the error of a call as it is answered. It has no method that can
+// fail but Unwrap, which is the application's own.
+type answered struct {
+	status *status.Status
+	text   string
+	err    error
+}
+
+func (a *answered) Error() string              { return a.text }
+func (a *answered) GRPCStatus() *status.Status { return a.status }
+func (a *answered) Unwrap() error              { return a.err }
 
 // guard runs call and hands handle the value of a panic in it. A panic is a call
 // that did not return, which is not the same as a recover() that returned

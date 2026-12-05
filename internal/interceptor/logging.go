@@ -8,6 +8,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/legrch/netgex/internal/rpcstatus"
 )
 
 // UnaryLogging writes one line per unary call: method, code and duration.
@@ -66,8 +68,5 @@ func safeCodeOf(err error) (code codes.Code, readable bool) {
 
 // codeOf is the code gRPC will send for err.
 func codeOf(err error) codes.Code {
-	if st, ok := status.FromError(err); ok {
-		return st.Code()
-	}
-	return status.FromContextError(err).Code()
+	return rpcstatus.Of(err).Code()
 }

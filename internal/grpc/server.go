@@ -165,6 +165,16 @@ func (s *Server) PreRun(_ context.Context) error {
 	}
 	s.listener = lis
 
+	// The address is released unless the preparation ends: the services are
+	// registered by code of the application, which may panic, and nothing would
+	// stop a server that is not there yet
+	prepared := false
+	defer func() {
+		if !prepared {
+			s.closeListener()
+		}
+	}()
+
 	// Prepare server options
 
 	opts := slices.Concat(
@@ -224,6 +234,7 @@ func (s *Server) PreRun(_ context.Context) error {
 
 	// Store the server
 	s.server = srv
+	prepared = true
 
 	return nil
 }
@@ -309,6 +320,11 @@ func (s *Server) Shutdown(_ context.Context) error {
 	// The address was bound in PreRun. A stop closes the listener of a server
 	// that is serving it; one that never began to is closed here.
 	defer s.closeListener()
+
+	// A server whose preparation did not end has nothing to stop
+	if s.server == nil {
+		return nil
+	}
 
 	// Create a channel to signal completion
 	stopped := make(chan struct{})
