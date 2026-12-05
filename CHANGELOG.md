@@ -155,11 +155,18 @@ defaults behave differently.
   needs has been written by the first one (or until its context ends, when it
   gives up and starts nothing). Only the globals a server published are written:
   a server that traces nothing never writes the tracer provider. A write is tried
-  once: a setter that does not return (a bug, not the application's error handler,
-  see below) marks the global as failed for the rest of the process, and the servers
-  that follow run without waiting for it, with their own providers and no global. A
-  server whose context has ended claims no write and waits for none, also when what
-  it waited for ends at the moment its context does. A server that stops retires its delegate, which restores the
+  once: a setter that does not return (a panic or a `runtime.Goexit` in
+  OpenTelemetry's setter, the error handler of the application included, see below)
+  marks the global as failed for the rest of the process. The servers that follow
+  find it so, publish nothing for it, and run with their own providers and no
+  global: what that object delegates to stays what it was. A server whose context
+  has ended claims no write and waits for none, also when what it waited for ends at
+  the moment its context does. The first server of the process publishes its
+  delegate, and then writes: OpenTelemetry hands what was taken before any provider
+  was set (package-level meters and their instruments) to that delegate's provider, at
+  that moment. Any other server publishes after the write is done, so one that
+  gives up while it waits has never been current and takes none of it. A server that
+  stops retires its delegate, which restores the
   previous one that is still alive, so a start that fails after it published, or a
   server that stops first, does not take the providers of a server that runs. With
   no live delegate left they hand out tracers that start no span that records,
@@ -185,24 +192,24 @@ defaults behave differently.
   SDK's `*sdktrace.TracerProvider` and `*sdkmetric.MeterProvider`; `ForceFlush`
   called on either is forwarded to the current delegate.
 
-  **The error handler of the application is guarded while a global is written.**
+  **A known limit of OpenTelemetry: the first handover is done once.**
   OpenTelemetry hands what was taken before a provider was set (package-level
   meters and their instruments) to the first provider, once, inside the setter, and
   reports every instrument the provider refuses to the error handler of the
-  application there. A handler that panics ends the handover half way, and it is not
-  repeated: the rest stay disconnected for good. While a global is written netgex
-  replaces the handler with one that calls the application's on a goroutine of its
-  own, drops a panic or a `runtime.Goexit` of it, and counts it (the count is
-  internal, read by the tests), and puts the application's back afterwards, unless
-  the application has replaced it meanwhile. `otel.SetErrorHandler` can be called any
-  number of times in v1.35 and is an atomic store, so the swap is safe against the
-  reports of OpenTelemetry on other goroutines. An application that has set no handler
-  is left alone: the default one only logs.
+  application, which by default logs through the `log` package, into the default
+  logger of the application. If that handler, or the log handler it reaches,
+  panics or ends the goroutine with `runtime.Goexit` during that first handover, the
+  handover stops where it is, is not repeated, and the instruments that were still
+  waiting stay disconnected for good. netgex does not intercept this: the fix belongs
+  in the handler of the application, which must not panic or exit there. Replacing the
+  error handler while a global is written was tried and removed, as it can recurse
+  through OpenTelemetry's own default handler in versions where that type moved.
 
   **Observable instruments and their callbacks stay with the provider that made
   them.** An observable instrument remembers the delegate meter that created it, and
   `RegisterCallback` registers on that meter, not on whichever is current later. A
-  callback that mixes instruments of different delegates (or of different meters),
+  callback that mixes instruments of different delegates, or of meters that differ in
+  any part of the instrumentation scope (name, version, schema URL, attributes),
   of a delegate that has no meter provider, or that was not made by this meter,
   returns an error together with a no-op registration, never a nil one, so
   `Unregister` is always safe to call. The tracers and meters the globals hand out
@@ -211,13 +218,27 @@ defaults behave differently.
   `BenchmarkProcessTracerStart`: 464 ns/op with the SDK tracer, 509 ns/op through
   the process-wide one, the same 528 B and 2 allocations).
 
-  **A stop releases before it logs.** The addresses, the providers and the
-  delegates a server holds are released before the "shutting down" line is
-  written, in the server, the gRPC, gateway, metrics and pprof servers and the
-  telemetry service, and a log call runs on a goroutine of its own, so a handler
-  that panics or ends the goroutine with `runtime.Goexit` cannot keep a port
-  bound or a delegate published. The same goes for the rollback of a failed start,
-  also when the failure is in the publication of the providers.
+  **A stop stops first and logs after.** The gRPC, gateway, metrics and pprof servers
+  begin to stop, and release their addresses, before they write a line about it
+  (the graceful and the forced stop of gRPC, and the shutdown and close of the HTTP
+  servers); the telemetry service retires its delegates first; the server stops the
+  processes before it writes the error of a failed start, and builds the wrapping
+  error without asking the error of the application for its text (an `Error` that
+  panics or ends the goroutine is the caller's to meet, not a reason to keep a port
+  bound). The start lines go through the same guard, and a process whose `Run` ends
+  its goroutine with `runtime.Goexit` fails the server, as it has not returned. The
+  lines now say that a server "shut down" where they were written after the stop
+  (metrics, pprof, gateway).
+
+  **Contract: panics from code of the application are guarded, `runtime.Goexit` cannot
+  be.** netgex guards the panics of the application code it calls: log handlers, the
+  `Error`, `Unwrap` and `GRPCStatus` methods of the errors it reads, the OpenTelemetry
+  error handler (not the handover above), and processes. Go has no way to intercept
+  `runtime.Goexit`, which no `recover` stops. Where netgex calls a log handler on a
+  goroutine of its own (`safelog.Call`) a handler that exits is survived. A log
+  handler, an `Error`/`Unwrap`/`GRPCStatus` method or a process that ends a
+  goroutine of netgex's with `runtime.Goexit` anywhere else is unsupported, and
+  resources may then not be released. This matches grpc-go and `net/http`.
 
   **Embedding.** The wrappers netgex hands to OpenTelemetry (tracer and meter
   providers, tracers, meters) embed the no-op types of OpenTelemetry
@@ -419,7 +440,7 @@ defaults behave differently.
   the request logging.
 - **A panic while the telemetry is published rolls the start back, and a context
   that ends while it is published starts no process.** A panic of the application's
-  error handler in OpenTelemetry's setter, a `panic(nil)` or `runtime.Goexit` stops
+  error handler in OpenTelemetry's setter (see the limit above), a `panic(nil)` or `runtime.Goexit` stops
   every prepared process again (the addresses are released, what the server
   published is retired) before it goes on to the caller of `Run`. A context that has
   ended by the time publishing returns, also one that ended while the server waited

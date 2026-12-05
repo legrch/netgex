@@ -297,15 +297,32 @@ atomic. netgex confines the damage to OpenTelemetry: no lock of netgex is held, 
 `Shutdown` goes on while one setter is stuck, and a server that waits for it gives
 up when its context ends.
 
-While a global is written, netgex replaces your error handler with one that calls
-yours on a goroutine of its own and drops a panic (or a `runtime.Goexit`) of it, then
-puts yours back, unless you replaced it meanwhile. Without that, a handler that
-panics would end the one-time handover of the buffered package-level instruments
-half way, and the rest would stay disconnected for good. Each global is written
-once: a setter that does not return marks it failed for the rest of the process,
-and the servers that follow run without it, with their own providers.
+A second limit of OpenTelemetry: it hands the package-level meters and instruments
+taken before any provider was set over to the first provider, once, inside the setter,
+and reports every instrument the provider refuses to your error handler there (by
+default, a line through package `log`, so into your default logger). If that handler,
+or the log handler behind it, panics or ends the goroutine with `runtime.Goexit`
+during that first handover, it stops where it is and is not repeated: the instruments
+still waiting stay disconnected for good. netgex does not intercept this, and the fix
+belongs in your handlers: they must not panic or exit there.
+
+Each global is written once: a setter that does not return marks it failed for the
+rest of the process, and the servers that follow publish nothing for it and run with
+their own providers. The first server publishes its providers and then writes, so
+the handover above reaches its meter provider; a server that waits for it publishes
+after the write, and one that gives up while it waits was never current.
 
 Observable instruments (and `RegisterCallback`) stay with the meter provider that
-created them: register the callback on instruments of one provider. A mix of
-providers, or an instrument of a meter without a provider, makes `RegisterCallback`
-return an error with a registration that is safe to `Unregister`.
+created them: register the callback on instruments of one provider and one meter
+scope (name, version, schema URL and attributes alike). A mix of providers or scopes,
+or an instrument of a meter without a provider, makes `RegisterCallback` return an
+error with a registration that is safe to `Unregister`, and registers nothing.
+
+### What netgex guards, and what it cannot
+
+netgex guards the panics of application code it calls: log handlers, the `Error`,
+`Unwrap` and `GRPCStatus` methods of errors, processes, and the error handler of
+OpenTelemetry outside the handover above. `runtime.Goexit` cannot be intercepted in
+Go, since no `recover` stops it. A log handler, an `Error`/`Unwrap`/`GRPCStatus`
+method or a process that calls it outside a goroutine of its own is unsupported, and
+resources may then not be released. This matches grpc-go and `net/http`.

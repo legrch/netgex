@@ -339,7 +339,15 @@ logger is the application's own handler with the service attributes. An error
 handler of OpenTelemetry that calls `otel.Meter` can deadlock OpenTelemetry's own
 setter when a buffered invalid instrument is reported; that stays inside
 OpenTelemetry, and no lock of netgex is held while it does: another server that
-needs that global waits for it until its context ends. `LOG_LEVEL` is applied to the
+needs that global waits for it until its context ends. The same hand-over
+of the instruments taken before any provider was set happens once: if the error
+handler, or a log handler behind it, panics or exits during it, the instruments
+still waiting stay disconnected, and the handler is the place to fix that. Another
+limit holds for all of netgex: it guards the panics of the application code it
+calls (log handlers, `Error`, `Unwrap` and `GRPCStatus` methods, processes), but
+`runtime.Goexit` cannot be intercepted in Go; a log handler, error method or process
+that calls it outside a goroutine of its own is unsupported, and resources may not
+be released, as with grpc-go and `net/http`. `LOG_LEVEL` is applied to the
 default logger at the start of `Run`. Installing once has consequences: a provider
 the application set before the first server published is replaced for good, also
 when that start fails; the default logger stays set after a failed start; and a
