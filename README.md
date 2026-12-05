@@ -293,7 +293,7 @@ processes' `Run` functions to return (one second after a gRPC stop that did not
 complete), and returns `server.ErrProcessStillRunning` for each that has not.
 Most shutdowns take a fraction of that.
 
-The interceptor chain, outermost first, is: recovery and request logging,
+The interceptor chain, outermost first, is: recovery, request logging,
 telemetry, recovery, your interceptors, recovery again next to the handler, the
 handler. Telemetry is ahead of your interceptors, so a call one of them rejects is
 still traced and counted, and so is one that panics: the recovery below telemetry

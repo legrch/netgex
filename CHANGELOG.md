@@ -67,7 +67,8 @@ defaults behave differently.
   versions answered every origin with `Access-Control-Allow-Origin: *`. To keep
   that, pass `WithGatewayCORS(cors.Options{})`.
 - **The pprof port serves the pprof handlers only,** on a mux of its own, GET only
-  (HEAD and other methods get 405), and no longer `http.DefaultServeMux`. What the application
+  (HEAD and other methods get 405, a redirect of the mux included: a POST to
+  `/debug/pprof` is refused, not redirected), and no longer `http.DefaultServeMux`. What the application
   registered there is not reachable on it: a `/metrics` handler, and also
   expvar's `/debug/vars`, fgprof and statsviz, which register on the default mux
   and were served on the pprof port before. To keep one of them, mount its
@@ -118,13 +119,21 @@ defaults behave differently.
   process that was prepared and never ran, so a `Process` must cope with that.
   The telemetry service stops the providers it had started, and makes its
   providers and propagators the global OpenTelemetry ones only once every process
-  of the server has been prepared, so a server that fails to start leaves the
-  globals, and another server's providers, as they were.
+  of the server has been prepared, so a server that fails to prepare leaves the
+  globals, and another server's providers, as they were. That holds for
+  `slog.SetDefault` too, with the `global` logging backend: it is called with the
+  providers, no longer in `PreRun`. Everything that can fail in starting a server
+  now fails before that point.
 - **The gRPC, gateway, metrics and pprof servers bind their addresses in
-  `PreRun`, not in `Run`.** An address that is taken now fails the start before any
-  process runs, and before the telemetry providers are made global. The error
-  names the address as before, and `Shutdown` releases an address that was bound
-  and never served.
+  `PreRun`, before they serve, not in `Run`, and the gateway registers its
+  handlers there too.** An address that is taken, or a registrar that fails, now
+  fails the start before any process runs, and before the telemetry providers are
+  made global. The error names the address as before, and `Shutdown` releases an
+  address that was bound and never served. Calling the gRPC server's `Run` before
+  its `PreRun` is an error (`Run before PreRun`).
+- A drain of the gateway, metrics or pprof server that ran out of time, when
+  closing the connections then worked, is returned as that one error, not as a
+  join of it with nil.
 - **A process whose `Run` returns an error after the server stopped it now fails
   `Run`, unless the error is `context.Canceled`, `http.ErrServerClosed` or
   `grpc.ErrServerStopped`.** Those are what a worker returning `ctx.Err()`, an
@@ -136,7 +145,9 @@ defaults behave differently.
   ignored, `net.ErrClosed` for one, and so is an error joined to one of those: it
   carries more than the stop (`errors.Join(ctx.Err(), flushErr)`), and the rest is
   not dropped with it. Only a chain of single wrappers, `fmt.Errorf` with one
-  `%w`, that ends in one of them counts as a stop. A neighbor that ends with `context.Canceled`
+  `%w`, that ends in one of them counts as a stop. A status error with
+  `codes.Canceled`, what a client call returns when its context ends, counts as
+  one too, under the same rule. A neighbor that ends with `context.Canceled`
   because another process failed is not added to that failure.
 - **`Run` returns an error when a process is still running after it was stopped.**
   After stopping every process it waits up to `CLOSE_TIMEOUT` (one second after a
@@ -163,14 +174,17 @@ defaults behave differently.
   after two more seconds (the gRPC server needs one of them for its forced
   stop); `Run` then waits up to one more `CLOSE_TIMEOUT` for the processes' `Run`
   functions to return, or one second after a gRPC stop that did not complete.
-- **The interceptor chain is: outer recovery and request logging, telemetry (spans
+- **The interceptor chain is: outer recovery, request logging, telemetry (spans
   and metrics), a recovery, your interceptors, inner recovery, the handler.**
   Telemetry used to sit after your interceptors, so a call one of them rejected,
   an authentication interceptor's `Unauthenticated`, got no span and no metric;
   now it does, and so does a call in which one of them panics: the recovery below
   telemetry makes it `codes.Internal` there, so it has its metric, its span with an
   error status and its completion log line. A panic is counted and logged once,
-  where it is first recovered. Accepted limits: interceptors you pass as
+  where it is first recovered. The outer recovery wraps the request
+  logging too, and a call whose returned error panics when its code is read (a
+  typed nil receiver in its `GRPCStatus` or `Error` method) is answered with
+  `codes.Internal` instead of ending the process. Accepted limits: interceptors you pass as
   `grpc.ChainUnaryInterceptor` or `grpc.ChainStreamInterceptor` server options
   (`WithGRPCServerOptions`) run ahead of telemetry, and so are not measured; use
   `WithGRPCUnaryInterceptors` and `WithGRPCStreamInterceptors` for authentication.
