@@ -348,3 +348,38 @@ func TestServer_RequestLoggingSurvivesAnErrorThatPanicsWhenRead(t *testing.T) {
 	assert.Equal(t, 1, countLines(logs.String(), `msg=rpc`, "method="+unaryMethod, "code=Internal"))
 	require.NoError(t, r.stop(t))
 }
+
+// With request logging and telemetry off, as they are by default, the error of a
+// handler is read by gRPC alone, after the whole chain, and a typed nil error
+// whose GRPCStatus panics used to end the process. The recovery reads it first.
+func TestServer_ErrorThatPanicsWhenReadIsAnsweredWithInternal(t *testing.T) {
+	logs := &logBuffer{}
+	r := start(t, WithLogger(logs.logger()), WithServices(calls{noPoison}))
+	conn := dial(t, r.grpcAddress)
+
+	assertRecovered(t, callUnary(t, conn))
+	assertRecovered(t, callStream(t, conn))
+
+	_, metrics := get(t, r.metricsURL+"/metrics")
+	assert.Contains(t, metrics, `netgex_grpc_panics_total{method="`+unaryMethod+`"} 1`)
+	assert.Contains(t, metrics, `netgex_grpc_panics_total{method="`+streamMethod+`"} 1`)
+	require.NoError(t, r.stop(t))
+}
+
+// The same for an interceptor of the application, which sits below the middle
+// recovery, and for one passed as a server option, which only the outer one covers.
+func TestServer_InterceptorsErrorsThatPanicWhenReadAreAnsweredWithInternal(t *testing.T) {
+	poison := func(context.Context, any, *grpc.UnaryServerInfo, grpc.UnaryHandler) (any, error) { return nil, noPoison() }
+	ok := calls{func() error { return nil }}
+
+	for name, option := range map[string]Option{
+		"interceptor list": WithGRPCUnaryInterceptors(poison),
+		"server option":    WithGRPCServerOptions(grpc.ChainUnaryInterceptor(poison)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := start(t, WithServices(ok), WithGRPCUnaryInterceptors(), option)
+			assertRecovered(t, callUnary(t, dial(t, r.grpcAddress)))
+			require.NoError(t, r.stop(t))
+		})
+	}
+}

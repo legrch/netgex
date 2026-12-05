@@ -54,7 +54,10 @@ func (r *Recovery) Expect(services map[string]grpc.ServiceInfo) {
 // Unary returns the interceptor for unary calls.
 func (r *Recovery) Unary() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (resp any, err error) {
-		guard(func() { resp, err = next(ctx, req) }, func(p any, stack []byte) {
+		guard(func() {
+			resp, err = next(ctx, req)
+			readable(err)
+		}, func(p any, stack []byte) {
 			resp, err = nil, r.recovered(ctx, info.FullMethod, p, stack)
 		})
 		return resp, err
@@ -64,10 +67,25 @@ func (r *Recovery) Unary() grpc.UnaryServerInterceptor {
 // Stream returns the interceptor for streaming calls.
 func (r *Recovery) Stream() grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) (err error) {
-		guard(func() { err = next(srv, ss) }, func(p any, stack []byte) {
+		guard(func() {
+			err = next(srv, ss)
+			readable(err)
+		}, func(p any, stack []byte) {
 			err = r.recovered(ss.Context(), info.FullMethod, p, stack)
 		})
 		return err
+	}
+}
+
+// readable reads err the way gRPC will when it answers with it, and the way the
+// interceptors around this one do: its Error and GRPCStatus methods are code of
+// the application, and a typed nil receiver makes them panic. Done inside the
+// guarded call, a panic in them is a panic of the call, recovered, counted and
+// answered with codes.Internal here, below everything that would read the error
+// again, and not at the end of the chain, where gRPC would end the process.
+func readable(err error) {
+	if err != nil {
+		_, _ = status.FromError(err)
 	}
 }
 
