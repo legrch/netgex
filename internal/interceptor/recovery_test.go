@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"os"
+	"os/exec"
 	"strconv"
 	"testing"
 
@@ -86,3 +88,52 @@ func TestRecovery_CardinalityStaysBounded(t *testing.T) {
 type stubStream struct{ grpc.ServerStream }
 
 func (stubStream) Context() context.Context { return context.Background() }
+
+const panicNilChild = "NETGEX_PANICNIL_CHILD"
+
+// A panic is recovered whatever its value: under GODEBUG=panicnil=1, panic(nil)
+// makes recover return nil, and a check of that value would let the call go on
+// as if it had returned.
+func TestRecovery_PanicNil(t *testing.T) {
+	var seen []any
+	registry := prometheus.NewRegistry()
+	recovery := NewRecovery(slog.New(slog.NewTextHandler(io.Discard, nil)), registry,
+		func(_ context.Context, _ string, p any) {
+			seen = append(seen, p)
+			panic("the panic handler fails too") // and it is not a panic(nil) either
+		})
+	recovery.Expect(map[string]grpc.ServiceInfo{"netgex.test.Calls": {Methods: []grpc.MethodInfo{{Name: "Unary"}}}})
+
+	if os.Getenv(panicNilChild) != "" {
+		var got any = "not nil"
+		func() {
+			defer func() { got = recover() }()
+			panic(nil)
+		}()
+		require.Nil(t, got, "this process does not have GODEBUG=panicnil=1")
+	}
+
+	resp, err := recovery.Unary()(context.Background(), nil, &grpc.UnaryServerInfo{FullMethod: served},
+		func(context.Context, any) (any, error) { panic(nil) })
+	assert.Nil(t, resp)
+	assert.Equal(t, codes.Internal, status.Code(err), "a unary call that panicked with nil was not recovered")
+
+	err = recovery.Stream()(nil, stubStream{}, &grpc.StreamServerInfo{FullMethod: served},
+		func(any, grpc.ServerStream) error { panic(nil) })
+	assert.Equal(t, codes.Internal, status.Code(err), "a stream that panicked with nil was not recovered")
+
+	assert.Len(t, seen, 2, "the panic handler was not told")
+	assert.Equal(t, map[string]float64{served: 2, "unknown": 0}, panicCounts(t, registry))
+}
+
+// The same, in a process that has the setting; it has to be there from start-up.
+func TestRecovery_PanicNilWithTheOldSemantics(t *testing.T) {
+	if os.Getenv(panicNilChild) != "" {
+		t.Skip("this is the child process")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRecovery_PanicNil$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "GODEBUG=panicnil=1", panicNilChild+"=1")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	assert.Contains(t, string(out), "PASS")
+}

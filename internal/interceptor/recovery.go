@@ -54,24 +54,33 @@ func (r *Recovery) Expect(services map[string]grpc.ServiceInfo) {
 // Unary returns the interceptor for unary calls.
 func (r *Recovery) Unary() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (resp any, err error) {
+		// A panic is a call that did not return, not a recover() that returned
+		// something: panic(nil) makes recover() return nil under
+		// GODEBUG=panicnil=1
+		completed := false
 		defer func() {
-			if p := recover(); p != nil {
-				resp, err = nil, r.recovered(ctx, info.FullMethod, p)
+			if !completed {
+				resp, err = nil, r.recovered(ctx, info.FullMethod, recover())
 			}
 		}()
-		return next(ctx, req)
+		resp, err = next(ctx, req)
+		completed = true
+		return resp, err
 	}
 }
 
 // Stream returns the interceptor for streaming calls.
 func (r *Recovery) Stream() grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) (err error) {
+		completed := false
 		defer func() {
-			if p := recover(); p != nil {
-				err = r.recovered(ss.Context(), info.FullMethod, p)
+			if !completed {
+				err = r.recovered(ss.Context(), info.FullMethod, recover())
 			}
 		}()
-		return next(srv, ss)
+		err = next(srv, ss)
+		completed = true
+		return err
 	}
 }
 
@@ -100,14 +109,17 @@ func (r *Recovery) recovered(ctx context.Context, method string, p any) error {
 // for the handler to capture. A panic of the handler itself is logged, with its
 // own value rather than the one it was told about, and dropped.
 func (r *Recovery) notify(ctx context.Context, method string, p any) {
+	completed := false
 	defer func() {
-		if failure := recover(); failure != nil {
+		if !completed {
+			failure := recover()
 			writeSafely(func() {
 				r.logger.WarnContext(ctx, "the panic handler panicked", "method", method, "panic", fmt.Sprint(failure))
 			})
 		}
 	}()
 	r.onPanic(ctx, method, p)
+	completed = true
 }
 
 // writeSafely runs a log call on the goroutine of a call, where a panic in the
