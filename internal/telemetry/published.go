@@ -57,9 +57,9 @@ type delegate[T any] struct {
 }
 
 // installation is the writing of a process-wide object into the OpenTelemetry
-// globals: whoever claims it writes, whoever finds it claimed waits for done. It is
-// made once, and tried once: a write that does not return is marked failed, and is
-// not repeated.
+// globals: whoever claims it publishes its delegate and writes, whoever finds it
+// claimed waits for done, and publishes its delegate after that. It is made once, and
+// tried once: a write that does not return is marked failed, and is not repeated.
 type installation struct {
 	claimed atomic.Bool
 	failed  atomic.Bool
@@ -108,28 +108,55 @@ func (s *slot[T]) publish(value T) (retire func()) {
 	}
 }
 
+// installResult is what became of a server's part in installing one object.
+type installResult uint8
+
+const (
+	// installed: the delegate of the server is published, and the object is in the
+	// globals
+	installed installResult = iota
+	// installFailed: the write did not return, once, and is not repeated; the
+	// delegate of the server is not published, so the server runs with its own
+	// providers and no global
+	installFailed
+	// installAbandoned: ctx ended before the server could take part
+	installAbandoned
+)
+
 // ensureInstalled writes the object into the OpenTelemetry globals with set, once per
-// process: the first caller writes, outside every lock of netgex, and any other waits
-// until it has. A caller whose ctx has ended does not claim the write, and does not
-// wait for it: it reports false, also when the wait ended with ctx. The write is
-// tried once. A set that does not return, which the error handler of the application
-// cannot cause (see guardErrorHandler), leaves the object marked as failed: the
-// servers that follow find it done, and run with their own providers only.
-func (s *slot[T]) ensureInstalled(ctx context.Context, set func()) bool {
+// process, and has publish make the delegate of the server current. The first caller
+// publishes, then writes, outside every lock of netgex: what OpenTelemetry handed
+// over when it binds, the instruments taken before any provider was set, is created
+// with the delegate that is current then, which must be the one that writes. Any other
+// caller waits until the write is done, and publishes after it: one whose ctx ends
+// while it waits was never current, so it takes nothing that was buffered. A caller
+// whose ctx has ended does not claim the write, and does not wait for it. The write is
+// tried once. A set that does not return leaves the object marked as failed: the
+// servers that follow find it done, publish nothing for it, and run with their own
+// providers only.
+func (s *slot[T]) ensureInstalled(ctx context.Context, publish, set func()) installResult {
 	if ctx.Err() != nil {
-		return false
+		return installAbandoned
 	}
 	inst := s.install.Load()
 	if inst.claimed.CompareAndSwap(false, true) {
+		publish()
 		s.write(inst, set)
-		return true
+		return installed
 	}
 	select {
 	case <-inst.done:
 	case <-ctx.Done():
-		return false
+		return installAbandoned
 	}
-	return ctx.Err() == nil
+	if ctx.Err() != nil {
+		return installAbandoned
+	}
+	if inst.failed.Load() {
+		return installFailed
+	}
+	publish()
+	return installed
 }
 
 func (*slot[T]) write(inst *installation, set func()) {
@@ -140,8 +167,6 @@ func (*slot[T]) write(inst *installation, set func()) {
 		}
 		close(inst.done)
 	}()
-	release := guardErrorHandler()
-	defer release()
 	set()
 	returned = true
 }
@@ -178,24 +203,22 @@ const (
 	kindPropagator
 )
 
-// install puts the objects of kinds, which a server has published, into the
-// OpenTelemetry globals, each at most once per process. It must be called with no
-// lock held. The first server to need one writes it; another that needs it waits
-// until it is written, or ctx ends, and then reports false: a server whose workers
-// start must find the globals as they are going to stay. OpenTelemetry may be stuck
-// in its own handler for an error of the application, and that stays between it and
-// the servers that wait for it: no lock of netgex is held meanwhile.
-func (g *processGlobals) install(ctx context.Context, kinds kind) bool {
-	if kinds&kindTracer != 0 && !g.tracer.ensureInstalled(ctx, func() { setTracerProvider(g.tracer) }) {
-		return false
+// install takes a server's part in putting the object of one kind into the
+// OpenTelemetry globals, at most once per process, and has publish make the server's
+// delegate current at the right moment (see ensureInstalled). It must be called with
+// no lock held. The first server to need an object writes it; another that needs it
+// waits until it is written, or ctx ends. OpenTelemetry may be stuck in its own
+// handler for an error of the application, and that stays between it and the servers
+// that wait for it: no lock of netgex is held meanwhile.
+func (g *processGlobals) install(ctx context.Context, k kind, publish func()) installResult {
+	switch k {
+	case kindTracer:
+		return g.tracer.ensureInstalled(ctx, publish, func() { setTracerProvider(g.tracer) })
+	case kindMeter:
+		return g.meter.ensureInstalled(ctx, publish, func() { setMeterProvider(g.meter) })
+	default:
+		return g.propagator.ensureInstalled(ctx, publish, func() { setTextMapPropagator(g.propagator) })
 	}
-	if kinds&kindMeter != 0 && !g.meter.ensureInstalled(ctx, func() { setMeterProvider(g.meter) }) {
-		return false
-	}
-	if kinds&kindPropagator != 0 && !g.propagator.ensureInstalled(ctx, func() { setTextMapPropagator(g.propagator) }) {
-		return false
-	}
-	return true
 }
 
 // processTracerProvider is the tracer provider of the process.

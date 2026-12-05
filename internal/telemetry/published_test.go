@@ -406,16 +406,17 @@ func TestService_PropagatorTakenBeforePublishIsSilentAfterShutdown(t *testing.T)
 // A start that is abandoned in the middle of its publication publishes no more,
 // and retires what it has published: the context ends while a change is under way.
 func TestService_PublishAbandonedInTheMiddleRetiresWhatItPublished(t *testing.T) {
+	setGlobals(t)
 	s := quietService()
 	var retired, later atomic.Bool
 	blocking, release := make(chan struct{}), make(chan struct{})
-	s.afterPreRun(0, func() func() { return func() { retired.Store(true) } })
-	s.afterPreRun(0, func() func() {
+	s.afterPreRun(kindPropagator, func() func() { return func() { retired.Store(true) } })
+	s.afterPreRun(kindPropagator, func() func() {
 		close(blocking)
 		<-release
 		return func() { retired.Store(true) }
 	})
-	s.afterPreRun(0, func() func() { later.Store(true); return func() {} })
+	s.afterPreRun(kindPropagator, func() func() { later.Store(true); return func() {} })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -694,7 +695,8 @@ func TestService_PublishedProvidersForwardForceFlush(t *testing.T) {
 	setGlobals(t)
 	tracer, meter := &flushing{}, &flushingMeter{}
 	retireTracer, retireMeter := publishTracerProvider(tracer), publishMeterProvider(meter)
-	require.True(t, process.install(context.Background(), kindTracer|kindMeter))
+	require.Equal(t, installed, process.install(context.Background(), kindTracer, func() {}))
+	require.Equal(t, installed, process.install(context.Background(), kindMeter, func() {}))
 
 	flusher, ok := otel.GetTracerProvider().(interface{ ForceFlush(context.Context) error })
 	require.True(t, ok, "the global tracer provider cannot be flushed")
@@ -745,7 +747,7 @@ func TestService_StuckDefaultLoggerDoesNotBlockAnotherServersPublication(t *test
 	time.Sleep(200 * time.Millisecond) // it is in SetDefault by now
 
 	other, published := quietService(), new(atomic.Bool)
-	other.afterPreRun(0, func() func() { published.Store(true); return func() {} })
+	other.afterPreRun(kindPropagator, func() func() { published.Store(true); return func() {} })
 	otherDone := make(chan struct{})
 	go func() { defer close(otherDone); other.Publish(context.Background()) }()
 
@@ -801,7 +803,7 @@ func TestService_ReentrantErrorHandlerDeadlocksOnlyOpenTelemetry(t *testing.T) {
 	}
 
 	other, published := quietService(), new(atomic.Bool)
-	other.afterPreRun(0, func() func() { published.Store(true); return func() {} })
+	other.afterPreRun(kindPropagator, func() func() { published.Store(true); return func() {} })
 	otherDone := make(chan struct{})
 	go func() { defer close(otherDone); other.Publish(context.Background()) }()
 	select {

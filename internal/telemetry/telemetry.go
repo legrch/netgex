@@ -146,11 +146,14 @@ func (s *Service) PreRun(ctx context.Context) (err error) {
 // port that is taken, would otherwise leave the globals, which the SDK binds the
 // first time they are set, pointing at providers that are about to be stopped.
 //
-// It runs with the lock of the publications of the process held, and looks at ctx
-// between one change and the next: a start that is abandoned in the middle retires
-// what it has published and publishes no more. A change that is under way is not
-// interrupted, so the Shutdown that follows an abandoned start still has something
-// to retire.
+// Each kind of object is published on its own, under the lock of the publications
+// of the process, and looks at ctx before it publishes: a start that is abandoned in
+// the middle retires what it has published and publishes no more. A change that is
+// under way is not interrupted, so the Shutdown that follows an abandoned start still
+// has something to retire. The first server of the process publishes a kind and then
+// writes it into the OpenTelemetry globals; any other waits for that write and then
+// publishes (see ensureInstalled), so one that is abandoned while it waits was never
+// current. A kind whose write failed is not published by the servers that follow.
 //
 // The changes are the delegates of the process-wide providers, which call nothing.
 // The setters of the globals, slog.SetDefault and the OpenTelemetry ones, run after
@@ -162,14 +165,16 @@ func (s *Service) PreRun(ctx context.Context) (err error) {
 func (s *Service) Publish(ctx context.Context) {
 	abandoned := func() bool { return ctx.Err() != nil }
 
-	kinds := s.publishChanges(abandoned)
-	if abandoned() {
-		return
+	for _, k := range []kind{kindTracer, kindMeter, kindPropagator} {
+		if !s.has(k) {
+			continue
+		}
+		if process.install(ctx, k, func() { s.publishKind(k, abandoned) }) == installAbandoned {
+			s.unpublish()
+			return
+		}
 	}
-	// Only what this server published is installed, and it is installed when this
-	// returns, by this server or by the one that was first: a worker that starts next
-	// takes its tracers and instruments from globals that stay as they are
-	if !process.install(ctx, kinds) || abandoned() {
+	if abandoned() {
 		s.unpublish()
 		return
 	}
@@ -179,29 +184,37 @@ func (s *Service) Publish(ctx context.Context) {
 	}
 }
 
-// publishChanges is Publish while it holds the locks. It returns the kinds of
-// objects the server published.
-func (s *Service) publishChanges(abandoned func() bool) (published kind) {
+// has reports whether the server has something of kind k to publish.
+func (s *Service) has(k kind) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.publish {
+		if c.kinds == k {
+			return true
+		}
+	}
+	return false
+}
+
+// publishKind publishes the changes of kind k while it holds the locks, unless ctx
+// has ended: it is checked again here, with the lock held, as it may have been
+// waited for.
+func (s *Service) publishKind(k kind, abandoned func() bool) {
 	globalsMu.Lock()
 	defer globalsMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Checked again here, with the lock held: it may have been waited for
-	for _, change := range s.publish {
-		if abandoned() {
-			break
+	rest := s.publish[:0]
+	for _, c := range s.publish {
+		switch {
+		case c.kinds != k:
+			rest = append(rest, c)
+		case !abandoned():
+			s.retire = append(s.retire, c.set())
 		}
-		s.retire = append(s.retire, change.set())
-		published |= change.kinds
 	}
-	s.publish = nil
-
-	if abandoned() {
-		s.retireLocked()
-		return 0
-	}
-	return published
+	s.publish = rest
 }
 
 // unpublish retires what Publish made, newest first: the providers it set hand out

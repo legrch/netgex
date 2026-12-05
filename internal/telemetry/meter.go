@@ -3,8 +3,8 @@ package telemetry
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 )
@@ -29,15 +29,29 @@ type processMeter struct {
 type created struct {
 	delegate *delegate[metric.MeterProvider]
 	meter    metric.Meter
-	scope    string
+	scope    scopeKey
 	noop     bool
+}
+
+// scopeKey is the whole instrumentation scope of a meter: two meters of one name but
+// another version, schema URL or attributes are different meters, and their
+// instruments cannot be observed by one callback.
+type scopeKey struct {
+	name, version, schemaURL string
+	attributes               attribute.Distinct
+}
+
+func (m *processMeter) scope() scopeKey {
+	cfg := metric.NewMeterConfig(m.opts...)
+	attrs := cfg.InstrumentationAttributes()
+	return scopeKey{m.name, cfg.InstrumentationVersion(), cfg.SchemaURL(), attrs.Equivalent()}
 }
 
 // resolve is the meter of the delegate that is current.
 func (m *processMeter) resolve() (metric.Meter, created) {
 	d := m.provider.current.Load()
 	meter := d.value.Meter(m.name, m.opts...)
-	return meter, created{delegate: d, meter: meter, scope: m.name, noop: d == m.provider.noop}
+	return meter, created{delegate: d, meter: meter, scope: m.scope(), noop: d == m.provider.noop}
 }
 
 func (m *processMeter) current() metric.Meter {
@@ -264,7 +278,3 @@ func (u unwrappingObserver) ObserveInt64(instrument metric.Int64Observable, valu
 	}
 	u.observer.ObserveInt64(instrument, value, opts...)
 }
-
-// swallowed counts the panics, and the exits, of the error handler of the
-// application that guardErrorHandler dropped.
-var swallowed atomic.Int64

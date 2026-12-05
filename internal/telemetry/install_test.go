@@ -2,13 +2,13 @@ package telemetry
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -154,7 +155,52 @@ func TestService_FailedInstallationIsNotRepeated(t *testing.T) {
 		t.Fatal("a server waits for an installation that failed")
 	}
 	assert.EqualValues(t, 1, attempts.Load(), "a setter that failed was tried again")
+	assert.Same(t, process.meter.noop, process.meter.current.Load(),
+		"a server that found the installation failed left its meter provider published in the slot")
+	second.mu.Lock()
+	assert.Len(t, second.retire, 1, "only the tracer provider, whose installation worked, is published")
+	second.mu.Unlock()
 	require.NoError(t, second.Shutdown(context.Background()))
+}
+
+// The server that is installing is the one that is current while OpenTelemetry hands
+// over what was taken before any provider was set, and a server that waits for it
+// and is abandoned was never current, so it takes none of it.
+func TestService_AbandonedWaiterIsNeverCurrentWhileTheHandoverRuns(t *testing.T) {
+	setGlobals(t)
+	original := setMeterProvider
+	t.Cleanup(func() { setMeterProvider = original })
+	in, out := make(chan struct{}), make(chan struct{})
+	var currentAtHandover atomic.Pointer[delegate[metric.MeterProvider]]
+	setMeterProvider = func(mp metric.MeterProvider) {
+		close(in)
+		<-out
+		currentAtHandover.Store(process.meter.current.Load()) // what the handover would create instruments with
+		original(mp)
+	}
+
+	installerProvider := sdkmetric.NewMeterProvider()
+	installer := publisher(tracenoop.NewTracerProvider(), installerProvider)
+	installerDone := make(chan struct{})
+	go func() { defer close(installerDone); installer.Publish(context.Background()) }()
+	<-in
+
+	ctx, cancel := context.WithCancel(context.Background())
+	waiter := publisher(tracenoop.NewTracerProvider(), sdkmetric.NewMeterProvider())
+	waiterDone := make(chan struct{})
+	go func() { defer close(waiterDone); waiter.Publish(ctx) }()
+	time.Sleep(100 * time.Millisecond) // it waits
+	assert.Same(t, metric.MeterProvider(installerProvider), process.meter.current.Load().value,
+		"a server that waits for the installation is current before it is over")
+	cancel()
+	<-waiterDone
+	close(out)
+	<-installerDone
+
+	assert.Same(t, metric.MeterProvider(installerProvider), currentAtHandover.Load().value,
+		"the handover ran with the provider of a server that was not the installer")
+	require.NoError(t, installer.Shutdown(context.Background()))
+	require.NoError(t, waiter.Shutdown(context.Background()))
 }
 
 // A server whose context has ended claims no installation and waits for none, also
@@ -166,8 +212,10 @@ func TestSlot_NoNewWorkAfterCancellation(t *testing.T) {
 	t.Run("before claiming", func(t *testing.T) {
 		s := newSlot[trace.TracerProvider](tracenoop.NewTracerProvider())
 		var called atomic.Bool
-		assert.False(t, s.ensureInstalled(canceled, func() { called.Store(true) }))
+		var published atomic.Bool
+		assert.Equal(t, installAbandoned, s.ensureInstalled(canceled, func() { published.Store(true) }, func() { called.Store(true) }))
 		assert.False(t, called.Load(), "a setter was called for a server that has gone")
+		assert.False(t, published.Load(), "a delegate was published for a server that has gone")
 		assert.False(t, s.install.Load().claimed.Load(), "an installation was claimed for a server that has gone")
 	})
 
@@ -179,14 +227,16 @@ func TestSlot_NoNewWorkAfterCancellation(t *testing.T) {
 		inst := s.install.Load()
 		inst.claimed.Store(true)
 		ctx := &silentlyEnding{}
-		result := make(chan bool, 1)
-		go func() { result <- s.ensureInstalled(ctx, func() {}) }()
+		result := make(chan installResult, 1)
+		var published atomic.Bool
+		go func() { result <- s.ensureInstalled(ctx, func() { published.Store(true) }, func() {}) }()
 		time.Sleep(50 * time.Millisecond) // it waits
 		ctx.end()
 		close(inst.done)
 		select {
 		case went := <-result:
-			assert.False(t, went, "a server whose context ended while it waited went on")
+			assert.Equal(t, installAbandoned, went, "a server whose context ended while it waited went on")
+			assert.False(t, published.Load(), "a server whose context ended while it waited published")
 		case <-time.After(5 * time.Second):
 			t.Fatal("the waiter did not wake")
 		}
@@ -368,21 +418,18 @@ const replayChild = "NETGEX_REPLAY_CHILD"
 
 // A package that takes meters, and instruments from them, before any provider is set
 // has them handed to the first provider that is: once, in the setter, and the
-// instruments the provider refuses go to the error handler of the application, which
-// may panic. OpenTelemetry does not repeat the handover, so a panic would leave the
-// rest of the instruments disconnected for good. While netgex writes a global the
-// handler is guarded, so the handover is finished, and the handler is put back.
-// It runs in a process of its own, because only the first provider ever set takes
-// the handover.
-func TestService_ErrorHandlerThatPanicsDoesNotEndTheHandover(t *testing.T) {
+// instruments the provider refuses go to the error handler of the application. The
+// handover goes through the wrappers of netgex and reaches the SDK for every one, two
+// meters with invalid instruments among them included. It runs in a process of its
+// own, because only the first provider ever set takes the handover.
+func TestService_InstrumentsTakenBeforeTheProviderIsSetAreHandedOver(t *testing.T) {
 	if os.Getenv(replayChild) == "" {
-		reexec(t, "TestService_ErrorHandlerThatPanicsDoesNotEndTheHandover", replayChild)
+		reexec(t, "TestService_InstrumentsTakenBeforeTheProviderIsSetAreHandedOver", replayChild)
 		return
 	}
 
 	var handled atomic.Int32
-	application := otel.ErrorHandlerFunc(func(error) { handled.Add(1); panic("error handler of the application") })
-	otel.SetErrorHandler(application)
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) { handled.Add(1) }))
 
 	// Two meters, each with invalid instruments and valid ones, which are in a map:
 	// the order the handover goes in is not the order they were made
@@ -409,7 +456,7 @@ func TestService_ErrorHandlerThatPanicsDoesNotEndTheHandover(t *testing.T) {
 
 	reader := sdkmetric.NewManualReader()
 	s := publisher(tracenoop.NewTracerProvider(), sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
-	require.NotPanics(t, func() { s.Publish(context.Background()) })
+	s.Publish(context.Background())
 	gauge, ok := gaugeOf(t, reader, "observed_before_gauge")
 	assert.True(t, ok, "the observable instrument taken before the provider was set reports nothing")
 	assert.EqualValues(t, 5, gauge)
@@ -426,11 +473,7 @@ func TestService_ErrorHandlerThatPanicsDoesNotEndTheHandover(t *testing.T) {
 		}
 	}
 	assert.Len(t, names, len(valid)+1, "instruments taken before the provider was set were left disconnected: %v", names)
-	assert.Positive(t, swallowed.Load(), "the handler of the application was not called, which this test needs")
-	assert.EqualValues(t, swallowed.Load(), handled.Load())
-
-	// The application's handler is back: it panics for the application, as before
-	assert.Panics(t, func() { otel.Handle(errors.New("after")) }, "the handler of the application was not put back")
+	assert.Positive(t, handled.Load(), "the handler of the application was not called, which this test needs")
 }
 
 // reexec runs the test in a process of its own, and checks it passed there.
@@ -443,28 +486,6 @@ func reexec(t *testing.T, name, env string) {
 	assert.Contains(t, string(out), "--- PASS: "+name+" ", "the child did not run the test")
 }
 
-// A handler that ends its goroutine does not end that of OpenTelemetry's setter, and a
-// handler that is replaced by the application while netgex writes stays replaced.
-func TestGuardErrorHandler(t *testing.T) {
-	original := otel.GetErrorHandler()
-	t.Cleanup(func() { otel.SetErrorHandler(original) })
-
-	var seen atomic.Int32
-	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) { seen.Add(1); runtime.Goexit() }))
-	before := swallowed.Load()
-	release := guardErrorHandler()
-	otel.Handle(errors.New("during the write")) // returns: the exit was the handler's goroutine's
-	assert.EqualValues(t, 1, seen.Load())
-	assert.EqualValues(t, before+1, swallowed.Load())
-
-	replacement := otel.ErrorHandlerFunc(func(error) {})
-	otel.SetErrorHandler(replacement)
-	release()
-	otel.Handle(errors.New("after")) // the replacement, not the one of before the guard, which would exit
-	assert.EqualValues(t, 1, seen.Load(), "the guard put back a handler the application had replaced")
-}
-
-// observeAs registers a callback that observes value on gauge.
 func observeAs(meter metric.Meter, gauge metric.Int64ObservableGauge, value int64) (metric.Registration, error) {
 	return meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
 		o.ObserveInt64(gauge, value)
@@ -549,6 +570,62 @@ func TestProcessMeter_CallbackOverInstrumentsOfDifferentDelegatesIsAnError(t *te
 	require.NoError(t, reg.Unregister())
 	require.NoError(t, b.Shutdown(context.Background()))
 	require.NoError(t, a.Shutdown(context.Background()))
+}
+
+// One callback cannot observe instruments of meters that differ in more than the name:
+// the version, the schema URL and the attributes are part of the scope. It is
+// rejected before anything is registered.
+func TestProcessMeter_CallbackOverInstrumentsOfDifferentScopesIsRejected(t *testing.T) {
+	setGlobals(t)
+	reader := sdkmetric.NewManualReader()
+	s := publisher(tracenoop.NewTracerProvider(), sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+	s.Publish(context.Background())
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+
+	v1 := process.meter.Meter("scoped", metric.WithInstrumentationVersion("1"))
+	for name, other := range map[string]metric.Meter{
+		"version":    process.meter.Meter("scoped", metric.WithInstrumentationVersion("2")),
+		"schema URL": process.meter.Meter("scoped", metric.WithInstrumentationVersion("1"), metric.WithSchemaURL("https://example.test/1")),
+		"attributes": process.meter.Meter("scoped", metric.WithInstrumentationVersion("1"),
+			metric.WithInstrumentationAttributes(attribute.String("k", "v"))),
+	} {
+		gauge1, err := v1.Int64ObservableGauge("gauge_" + strings.ReplaceAll(name, " ", "_") + "_1")
+		require.NoError(t, err)
+		gauge2, err := other.Int64ObservableGauge("gauge_" + strings.ReplaceAll(name, " ", "_") + "_2")
+		require.NoError(t, err)
+
+		var called atomic.Int32
+		reg, err := v1.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+			called.Add(1)
+			o.ObserveInt64(gauge1, 1)
+			o.ObserveInt64(gauge2, 1)
+			return nil
+		}, gauge1, gauge2)
+		require.Error(t, err, name)
+		require.NotNil(t, reg, name)
+
+		// The SDK registers what it accepts of a callback and reports the rest: a
+		// callback that was rejected must be one it was never given
+		var rm metricdata.ResourceMetrics
+		require.NoError(t, reader.Collect(context.Background(), &rm))
+		assert.Zero(t, called.Load(), "%s: a callback that was rejected is installed", name)
+		require.NoError(t, reg.Unregister(), name)
+	}
+
+	// The same scope, listed twice over, is one scope
+	same, err := process.meter.Meter("scoped", metric.WithInstrumentationVersion("1")).Int64ObservableGauge("gauge_same")
+	require.NoError(t, err)
+	var called atomic.Int32
+	reg, err := v1.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+		called.Add(1)
+		o.ObserveInt64(same, 1)
+		return nil
+	}, same)
+	require.NoError(t, err)
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+	assert.EqualValues(t, 1, called.Load())
+	require.NoError(t, reg.Unregister())
 }
 
 // fakeMeterProvider is a meter provider that is large enough to be tracked by the

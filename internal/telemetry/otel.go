@@ -109,16 +109,12 @@ func (s *Service) setupOTELTracing(
 	s.traces = tp
 
 	// Made global by PreRun once everything has succeeded
-	s.afterPreRun(kindTracer|kindPropagator, func() func() {
-		retireTracer := publishTracerProvider(tp)
-		retirePropagator := publishPropagator(propagation.NewCompositeTextMapPropagator(
+	s.afterPreRun(kindTracer, func() func() { return publishTracerProvider(tp) })
+	s.afterPreRun(kindPropagator, func() func() {
+		return publishPropagator(propagation.NewCompositeTextMapPropagator(
 			propagation.TraceContext{},
 			propagation.Baggage{},
 		))
-		return func() {
-			retirePropagator()
-			retireTracer()
-		}
 	})
 
 	s.logger.Info("OTLP tracing initialized",
