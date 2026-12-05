@@ -257,3 +257,22 @@ srv := server.New(
     server.WithProfilingBackend("pyroscope", "http://pyroscope:4040"),
 )
 ``` 
+## The `global` logging backend and package `log`
+
+With `LOGGING_BACKEND=global` the server makes its logger the default one with
+`slog.SetDefault` once it has started. `slog.SetDefault` also redirects package
+`log` into that logger, unless the logger's handler is slog's own default handler.
+The server publishes the handler of your logger, with the service attributes, and
+not the guarded wrapper it uses for its own lines.
+
+There is a trap in slog itself: a handler that writes **through package `log`**
+(for example one that calls `log.Print`, or the handler of a process that never
+configured one, while `log`'s output is redirected into the default logger)
+deadlocks inside slog once it is the default: `log.Print` holds the lock of package
+`log` while it calls the redirected output, which calls the handler, which calls
+`log.Print` again. Do not use the `global` backend with such a handler; give the
+server a handler that writes to a file or a descriptor of its own.
+
+The server calls `slog.SetDefault` with no lock of its own held, so one server
+stuck there does not stop another server in the same process from publishing its
+providers.

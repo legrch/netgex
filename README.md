@@ -298,10 +298,16 @@ telemetry, recovery, your interceptors, recovery again next to the handler, the
 handler. Telemetry is ahead of your interceptors, so a call one of them rejects is
 still traced and counted, and so is one that panics: the recovery below telemetry
 turns that panic into `codes.Internal` there. A panic is counted and logged once,
-where it is first recovered. The recoveries before your interceptors look only at
-the error itself (its `GRPCStatus` and `Error` methods), never at its chain; the
-outer one reads the chain and answers the call, and so counts an error that
-panics when its chain is read, once, whether request logging is on or off.
+where it is first recovered. The recoveries before your interceptors only recover
+panics, and do not look at the error. The outer one reads the final error of the
+call once, with grpc-go's own `status.FromError` and, for an error that is not a
+status, `status.FromContextError`, and tells request logging and telemetry what it
+found, so the code on the wire, in the log and in the metrics are one. An error
+that panics when it is read is answered `codes.Internal` and counted once, whether
+request logging is on or off. A chain that wraps itself is a bug of the
+application, for grpc-go as well; netgex guards only against panics. With
+`WithRecovery(false)` there is no outer recovery, and logging and telemetry each
+read the error once for themselves.
 
 The gateway registers its handlers (`RegisterHTTP` of each service) in `Run`,
 after the gRPC server has signaled that it serves (immediately before `Serve`), so

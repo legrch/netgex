@@ -185,7 +185,7 @@ defaults behave differently.
   and a handler that writes through `log`, as the one a process has before it sets
   its own, would then call itself and wait for a lock it holds. The guarded wrapper
   is for the server's own use; a handler of the application that panics, which it
-  guards against there, is said to have dropped a record once, on standard error.
+  guards against there, is dropped and counted, with nothing written about it.
 - **The gRPC, gateway, metrics and pprof servers bind their addresses in
   `PreRun`, before they serve, not in `Run`.** An address that is taken now fails
   the start before any process runs, and before the telemetry providers are made
@@ -278,42 +278,36 @@ defaults behave differently.
   now it does, and so does a call in which one of them panics: the recovery below
   telemetry makes it `codes.Internal` there, so it has its metric, its span with an
   error status and its completion log line. A panic is counted and logged once,
-  where it is first recovered: for an error that panics only when its chain is read,
-  that is the outer recovery, which the request log and the telemetry leave to it,
-  reporting the call as `Internal` and passing the error on as it is, with request
-  logging on and off alike, and the panic handler is called once. The outer recovery wraps the request
-  logging too, and a call whose returned error panics when its code is read (a
-  typed nil receiver in its `GRPCStatus` or `Error` method) is answered with
-  `codes.Internal` instead of ending the process. The recoveries before your
-  interceptors look at the error itself in one guarded step, its `GRPCStatus` and
-  `Error` methods, and never walk its chain: an error that wraps itself reaches
-  your interceptors as the handler returned it. The outer one, the last before
-  gRPC, reads the chain, as do the request log, the span and the metric, which
-  report an error that panics when read as `Internal`, and it answers with
-  the status error gRPC would have made of it (the code, message and details of a
-  status error; `Canceled` or `DeadlineExceeded` for a context error, also when
-  wrapped; `Unknown` for any other, and for a non-nil error that carries a status
-  with the code `OK`, which is answered `Unknown`, as it has failed), so gRPC
-  calls no method of the application's error when it answers, and a panic in
-  `Error`, `Is`, `As`, `Unwrap` or `GRPCStatus` is a recovered panic of the call.
-  The error it returns has the status precomputed, `GRPCStatus` returns it,
-  and wraps the original: a single `grpc.UnaryInterceptor` or
+  where it is first recovered. **The error of a call is read once, by the outer
+  recovery, which is the last before gRPC, and what it found is told to the request
+  log, the span and the metric, which do not read the error themselves:** the code
+  on the wire, in the log and in the metrics are one, also when an interceptor of
+  yours has changed the error on the way out, and a panic in reading it is counted
+  once, the panic handler is called once, with request logging and telemetry on or
+  off. The recoveries before your interceptors only recover panics: they do not
+  look at the error, so it reaches your interceptors as the handler returned it.
+  **netgex answers what grpc-go answers**: the status is made by grpc-go's own
+  `status.FromError`, and, for an error that is not a status,
+  `status.FromContextError`, the sequence the gRPC server follows, so which of
+  `GRPCStatus`, `Is`, `As` and `Unwrap` of your errors are called, and in what
+  order, is whatever grpc-go does, with no bound and no mapping of netgex's own. A
+  non-nil error that carries a status with the code `OK` is answered `Unknown`, as
+  it has failed. The one thing netgex adds is a guard against panics: an error whose
+  methods panic when it is read is answered `codes.Internal`, "internal error",
+  recovered, counted and logged, instead of ending the process. A chain that wraps
+  itself, as `Unwrap` returning its own receiver does, is a bug of the application:
+  it is guarded only against panics, and grpc-go does not end for it either. The
+  answer wraps the original error, with the status made once, so that gRPC meets
+  no method of your error when it answers, and a single `grpc.UnaryInterceptor` or
   `grpc.StreamInterceptor` server option, which stands outside the chain, and a
   stats handler, find the errors of your domain with `errors.Is` and `errors.As`.
-  This holds with request logging and telemetry off, which is the default. Your
-  interceptors and the other recoveries see the error the handler returned, not a
-  copy of it, so one that maps the errors of your domain to codes still finds them.
-  A panic that only the outer recovery catches (one in an interceptor passed as a
-  server option) gets the panic log line but no `rpc` completion line, as the
-  logging does not see that call. The chain of an error is
-  walked once, by netgex, not by gRPC's `errors.As` and `errors.Is`: the `Is` and
-  `As` methods of your errors are not asked, and a `Unwrap` that does not answer the
-  same twice is asked once. An error whose chain has more than 256 errors in all,
-  or has no end, is not walked further: the status it carries itself is used, and
-  `Unknown` otherwise. These bounds, and the `Internal` answer to an error that
-  panics when it is read, hold with recovery on, which is the default: with
-  `WithRecovery(false)` gRPC reads the error of a call itself, and an error that
-  wraps itself, or panics when it is read, is its problem again. Accepted limits: a single
+  This holds with request logging and telemetry off, which is the default. A panic
+  that only the outer recovery catches (one in an interceptor passed as a server
+  option) gets the panic log line but no `rpc` completion line, as the logging does
+  not see that call. With `WithRecovery(false)` there is no outer recovery:
+  request logging and telemetry then read the error each for itself, once, and gRPC
+  reads it again; an error that panics when read is then reported as `Internal` by
+  them, and ends the process in gRPC, as before. Accepted limits: a single
   `grpc.UnaryInterceptor` or `grpc.StreamInterceptor` server option stands outside
   the recovery, so a panic in it is not recovered; interceptors you pass as
   `grpc.ChainUnaryInterceptor` or `grpc.ChainStreamInterceptor` server options
@@ -348,19 +342,19 @@ defaults behave differently.
   `WithCallSpans(false)` or `GRPC_CALL_SPANS_DISABLED=true`.
 
 ### Fixed
-- **An error is answered as gRPC answers it.** The first error in the chain, in the
-  order `errors.As` takes it, with a `GRPCStatus` method gives the code and the
-  details, with the text of the whole error; a nil status there is Unknown and
-  context errors are looked for. Otherwise DeadlineExceeded when any error of the
-  chain is `context.DeadlineExceeded` or says it is by its `Is` method, as the error
-  of a net dial does, then Canceled in the same way, then Unknown. At most 256
-  errors of a chain, the nil ones a join keeps among them, are looked at. An error
-  that cannot be compared is not compared. The error is read once for each call, and
-  logging, telemetry and the recovery at the outer end use that one reading: the code
-  on the wire, in the log and in the metrics are the same, and a panic in the
-  reading is counted once.
-- The log handler's `panic(nil)` under `GODEBUG=panicnil=1` is a panic like any
-  other for the guarded logger: no method returns a nil handler.
+- **An error is answered as gRPC answers it, and read once per call.** See "The
+  interceptor chain" above. The log handler's `panic(nil)` under `GODEBUG=panicnil=1`
+  is a panic like any other for the guarded logger: no method returns a nil handler.
+  A record the guarded logger drops is counted and written nowhere: not to standard
+  error either, where a closed descriptor ends the process.
+- **A server stuck in `slog.SetDefault` does not block the others, and a start in
+  which a process has failed installs nothing.** With the `global` logging backend
+  `slog.SetDefault` is called after the lock of the process's publications is
+  released: it takes a lock of package `log`, which a log handler that writes
+  through package `log` holds for good (see `docs/telemetry.md`). A process that
+  fails sets a flag before it queues its error, and the publication looks at it with
+  the lock held, as it does at the context, so a failure that is queued while it
+  waits for the lock stops it.
 - The spans of a server's calls go to its own trace exporter. Before, they used
   the global provider, which a second server in the same process replaces. Spans
   your code starts with `otel.Tracer` still use the global provider, which is
