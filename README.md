@@ -342,12 +342,19 @@ OpenTelemetry, and no lock of netgex is held while it does: another server that
 needs that global waits for it until its context ends. The same hand-over
 of the instruments taken before any provider was set happens once: if the error
 handler, or a log handler behind it, panics or exits during it, the instruments
-still waiting stay disconnected, and the handler is the place to fix that. Another
-limit holds for all of netgex: it guards the panics of the application code it
-calls (log handlers, `Error`, `Unwrap` and `GRPCStatus` methods, processes), but
-`runtime.Goexit` cannot be intercepted in Go; a log handler, error method or process
-that calls it outside a goroutine of its own is unsupported, and resources may not
-be released, as with grpc-go and `net/http`. `LOG_LEVEL` is applied to the
+still waiting stay disconnected, and the handler is the place to fix that.
+
+What netgex guards: a panic in a log handler it calls (the record is dropped), in the
+`Error`, `Unwrap` or `GRPCStatus` method of an error it reads, and in `PreRun` (the
+processes prepared before it are stopped, the addresses released, and the panic goes
+on to the caller of `Run`). What it does not guard, and what ends the program as in
+1.2.0: a panic in `Process.Run` or `Process.Shutdown`, in a `RegisterHTTP` registrar
+(it runs inside the gateway's `Run`), or in the OpenTelemetry error handler on a
+goroutine of the SDK. Handlers must return: one that blocks for good holds up the step
+that called it, and netgex puts no time limit on a log call. `runtime.Goexit` cannot be
+intercepted in Go: a log handler, error method or process that ends a goroutine of
+netgex's with it is unsupported, and resources may not be released, as with grpc-go and
+`net/http`. `LOG_LEVEL` is applied to the
 default logger at the start of `Run`. Installing once has consequences: a provider
 the application set before the first server published is replaced for good, also
 when that start fails; the default logger stays set after a failed start; and a

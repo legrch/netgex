@@ -320,9 +320,19 @@ error with a registration that is safe to `Unregister`, and registers nothing.
 
 ### What netgex guards, and what it cannot
 
-netgex guards the panics of application code it calls: log handlers, the `Error`,
-`Unwrap` and `GRPCStatus` methods of errors, processes, and the error handler of
-OpenTelemetry outside the handover above. `runtime.Goexit` cannot be intercepted in
-Go, since no `recover` stops it. A log handler, an `Error`/`Unwrap`/`GRPCStatus`
-method or a process that calls it outside a goroutine of its own is unsupported, and
-resources may then not be released. This matches grpc-go and `net/http`.
+netgex guards a panic in a log handler it calls (the record is dropped), in the
+`Error`, `Unwrap` or `GRPCStatus` method of an error it reads, and in `PreRun` (the
+processes prepared before it are stopped, the addresses released, and the panic goes
+on to the caller of `Run`).
+
+It does not guard, and these end the program as in 1.2.0: a panic in `Process.Run` or
+`Process.Shutdown`, in a `RegisterHTTP` registrar (it runs inside the gateway's `Run`),
+or in the OpenTelemetry error handler on a goroutine of the SDK, an exporter or a
+reader. Recovering them would hide a crash; `net/http` and grpc-go do not.
+
+Handlers must return: a log handler or an `Error` method that blocks for good holds up
+the step that called it, and netgex puts no time limit on a log call. And
+`runtime.Goexit` cannot be intercepted in Go: a log handler, an
+`Error`/`Unwrap`/`GRPCStatus` method or a process that ends a goroutine of netgex's
+with it is unsupported, and resources may then not be released, as with grpc-go and
+`net/http`.

@@ -218,27 +218,41 @@ defaults behave differently.
   `BenchmarkProcessTracerStart`: 464 ns/op with the SDK tracer, 509 ns/op through
   the process-wide one, the same 528 B and 2 allocations).
 
-  **A stop stops first and logs after.** The gRPC, gateway, metrics and pprof servers
-  begin to stop, and release their addresses, before they write a line about it
-  (the graceful and the forced stop of gRPC, and the shutdown and close of the HTTP
-  servers); the telemetry service retires its delegates first; the server stops the
-  processes before it writes the error of a failed start, and builds the wrapping
-  error without asking the error of the application for its text (an `Error` that
-  panics or ends the goroutine is the caller's to meet, not a reason to keep a port
-  bound). The start lines go through the same guard, and a process whose `Run` ends
-  its goroutine with `runtime.Goexit` fails the server, as it has not returned. The
-  lines now say that a server "shut down" where they were written after the stop
-  (metrics, pprof, gateway).
+  **A stop stops first and logs after.** The gRPC, gateway, metrics and pprof
+  servers begin to stop before they write a line about it (the graceful and the
+  forced stop of gRPC, the shutdown and close of the HTTP servers), and the drain
+  period of gRPC is counted from the beginning of the stop, not from the end of a
+  log line. The HTTP servers close their listeners, and the gateway ends its
+  backend connections, before the line; gRPC closes the listener of a server that
+  never served on the way out, after it, and one that serves has it closed by its
+  stop. The telemetry service stops its providers before it logs, the server stops
+  the processes before it writes the error of a failed start or of a failed
+  process, and the errors that wrap the application's own (a failed `PreRun`, a
+  failed `RegisterHTTP`, a failed `Run`) do not ask it for its text until the caller
+  does. The start lines go through the same guard. A server that is shut down says
+  so at the end, at warn when its stop returned an error ("shut down with an error";
+  the error itself is reported once, by `Run`). Those lines now read "... shut down",
+  metrics, pprof, gateway and telemetry, where they were written after the stop. A
+  process whose `Run` ends its goroutine with `runtime.Goexit` fails the server with
+  `server.ErrRunDidNotReturn` (new), as it has not returned.
 
-  **Contract: panics from code of the application are guarded, `runtime.Goexit` cannot
-  be.** netgex guards the panics of the application code it calls: log handlers, the
-  `Error`, `Unwrap` and `GRPCStatus` methods of the errors it reads, the OpenTelemetry
-  error handler (not the handover above), and processes. Go has no way to intercept
-  `runtime.Goexit`, which no `recover` stops. Where netgex calls a log handler on a
-  goroutine of its own (`safelog.Call`) a handler that exits is survived. A log
-  handler, an `Error`/`Unwrap`/`GRPCStatus` method or a process that ends a
-  goroutine of netgex's with `runtime.Goexit` anywhere else is unsupported, and
-  resources may then not be released. This matches grpc-go and `net/http`.
+  **What netgex guards, what it does not, and what it needs from you.**
+  - Guarded: a panic in a log handler netgex calls (the record is dropped); a panic
+    in the `Error`, `Unwrap` or `GRPCStatus` method of an error netgex reads; a panic
+    in `PreRun` (the processes prepared before it are stopped, the addresses
+    released, and the panic goes on to the caller of `Run`).
+  - Not guarded, and ending the program as in 1.2.0: a panic in `Process.Run` or
+    `Process.Shutdown`; a panic in a `RegisterHTTP` registrar, which runs inside the
+    gateway's `Run`; a panic in the OpenTelemetry error handler on a goroutine of the
+    SDK (an exporter, a reader). Recovering them would hide a crash, and neither
+    `net/http` nor grpc-go does.
+  - Handlers must return. A log handler, or an `Error` method, that blocks for good
+    holds up the step that called it, and netgex puts no time limit on a log call.
+  - `runtime.Goexit` cannot be intercepted in Go; no `recover` stops it. A log
+    handler, an `Error`/`Unwrap`/`GRPCStatus` method or a process that ends a
+    goroutine of netgex's with it is unsupported, and resources may then not be
+    released, as with grpc-go and `net/http`. Where netgex calls a log handler on a
+    goroutine of its own (`safelog.Call`) one that exits is survived.
 
   **Embedding.** The wrappers netgex hands to OpenTelemetry (tracer and meter
   providers, tracers, meters) embed the no-op types of OpenTelemetry
@@ -440,7 +454,7 @@ defaults behave differently.
   the request logging.
 - **A panic while the telemetry is published rolls the start back, and a context
   that ends while it is published starts no process.** A panic of the application's
-  error handler in OpenTelemetry's setter (see the limit above), a `panic(nil)` or `runtime.Goexit` stops
+  error handler in OpenTelemetry's setter (see the limit above; the setter runs on the goroutine of `Run`), a `panic(nil)` or `runtime.Goexit` stops
   every prepared process again (the addresses are released, what the server
   published is retired) before it goes on to the caller of `Run`. A context that has
   ended by the time publishing returns, also one that ended while the server waited
