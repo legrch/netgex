@@ -145,15 +145,24 @@ func (s *Server) gatewayOptions() []gateway.Option {
 
 // Run starts the Server and all its processes
 func (s *Server) Run(ctx context.Context) error {
+	// What changes process-wide state waits for publish: the level of the default
+	// logger, with the OpenTelemetry providers
+	var setLogLevel func()
 	if s.logger == nil {
 		s.logger = slog.Default()
-		// Set LogLevel from config
-		slog.SetLogLoggerLevel(parseLogLevel(s.cfg.LogLevel))
+		setLogLevel = func() { slog.SetLogLoggerLevel(parseLogLevel(s.cfg.LogLevel)) }
 	}
 
 	s.logger.Info("starting application")
 
-	processes, healthServer, publish := s.buildProcesses()
+	built := s.buildProcesses()
+	processes, healthServer := built.processes, built.health
+	publish := func() {
+		built.publish()
+		if setLogLevel != nil {
+			setLogLevel()
+		}
+	}
 
 	// Run PreRun for all processes. When one fails, those prepared before it are
 	// stopped again: preparing may have started providers, listeners or workers.
@@ -164,11 +173,6 @@ func (s *Server) Run(ctx context.Context) error {
 			return joinErrors(errs)
 		}
 	}
-
-	// Every process is prepared and holds its address. Only now do the
-	// OpenTelemetry providers become the process-wide ones: a start that failed
-	// above leaves nothing behind that points at providers about to be stopped.
-	publish()
 
 	// Create error channel, with room for every process: none blocks on it
 	errCh := make(chan error, len(processes))
@@ -207,14 +211,28 @@ func (s *Server) Run(ctx context.Context) error {
 	// Display splash screen after processes have started
 	s.displaySplash()
 
-	// Wait for context cancellation or error
+	// Wait for context cancellation or error. The OpenTelemetry providers and the
+	// default logger become the process-wide ones once the gateway has registered
+	// its handlers, the last thing that can fail in a start, and only if the start
+	// has not been abandoned by then: one that failed leaves nothing behind that
+	// points at providers about to be stopped.
 	var errs []error
-	select {
-	case <-ctx.Done():
-		s.logger.Info("context canceled, shutting down")
-	case err := <-errCh:
-		s.logger.Error("process error", "error", err)
-		errs = append(errs, err)
+	registered := built.registered
+	for waiting := true; waiting; {
+		select {
+		case <-registered:
+			registered = nil
+			if ctx.Err() == nil && len(errCh) == 0 {
+				publish()
+			}
+		case <-ctx.Done():
+			s.logger.Info("context canceled, shutting down")
+			waiting = false
+		case err := <-errCh:
+			s.logger.Error("process error", "error", err)
+			errs = append(errs, err)
+			waiting = false
+		}
 	}
 
 	// Report NOT_SERVING before anything drains, so that no new work is sent
@@ -383,9 +401,9 @@ func joinErrors(errs []error) error { return errjoin.Join(errs...) }
 // can run more than one server. The health service is nil when health checks
 // are disabled. publish, never nil, makes the telemetry providers the
 // process-wide ones, and is to be called once every process has been prepared.
-func (s *Server) buildProcesses() (processes []Process, healthServer *health.Server, publish func()) {
-	processes = slices.Clone(s.processes)
-	publish = func() {}
+func (s *Server) buildProcesses() *assembly {
+	processes := slices.Clone(s.processes)
+	publish := func() {}
 	// The chain, outermost first: the outer recovery, then request logging, then
 	// what the telemetry service records, then a middle recovery, then the
 	// interceptors of the application, then the inner recovery, then the handler.
@@ -451,6 +469,7 @@ func (s *Server) buildProcesses() (processes []Process, healthServer *health.Ser
 		grpc.ChainStreamInterceptor(outerStream...),
 	}, s.grpcServerOptions...)
 
+	var healthServer *health.Server
 	if s.cfg.HealthCheckEnabled {
 		if healthServer = s.healthServer; healthServer == nil {
 			healthServer = health.NewServer()
@@ -501,7 +520,24 @@ func (s *Server) buildProcesses() (processes []Process, healthServer *health.Ser
 		diagnostics = append(diagnostics, pprof.NewServer(s.logger, s.cfg.PprofAddress))
 	}
 
-	return append(diagnostics, processes...), healthServer, publish
+	return &assembly{
+		processes:  append(diagnostics, processes...),
+		health:     healthServer,
+		publish:    publish,
+		registered: gatewayServer.Registered(),
+	}
+}
+
+// assembly is what buildProcesses creates for one run.
+type assembly struct {
+	processes []Process
+	// health is nil when health checks are disabled
+	health *health.Server
+	// publish, never nil, makes the telemetry providers the process-wide ones. It
+	// is to be called once the start has succeeded
+	publish func()
+	// registered is closed once the gateway has registered its handlers
+	registered <-chan struct{}
 }
 
 // shutdown stops the processes in reverse order and returns every error they

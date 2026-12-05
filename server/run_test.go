@@ -754,7 +754,7 @@ func TestServer_DiagnosticServersStopLast(t *testing.T) {
 func TestServer_StopOrder(t *testing.T) {
 	srv := NewServer(WithLogger(quietLogger()), WithTelemetry(), WithPprof(true), WithProcesses(worker{}))
 
-	processes, _, _ := srv.buildProcesses()
+	processes := srv.buildProcesses().processes
 
 	names := make([]string, len(processes))
 	for i := len(processes) - 1; i >= 0; i-- { // the order of stopping

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,6 +21,8 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 )
 
@@ -83,6 +86,7 @@ func TestServer_CallSpansCanBeSwitchedOff(t *testing.T) {
 
 	r := start(t, WithTelemetry(), WithOTEL(strings.TrimPrefix(endpoint.URL, "http://"), true), WithCallSpans(false),
 		WithServices(calls{func() error { return nil }}))
+	awaitPublished(t, previous)
 	require.NoError(t, callUnary(t, dial(t, r.grpcAddress)))
 	_, own := otel.Tracer("application").Start(context.Background(), "span-of-the-application")
 	own.End()
@@ -265,4 +269,104 @@ func TestServer_FailedGatewayRegistrationLeavesTheGlobalProvidersAlone(t *testin
 	require.ErrorContains(t, err, "cannot register")
 	assert.Same(t, published, otel.GetTracerProvider(), "the failed server replaced the tracer provider")
 	require.NoError(t, a.stop(t))
+}
+
+// dialingGateway is a registrar that talks to the gRPC server while it is
+// registered, as one that waits for the server's readiness does: it needs the
+// server to be serving by then.
+type dialingGateway struct {
+	calls
+	err chan error
+}
+
+func (d dialingGateway) RegisterHTTP(_ context.Context, _ *runtime.ServeMux, grpcAddress string, _ []grpc.DialOption) error {
+	conn, err := grpc.NewClient(grpcAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err == nil {
+		defer func() { _ = conn.Close() }()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, err = healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true))
+	}
+	d.err <- err
+	return err
+}
+
+// A registrar may use the gRPC server: the gateway registers once it serves.
+func TestServer_GatewayRegistrarCanCallTheGRPCServer(t *testing.T) {
+	outcome := make(chan error, 1)
+	r := start(t, WithServices(dialingGateway{calls{func() error { return nil }}, outcome}))
+
+	require.NoError(t, receive(t, outcome), "the registrar could not reach the gRPC server")
+	require.Eventually(t, func() bool {
+		resp, err := noKeepAlive.Get(r.httpURL + "/health") //nolint:noctx // bounded by the client timeout
+		if err != nil {
+			return false
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}, 5*time.Second, 20*time.Millisecond, "the gateway does not serve")
+	require.NoError(t, r.stop(t))
+}
+
+// cancelingService abandons the start: the gRPC server registers it in its
+// PreRun, after the telemetry has been prepared, and it cancels the context of Run.
+type cancelingService struct {
+	calls
+	cancel context.CancelFunc
+}
+
+func (c cancelingService) RegisterGRPC(s *grpc.Server) {
+	c.cancel()
+	c.calls.RegisterGRPC(s)
+}
+
+// A start that is abandoned after its providers were prepared does not make them
+// the process-wide ones, to shut them down a moment later.
+func TestServer_AbandonedStartLeavesTheGlobalProvidersAlone(t *testing.T) {
+	previous := otel.GetTracerProvider()
+	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+
+	c := &collector{}
+	endpoint := httptest.NewServer(c)
+	t.Cleanup(endpoint.Close)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := NewServer(
+		WithLogger(quietLogger()),
+		WithGRPCAddress(freeAddress(t)),
+		WithHTTPAddress(freeAddress(t)),
+		WithMetricsAddress(freeAddress(t)),
+		WithPprofAddress(freeAddress(t)),
+		WithCloseTimeout(2*time.Second),
+		WithTelemetry(), WithOTEL(strings.TrimPrefix(endpoint.URL, "http://"), true),
+		WithServices(cancelingService{calls{func() error { return nil }}, cancel}),
+	)
+
+	require.NoError(t, srv.Run(ctx))
+
+	assert.Same(t, previous, otel.GetTracerProvider(), "an abandoned start replaced the tracer provider")
+}
+
+// The level of the default logger is process-wide state as well: an abandoned
+// start leaves it as it was.
+func TestServer_AbandonedStartLeavesTheDefaultLogLevelAlone(t *testing.T) {
+	previous := slog.SetLogLoggerLevel(slog.LevelWarn)
+	t.Cleanup(func() { slog.SetLogLoggerLevel(previous) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := NewServer( // no logger of its own: it takes the default one, and its level
+		WithGRPCAddress(freeAddress(t)),
+		WithHTTPAddress(freeAddress(t)),
+		WithMetricsAddress(freeAddress(t)),
+		WithPprofAddress(freeAddress(t)),
+		WithCloseTimeout(2*time.Second),
+		WithServices(cancelingService{calls{func() error { return nil }}, cancel}),
+	)
+	srv.cfg.LogLevel = "debug"
+
+	require.NoError(t, srv.Run(ctx))
+
+	assert.Equal(t, slog.LevelWarn, slog.SetLogLoggerLevel(slog.LevelWarn), "an abandoned start changed the log level")
 }

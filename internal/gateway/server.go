@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
@@ -69,6 +70,9 @@ type Server struct {
 	markDrained context.CancelFunc
 	// closeBackends ends the backend connections of the registered handlers
 	closeBackends context.CancelFunc
+	// registered is closed once the services are registered
+	registered     chan struct{}
+	registeredOnce sync.Once
 	// listener is bound in PreRun, so that an address that is taken fails the
 	// start before anything is published or started
 	listener net.Listener
@@ -101,6 +105,7 @@ func NewServer(
 			ReadHeaderTimeout: 5 * time.Second,
 		},
 		jsonConfig: DefaultJSONConfig(),
+		registered: make(chan struct{}),
 	}
 	s.drained, s.markDrained = context.WithCancel(context.Background())
 
@@ -171,16 +176,13 @@ func WithJSONConfig(config *JSONConfig) Option {
 	}
 }
 
-// PreRun builds the gateway, registers the services on it and binds its address:
-// everything that can fail in starting it, so that a start that fails does so
-// before anything is published or serving.
-func (s *Server) PreRun(ctx context.Context) error {
-	if err := s.prepare(ctx); err != nil {
-		return err
-	}
+// PreRun binds the address of the gateway server. The services are registered on
+// it in Run, once the gRPC server is up: a registrar may talk to that server, to
+// dial it and wait for its readiness for one, which it cannot while the server has
+// not begun to serve.
+func (s *Server) PreRun(_ context.Context) error {
 	lis, err := net.Listen("tcp", s.server.Addr)
 	if err != nil {
-		s.closeBackends()
 		return fmt.Errorf("gateway server error: %w", err)
 	}
 	s.listener = lis
@@ -188,11 +190,14 @@ func (s *Server) PreRun(ctx context.Context) error {
 	return nil
 }
 
-// prepare creates the handler of the server. It is a no-op once it has been done.
+// Registered returns a channel that is closed once the services are registered on
+// the gateway, which Run does before it serves. It is never closed when the
+// registration fails: Run returns the error.
+func (s *Server) Registered() <-chan struct{} { return s.registered }
+
+// prepare creates the handler of the server and registers the services on it.
 func (s *Server) prepare(ctx context.Context) error {
-	if s.server.Handler != nil {
-		return nil
-	}
+	s.logger.Info("registering the gateway handlers", "grpc_address", s.grpcAddress)
 
 	// Create JSON marshaling options
 	jsonOpts := runtime.WithMarshalerOption(runtime.MIMEWildcard, &runtime.JSONPb{
@@ -259,14 +264,15 @@ func (s *Server) prepare(ctx context.Context) error {
 
 	// Set the handler
 	s.server.Handler = handler
+	s.registeredOnce.Do(func() { close(s.registered) })
 
 	return nil
 }
 
 // Run starts the gRPC-Gateway server
 func (s *Server) Run(ctx context.Context) error {
-	// A Run that no PreRun came before prepares itself
 	if err := s.prepare(ctx); err != nil {
+		s.logger.Error("the gateway handlers were not registered", "error", err)
 		return err
 	}
 
