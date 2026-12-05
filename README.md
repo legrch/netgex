@@ -281,12 +281,21 @@ closed; the metrics and pprof servers stop last. Every other process, the
 telemetry service and those from `WithProcesses` included, is stopped with a
 context of its own that allows `CLOSE_TIMEOUT`, so a slow drain does not leave it
 an expired one. Give the platform's kill timeout room for the worst case, about
-(N + 1) x `CLOSE_TIMEOUT` plus one second, where N is the number of processes
-(the gateway, the gRPC server, the metrics server, pprof, telemetry and your own):
-each is stopped with its own `CLOSE_TIMEOUT`, the gRPC server adds a one-second
-forced stop, and `Run` finally waits up to one more `CLOSE_TIMEOUT` for the
+(N + 1) x `CLOSE_TIMEOUT` plus two seconds for each process, where N is the number
+of processes (the gateway, the gRPC server, the metrics server, pprof, telemetry
+and your own): each is stopped with its own `CLOSE_TIMEOUT`, and `Run` holds every
+`Shutdown` to that budget plus two seconds, one of which the gRPC server uses for
+its forced stop. A `Shutdown` that is still running then is abandoned and reported
+(`server.ErrShutdownTimeout`), so the budget does not depend on a process
+respecting its context. Finally `Run` waits up to one more `CLOSE_TIMEOUT` for the
 processes' `Run` functions to return (one second after a gRPC stop that did not
-complete). Most shutdowns take a fraction of that.
+complete), and returns `server.ErrProcessStillRunning` for each that has not.
+Most shutdowns take a fraction of that.
+
+The interceptor chain, outermost first, is: recovery and request logging,
+telemetry, your interceptors, recovery again next to the handler, the handler.
+Telemetry is ahead of your interceptors, so a call one of them rejects is still
+traced and counted.
 
 The gRPC server returns nil from its shutdown only once it has stopped and every
 handler has returned: it is created with `grpc.WaitForHandlers(true)`. After the

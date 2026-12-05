@@ -115,15 +115,29 @@ defaults behave differently.
   same way. When a process fails to prepare, the error is logged first, and the
   processes prepared before it are stopped again: `Shutdown` is called on a
   process that was prepared and never ran, so a `Process` must cope with that.
-  The telemetry service stops the providers it had started and puts the global
-  OpenTelemetry providers and propagators back as it found them.
+  The telemetry service stops the providers it had started, and makes its
+  providers and propagators the global OpenTelemetry ones only when everything it
+  sets up has succeeded, so a server that fails to start leaves the globals, and
+  another server's providers, as they were.
 - **A process whose `Run` returns an error after the server stopped it now fails
-  `Run`, unless the error is `context.Canceled` or `http.ErrServerClosed`.** Those
-  two are what a worker returning `ctx.Err()` and an HTTP server return when
-  they are stopped, they are not failures, and a clean stop returns nil as in
-  1.2.0. Any other error a `Run` returns once it was stopped is reported, which
-  1.2.0 ignored. A neighbour that ends with `context.Canceled` because another
-  process failed is not added to that failure.
+  `Run`, unless the error is `context.Canceled`, `http.ErrServerClosed` or
+  `grpc.ErrServerStopped`.** Those are what a worker returning `ctx.Err()`, an
+  HTTP server and a gRPC server whose `Serve` began after its stop return when
+  they are stopped: not failures, and a clean stop returns nil as in 1.2.0. They
+  count only once the stop has begun, that is once the context given to `Run`, or
+  the one the processes watch, has ended: the same errors before that fail `Run`.
+  Any other error a `Run` returns after the stop is reported, which 1.2.0
+  ignored, `net.ErrClosed` for one. A neighbor that ends with `context.Canceled`
+  because another process failed is not added to that failure.
+- **`Run` returns an error when a process is still running after it was stopped.**
+  After stopping every process it waits up to `CLOSE_TIMEOUT` (one second after a
+  gRPC stop that did not complete) for their `Run` methods to return. One that has
+  not returned is reported with its index, wrapping `server.ErrProcessStillRunning`;
+  before, the wait ended with a log line and a nil result.
+- **A `Shutdown` that ignores its context no longer blocks the others.** Each
+  process's `Shutdown` runs under a budget of `CLOSE_TIMEOUT` plus two seconds. A
+  `Shutdown` that has not returned by then is left running, reported as an error
+  wrapping `server.ErrShutdownTimeout`, and the next process is stopped.
 - **Every process stops with a context of its own that allows `CLOSE_TIMEOUT`,
   instead of one shared by all.** After a slow drain the telemetry service, and
   the processes from `WithProcesses`, used to receive an expired context, and the
@@ -132,12 +146,22 @@ defaults behave differently.
   can each use their full `CLOSE_TIMEOUT` in turn. Raise the kill or termination
   grace period of your platform (Kubernetes `terminationGracePeriodSeconds`, for
   one) to cover your slowest processes, or lower `CLOSE_TIMEOUT`. In full, the
-  worst case is about (N + 1) x `CLOSE_TIMEOUT` plus one second, where N is the
-  number of processes (the gateway, the gRPC server, the metrics server, pprof
-  when on, telemetry when on, and yours): each is stopped with its own
-  `CLOSE_TIMEOUT`, the gRPC server adds its one-second forced stop, and `Run` then
-  waits up to one more `CLOSE_TIMEOUT` for the processes' `Run` functions to
-  return. After a gRPC stop that did not complete it waits one second instead.
+  worst case is about (N + 1) x `CLOSE_TIMEOUT` plus two seconds for each
+  process, where N is the number of processes (the gateway, the gRPC server, the
+  metrics server, pprof when on, telemetry when on, and yours): each is stopped
+  with its own `CLOSE_TIMEOUT`, and a `Shutdown` that overruns it is abandoned
+  after two more seconds (the gRPC server needs one of them for its forced
+  stop); `Run` then waits up to one more `CLOSE_TIMEOUT` for the processes' `Run`
+  functions to return, or one second after a gRPC stop that did not complete.
+- **The interceptor chain is: outer recovery and request logging, telemetry (spans
+  and metrics), your interceptors, inner recovery, the handler.** Telemetry used
+  to sit after your interceptors, so a call one of them rejected, an
+  authentication interceptor's `Unauthenticated`, got no span and no metric; now
+  it does. Interceptors you pass as `grpc.ChainUnaryInterceptor` server options
+  run ahead of telemetry, and so are not measured.
+- **Panic recovery also catches `panic(nil)` under `GODEBUG=panicnil=1`,** where
+  `recover` returns nil: a call is recovered because it did not return, not
+  because of the value.
 - **With `WithOTEL`, the server records a span for every call.** Until now the
   unified OpenTelemetry configuration started a provider and recorded no call
   spans unless `TRACING_ENABLED` was also set. Now every RPC gets one server
