@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -209,7 +210,7 @@ func TestServer_FailedStartLeavesTheGlobalProvidersAlone(t *testing.T) {
 	)
 	err := b.Run(context.Background())
 
-	require.ErrorContains(t, err, "address already in use")
+	require.ErrorIs(t, err, syscall.EADDRINUSE)
 	assert.Same(t, published, otel.GetTracerProvider(), "the failed server replaced the tracer provider")
 
 	_, span := otel.Tracer("application").Start(context.Background(), "span-after-the-failed-start")
