@@ -273,9 +273,11 @@ deadlocks inside slog once it is the default: `log.Print` holds the lock of pack
 `log.Print` again. Do not use the `global` backend with such a handler; give the
 server a handler that writes to a file or a descriptor of its own.
 
-The server calls `slog.SetDefault` with no lock of its own held, so one server
-stuck there does not stop another server in the same process from publishing its
-providers.
+The servers of a process call `slog.SetDefault` one at a time, under a lock that is
+held for nothing else and never together with the lock of the publications. One that
+is stuck there, behind a writer that holds the lock of package `log` for good, holds
+up only the servers that set the default logger after it; no server is kept from
+publishing its providers.
 
 ## OpenTelemetry globals and the error handler
 
@@ -328,11 +330,11 @@ on to the caller of `Run`).
 It does not guard, and these end the program as in 1.2.0: a panic in `Process.Run` or
 `Process.Shutdown`, in a `RegisterHTTP` registrar (it runs inside the gateway's `Run`),
 or in the OpenTelemetry error handler on a goroutine of the SDK, an exporter or a
-reader. Recovering them would hide a crash; `net/http` and grpc-go do not.
+reader. Recovering them would hide a crash, so they end the program as a panic in any
+goroutine of the Go runtime does.
 
 Handlers must return: a log handler or an `Error` method that blocks for good holds up
 the step that called it, and netgex puts no time limit on a log call. And
 `runtime.Goexit` cannot be intercepted in Go: a log handler, an
 `Error`/`Unwrap`/`GRPCStatus` method or a process that ends a goroutine of netgex's
-with it is unsupported, and resources may then not be released, as with grpc-go and
-`net/http`.
+with it is unsupported, and resources may then not be released.

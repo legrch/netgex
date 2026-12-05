@@ -118,20 +118,20 @@ defaults behave differently.
   shutdown, and every shutdown error, such as a gateway that ran out of time to
   drain next to an incomplete gRPC stop. A single failure is returned as it is,
   not wrapped in a join. The telemetry service joins its own shutdown errors the
-  same way. When a process fails to prepare, the error is logged first, and the
-  processes prepared before it are stopped again, also when it panics, a
-  `RegisterGRPC` of a service for one, and when it ends the goroutine with
-  `runtime.Goexit` or panics with `panic(nil)` under `GODEBUG=panicnil=1`, which
-  `recover` cannot tell from no panic: the preparation is taken for one that did
-  not finish because it did not return, whatever its value. The rollback does not
-  depend on the logger: every line the server and its components write, at the
-  start, in a rollback and in the goroutines of a shutdown, goes through a handler
-  that drops a panic of the application's one, with the record. The panic goes on,
-  so the addresses that were bound are free again (the process that panicked is
-  not stopped: it has not finished preparing, and the gRPC server releases its own
-  address, and stops the server it had made but not stored yet, with its stream
-  workers, itself): `Shutdown` is called on a
-  process that was prepared and never ran, so a `Process` must cope with that.
+  same way. When a process fails to prepare, the processes prepared before it are
+  stopped again, and the error is logged after that. The same holds when a
+  `PreRun` panics (a `RegisterGRPC` of a service, for one), ends the goroutine with
+  `runtime.Goexit`, or panics with `panic(nil)` under `GODEBUG=panicnil=1`, which
+  `recover` cannot tell from no panic: a `PreRun` that did not return has not
+  prepared, whatever its value. The process that failed or panicked is not itself
+  stopped, as it never finished preparing: the gRPC server releases its own
+  address, and stops a server it had made but not stored yet, with its stream
+  workers. `Shutdown` is therefore called on processes that were prepared and
+  never ran, and a `Process` must cope with that. The rollback does not depend on
+  the logger: every line the server and its components write, at the start, in a
+  rollback and in the goroutines of a shutdown, goes through a handler that drops
+  a panic of the application's one, with the record. The panic of a `PreRun` goes
+  on to the caller of `Run`, with the addresses that were bound free again.
   The telemetry service stops the providers it had started, also after a panic or
   a `runtime.Goexit` in its preparation, and registers each for that as soon as it
   exists.
@@ -161,7 +161,11 @@ defaults behave differently.
   find it so, publish nothing for it, and run with their own providers and no
   global: what that object delegates to stays what it was. A server whose context
   has ended claims no write and waits for none, also when what it waited for ends at
-  the moment its context does. The first server of the process publishes its
+  the moment its context does. One that claims the write and whose context ends
+  before it has published, including while it waits for the lock of the
+  publications, publishes nothing and writes nothing, and gives the claim back, so
+  that the next server installs: what OpenTelemetry hands over would otherwise be
+  bound for good to a provider that is about to stop. The first server of the process publishes its
   delegate, and then writes: OpenTelemetry hands what was taken before any provider
   was set (package-level meters and their instruments) to that delegate's provider, at
   that moment. Any other server publishes after the write is done, so one that
@@ -212,7 +216,9 @@ defaults behave differently.
   any part of the instrumentation scope (name, version, schema URL, attributes),
   of a delegate that has no meter provider, or that was not made by this meter,
   returns an error together with a no-op registration, never a nil one, so
-  `Unregister` is always safe to call. The tracers and meters the globals hand out
+  `Unregister` is always safe to call. An observable instrument that the SDK returns
+  together with an error (for a name it does not accept) is wrapped like any other,
+  so a callback of the meter that made it is accepted. The tracers and meters the globals hand out
   keep nothing per handle: every call resolves the delegate that is current, so an
   idle handle does not keep a retired provider alive (measured in
   `BenchmarkProcessTracerStart`: 464 ns/op with the SDK tracer, 509 ns/op through
@@ -227,14 +233,31 @@ defaults behave differently.
   never served on the way out, after it, and one that serves has it closed by its
   stop. The telemetry service stops its providers before it logs, the server stops
   the processes before it writes the error of a failed start or of a failed
-  process, and the errors that wrap the application's own (a failed `PreRun`, a
-  failed `RegisterHTTP`, a failed `Run`) do not ask it for its text until the caller
-  does. The start lines go through the same guard. A server that is shut down says
-  so at the end, at warn when its stop returned an error ("shut down with an error";
-  the error itself is reported once, by `Run`). Those lines now read "... shut down",
-  metrics, pprof, gateway and telemetry, where they were written after the stop. A
-  process whose `Run` ends its goroutine with `runtime.Goexit` fails the server with
-  `server.ErrRunDidNotReturn` (new), as it has not returned.
+  process. The errors that wrap the application's own (a failed `PreRun`, a failed
+  `RegisterHTTP`, a failed `Run`) call its `Error` method when somebody reads the
+  text of the wrapper, not when netgex wraps it. The start lines go through the
+  same guard. A process whose `Run` ends its
+  goroutine with `runtime.Goexit` fails the server with `server.ErrRunDidNotReturn`
+  (new), as it has not returned.
+
+  Three log lines change, for whoever matches on them:
+  - `Run` says `context canceled, stopped`, after the stop, where it said `context
+    canceled, shutting down`, before it.
+  - The telemetry service says `telemetry services shut down`, after its providers
+    have stopped, where it said `shutting down telemetry services`, before.
+  - The gateway no longer logs `the gateway handlers were not registered`: the error
+    of a failed `RegisterHTTP` is returned by `Run` and logged once, as `process
+    error`.
+
+  The metrics, pprof, gateway and telemetry servers say `... shut down` as before,
+  now at warn, as `... shut down with an error`, when their stop returned an error;
+  the error itself is reported once, by `Run`.
+
+  A process whose `Run` does not return after it was stopped fails the server with
+  `server.ErrProcessStillRunning`, once `CLOSE_TIMEOUT` has passed (a
+  second after a forced stop that did not complete). `Run` then returns without it:
+  its goroutine, and one goroutine of the server that waits for it, stay until that
+  `Run` returns, if it ever does. The program should end after this error.
 
   **What netgex guards, what it does not, and what it needs from you.**
   - Guarded: a panic in a log handler netgex calls (the record is dropped); a panic
@@ -244,14 +267,14 @@ defaults behave differently.
   - Not guarded, and ending the program as in 1.2.0: a panic in `Process.Run` or
     `Process.Shutdown`; a panic in a `RegisterHTTP` registrar, which runs inside the
     gateway's `Run`; a panic in the OpenTelemetry error handler on a goroutine of the
-    SDK (an exporter, a reader). Recovering them would hide a crash, and neither
-    `net/http` nor grpc-go does.
+    SDK (an exporter, a reader). Recovering them would hide a crash, so they end
+    the program as a panic in any goroutine of the Go runtime does.
   - Handlers must return. A log handler, or an `Error` method, that blocks for good
     holds up the step that called it, and netgex puts no time limit on a log call.
   - `runtime.Goexit` cannot be intercepted in Go; no `recover` stops it. A log
     handler, an `Error`/`Unwrap`/`GRPCStatus` method or a process that ends a
     goroutine of netgex's with it is unsupported, and resources may then not be
-    released, as with grpc-go and `net/http`. Where netgex calls a log handler on a
+    released. Where netgex calls a log handler on a
     goroutine of its own (`safelog.Call`) one that exits is survived.
 
   **Embedding.** The wrappers netgex hands to OpenTelemetry (tracer and meter
@@ -268,6 +291,16 @@ defaults behave differently.
   lock of netgex is held while it happens, so every `Shutdown` goes on, and another
   server that needs that global waits for it only until its own context ends
   (`docs/telemetry.md`).
+
+  **The scope of a tracer or a meter is resolved once.** `Tracer` and `Meter` apply the
+  options of the caller when the handle is made, and read neither the slices nor the
+  attributes again: the caller may reuse them. The options handed to the SDK on each
+  call are made from that, with a copy of the attributes, which the SDK sorts in
+  place: a tracer with instrumentation attributes used from many goroutines is free
+  of data races. The servers of a process make their loggers the default one at a
+  time, under a lock of their own, held for nothing else and never together with the
+  lock of the publications: a package-log writer that blocks for good holds up the
+  servers that set the default logger after it, and no publication of the providers.
 
   **What installing once means.** A provider or propagator the application set
   before the first server published is replaced for good, also when that start then
@@ -314,7 +347,10 @@ defaults behave differently.
   thing said a moment earlier: a worker that watches that context and returns its
   error does so before `Run` has noticed, and has not failed. The same errors
   before either fail `Run`: a `context.Canceled` that a process returns on its own
-  while the server runs is its own.
+  while the server runs is its own. A worker that holds the context given to `Run`
+  and returns its error once it has ended has been stopped by it, whether that is
+  `context.Canceled` or `context.DeadlineExceeded` (a deadline of that context, which
+  is a stop on no other occasion): a deadline of the worker's own is a failure.
   Any other error a `Run` returns after the stop is reported, which 1.2.0
   ignored, `net.ErrClosed` for one, and so is an error joined to one of those: it
   carries more than the stop (`errors.Join(ctx.Err(), flushErr)`), and the rest is

@@ -350,11 +350,11 @@ processes prepared before it are stopped, the addresses released, and the panic 
 on to the caller of `Run`). What it does not guard, and what ends the program as in
 1.2.0: a panic in `Process.Run` or `Process.Shutdown`, in a `RegisterHTTP` registrar
 (it runs inside the gateway's `Run`), or in the OpenTelemetry error handler on a
-goroutine of the SDK. Handlers must return: one that blocks for good holds up the step
+goroutine of the SDK, so they end the program as a panic in any goroutine of the Go
+runtime does. Handlers must return: one that blocks for good holds up the step
 that called it, and netgex puts no time limit on a log call. `runtime.Goexit` cannot be
 intercepted in Go: a log handler, error method or process that ends a goroutine of
-netgex's with it is unsupported, and resources may not be released, as with grpc-go and
-`net/http`. `LOG_LEVEL` is applied to the
+netgex's with it is unsupported, and resources may not be released. `LOG_LEVEL` is applied to the
 default logger at the start of `Run`. Installing once has consequences: a provider
 the application set before the first server published is replaced for good, also
 when that start fails; the default logger stays set after a failed start; and a
