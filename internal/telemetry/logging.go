@@ -35,7 +35,8 @@ func (s *Service) setupLogging(_ context.Context) error {
 			logger := s.logger
 			s.afterPreRun(func() func() {
 				slog.SetDefault(logger)
-				logger.Info("setting logger as global default")
+				// Said by Publish, once it holds no lock
+				s.loggerPublished.Store(true)
 				return func() {}
 			})
 		}
@@ -94,7 +95,11 @@ func (s *Service) setupLogging(_ context.Context) error {
 
 	// Set as global default logger if requested
 	if cfg.Backend == backendGlobal {
-		s.afterPreRun(func() func() { slog.SetDefault(logger); return func() {} })
+		s.afterPreRun(func() func() {
+			slog.SetDefault(logger)
+			s.loggerPublished.Store(true)
+			return func() {}
+		})
 	}
 
 	// If we're using a backend like OTLP, we'd configure it here

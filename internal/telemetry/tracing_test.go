@@ -99,12 +99,12 @@ func TestService_CallSpansStayWithTheirServer(t *testing.T) {
 			// provider from the first and gives it back when it stops
 			first.Publish(context.Background())
 			second.Publish(context.Background())
-			require.Same(t, second.traces, otel.GetTracerProvider(), "the second server did not take the global provider")
+			require.Same(t, second.traces, delegateOf(t), "the second server did not take the global provider")
 
 			call(t, first, "/test.First/Early")
 			require.NoError(t, second.Shutdown(context.Background()))
-			_, isNoop := otel.GetTracerProvider().(tracenoop.TracerProvider)
-			assert.True(t, isNoop, "the stopped second server's provider is still the global one")
+			isNoop, _ := isNoop()
+			assert.True(t, isNoop, "the stopped second server's provider is still recording")
 			call(t, first, "/test.First/Late")
 			require.NoError(t, first.Shutdown(context.Background()))
 

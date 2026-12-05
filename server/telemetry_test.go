@@ -385,9 +385,9 @@ func TestServer_ProcessFailingAfterThePublicationRetiresTheGlobals(t *testing.T)
 	err := srv.Run(ctx)
 
 	require.ErrorIs(t, err, failure)
-	_, isNoop := otel.GetTracerProvider().(tracenoop.TracerProvider)
+	_, isNoop := otel.GetTracerProvider().Tracer("probe").(tracenoop.Tracer)
 	assert.True(t, isNoop, "the process was left with the tracer provider of a stopped server")
-	_, isNoop = otel.GetMeterProvider().(metricnoop.MeterProvider)
+	_, isNoop = otel.GetMeterProvider().Meter("probe").(metricnoop.Meter)
 	assert.True(t, isNoop, "the process was left with the meter provider of a stopped server")
 	assert.Same(t, publishedLogger.Load(), slog.Default(), "the shutdown changed the default logger")
 }

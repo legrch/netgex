@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -54,6 +55,9 @@ type Service struct {
 	publish []func() (retire func())
 	// retire are those functions, once Publish has made the changes
 	retire []func()
+	// loggerPublished is set when Publish made the logger the default one, and
+	// cleared when it has said so
+	loggerPublished atomic.Bool
 	// served is what call metrics may be labeled with; any other method is
 	// recorded as rpcmethod.Unknown
 	served rpcmethod.Set
@@ -142,11 +146,21 @@ func (s *Service) PreRun(ctx context.Context) (err error) {
 // port that is taken, would otherwise leave the globals, which the SDK binds the
 // first time they are set, pointing at providers that are about to be stopped.
 //
-// It runs with the process-wide lock held, and looks at ctx between one change
-// and the next: a start that is abandoned in the middle retires what it has
-// published and publishes no more. A change that is under way is not interrupted,
-// so the Shutdown that follows an abandoned start still has something to retire.
+// It runs with the lock of the publications of the process held, and looks at ctx
+// between one change and the next: a start that is abandoned in the middle retires
+// what it has published and publishes no more. A change that is under way is not
+// interrupted, so the Shutdown that follows an abandoned start still has something
+// to retire. The default logger is told of nothing while a lock is held: the line
+// that says so is written after they are released.
 func (s *Service) Publish(ctx context.Context) {
+	s.publishChanges(ctx)
+	if s.loggerPublished.Swap(false) {
+		s.logger.Info("setting logger as global default")
+	}
+}
+
+// publishChanges is Publish while it holds the locks.
+func (s *Service) publishChanges(ctx context.Context) {
 	globalsMu.Lock()
 	defer globalsMu.Unlock()
 	s.mu.Lock()
@@ -165,15 +179,14 @@ func (s *Service) Publish(ctx context.Context) {
 	}
 }
 
-// unpublish retires what Publish made, newest first: each global that is still
-// the one this service set becomes a provider that does nothing; one that the
-// application, or another server, has set since is left alone. The default logger
-// is never touched: the configured logger stays to the end, as it always did. It
-// runs before the providers are stopped: a global must never point at a provider
+// unpublish retires what Publish made, newest first: the providers it set hand out
+// providers that do nothing from then on. Nothing is written to the process-wide
+// state, which the application, or another server, may have replaced since: what
+// this server set is the only thing it stops. The default logger is never touched:
+// the configured logger stays to the end, as it always did. It runs before the
+// providers are stopped: a global must never be a provider that records into one
 // that is no longer running.
 func (s *Service) unpublish() {
-	globalsMu.Lock()
-	defer globalsMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

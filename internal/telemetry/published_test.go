@@ -22,6 +22,8 @@ import (
 	"go.opentelemetry.io/otel/baggage"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
@@ -80,6 +82,7 @@ func otelService(t *testing.T) *Service {
 	cfg.Telemetry.Logging.Enabled = true
 	cfg.Telemetry.Logging.Backend = backendGlobal
 	cfg.Telemetry.OTEL.Enabled = true
+	cfg.Telemetry.OTEL.SampleRate = 1
 	cfg.Telemetry.OTEL.Endpoint = strings.TrimPrefix(endpoint.URL, "http://")
 	s := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), cfg, prometheus.NewRegistry())
 	require.NoError(t, s.PreRun(context.Background()))
@@ -113,11 +116,19 @@ func injectedWith(t *testing.T, propagator propagation.TextMapPropagator) propag
 	return carrier
 }
 
-// isNoop reports whether the process-wide providers do nothing.
+// isNoop reports whether the process-wide providers hand out nothing that records.
 func isNoop() (tracer, meter bool) {
-	_, tracer = otel.GetTracerProvider().(tracenoop.TracerProvider)
-	_, meter = otel.GetMeterProvider().(metricnoop.MeterProvider)
+	_, tracer = otel.GetTracerProvider().Tracer("probe").(tracenoop.Tracer)
+	_, meter = otel.GetMeterProvider().Meter("probe").(metricnoop.Meter)
 	return tracer, meter
+}
+
+// delegateOf is the tracer provider the process-wide one stands for.
+func delegateOf(t *testing.T) trace.TracerProvider {
+	t.Helper()
+	published, ok := otel.GetTracerProvider().(*retirableTracerProvider)
+	require.True(t, ok, "the process-wide tracer provider is not one a server published: %T", otel.GetTracerProvider())
+	return published.delegate
 }
 
 // What a service publishes is retired when it stops: the tracer and meter
@@ -167,11 +178,11 @@ func TestService_ShutdownWithoutPublishLeavesTheGlobalsAlone(t *testing.T) {
 // stopped, and stops the provider it stands for.
 type spyingStop struct {
 	provider interface{ Shutdown(context.Context) error }
-	global   trace.TracerProvider
+	global   trace.Tracer
 }
 
 func (s *spyingStop) Shutdown(ctx context.Context) error {
-	s.global = otel.GetTracerProvider()
+	s.global = otel.GetTracerProvider().Tracer("probe")
 	return s.provider.Shutdown(ctx)
 }
 
@@ -187,8 +198,8 @@ func TestService_GlobalsAreRetiredBeforeTheProvidersStop(t *testing.T) {
 	s.tracer = spy
 	require.NoError(t, s.Shutdown(context.Background()))
 
-	_, isNoop := spy.global.(tracenoop.TracerProvider)
-	assert.True(t, isNoop, "the tracer provider %v was still the global one when it was stopped", published)
+	_, isNoop := spy.global.(tracenoop.Tracer)
+	assert.True(t, isNoop, "the tracer provider %v was still recording when it was stopped", published)
 }
 
 // What the application set in the meantime is the application's.
@@ -221,11 +232,15 @@ func TestService_ServersStoppedInEitherOrderLeaveNoStoppedProvider(t *testing.T)
 			servers := []*Service{otelService(t), otelService(t)}
 			servers[0].Publish(context.Background())
 			servers[1].Publish(context.Background())
-			require.Same(t, servers[1].traces, otel.GetTracerProvider())
+			require.Same(t, servers[1].traces, delegateOf(t))
 
 			require.NoError(t, servers[firstToStop].Shutdown(context.Background()))
 			if firstToStop == 0 {
-				assert.Same(t, servers[1].traces, otel.GetTracerProvider(), "the second server lost its provider")
+				assert.Same(t, servers[1].traces, delegateOf(t), "the second server lost its provider")
+				assert.Contains(t, injected(t), "traceparent", "the second server lost its propagator")
+				tracerIsNoop, meterIsNoop := isNoop()
+				assert.False(t, tracerIsNoop, "the second server lost its provider")
+				assert.False(t, meterIsNoop, "the second server lost its provider")
 			} else {
 				tracerIsNoop, _ := isNoop()
 				assert.True(t, tracerIsNoop, "a stopped provider is the global one")
@@ -304,37 +319,6 @@ func TestShutdownGraceFitsTheServersAllowance(t *testing.T) {
 	assert.Greater(t, shutdownGrace, time.Duration(0))
 }
 
-// A server that stops while another one publishes cannot replace what the other
-// has published: the compare and the replace of a retire, and every publication,
-// run under one lock for the whole process. The window between the compare and
-// the replace is held open, so that without the lock the other server would
-// publish inside it.
-func TestService_RetiringServerDoesNotOverwriteAConcurrentPublication(t *testing.T) {
-	setGlobals(t)
-	first, second := otelService(t), otelService(t)
-	first.Publish(context.Background())
-
-	entered := make(chan struct{}, 1)
-	betweenCheckAndReplace = func() {
-		select {
-		case entered <- struct{}{}:
-		default:
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
-	t.Cleanup(func() { betweenCheckAndReplace = func() {} })
-
-	stopped := make(chan error, 1)
-	go func() { stopped <- first.Shutdown(context.Background()) }()
-	<-entered
-	second.Publish(context.Background())
-	require.NoError(t, <-stopped)
-
-	assert.Same(t, second.traces, otel.GetTracerProvider(), "the retiring server replaced the provider of the other one")
-	assert.Same(t, second.meter, otel.GetMeterProvider(), "the retiring server replaced the meter provider of the other one")
-	assert.Contains(t, injected(t), "traceparent", "the retiring server retired the propagator of the other one")
-}
-
 // Servers that publish and stop at the same time, from many goroutines, leave no
 // provider behind that does something once every one of them has stopped.
 func TestService_ServersPublishingAndStoppingConcurrentlyLeaveNothingPublished(t *testing.T) {
@@ -383,11 +367,19 @@ func TestService_PropagatorTakenBeforePublishIsSilentAfterShutdown(t *testing.T)
 	}
 
 	early := otel.GetTextMapPropagator() // the default one, before anything is set
+	earlyTracer := otel.Tracer("early")
 	s := otelService(t)
 	s.Publish(context.Background())
 	require.Contains(t, injectedWith(t, early), "traceparent", "the early propagator does not reach the published one")
+	_, span := earlyTracer.Start(context.Background(), "while published")
+	require.True(t, span.IsRecording(), "the early tracer does not reach the published provider")
+	span.End()
 
 	require.NoError(t, s.Shutdown(context.Background()))
+
+	_, span = earlyTracer.Start(context.Background(), "after the stop")
+	assert.False(t, span.IsRecording(), "the early tracer still records after the server stopped")
+	span.End()
 
 	carrier := injectedWith(t, early)
 	assert.NotContains(t, carrier, "traceparent", "the early propagator still carries the trace")
@@ -514,3 +506,152 @@ func TestService_ShutdownContextOfAProviderDoesNotEndWithTheCallers(t *testing.T
 type stopFunc func(context.Context) error
 
 func (f stopFunc) Shutdown(ctx context.Context) error { return f(ctx) }
+
+// fakeServer is a service that publishes the providers it is told to, cheaply.
+func fakeServer(tracer trace.TracerProvider) *Service {
+	s := quietService()
+	s.afterPreRun(func() func() { return publishTracerProvider(tracer) })
+	s.afterPreRun(func() func() { return publishMeterProvider(metricnoop.NewMeterProvider()) })
+	s.afterPreRun(func() func() { return publishPropagator(propagation.TraceContext{}) })
+	return s
+}
+
+// A server that stops writes nothing to the process-wide state, so the provider an
+// application installs while it stops stays, whichever of the two comes first:
+// there is no compare-and-swap to make a write on the way out safe.
+func TestService_ShutdownNeverOverwritesWhatTheApplicationInstalls(t *testing.T) {
+	setGlobals(t)
+	for range 300 {
+		s := fakeServer(tracenoop.NewTracerProvider())
+		s.Publish(context.Background())
+
+		own, ownMeter, ownPropagator := newMarked(), metricnoop.NewMeterProvider(), propagation.Baggage{}
+		start := make(chan struct{})
+		var installed sync.WaitGroup
+		installed.Add(1)
+		go func() {
+			defer installed.Done()
+			<-start
+			otel.SetTracerProvider(own)
+			otel.SetMeterProvider(ownMeter)
+			otel.SetTextMapPropagator(ownPropagator)
+		}()
+		close(start)
+		require.NoError(t, s.Shutdown(context.Background()))
+		installed.Wait()
+
+		require.Same(t, own, otel.GetTracerProvider(), "the application's tracer provider was replaced")
+		require.Equal(t, ownMeter, otel.GetMeterProvider(), "the application's meter provider was replaced")
+		require.Equal(t, ownPropagator, otel.GetTextMapPropagator(), "the application's propagator was replaced")
+	}
+}
+
+// countingProvider counts the spans it is asked to start.
+type countingProvider struct {
+	tracenoop.TracerProvider
+	started atomic.Int64
+}
+
+func (p *countingProvider) Tracer(string, ...trace.TracerOption) trace.Tracer {
+	return countingTracer{provider: p}
+}
+
+type countingTracer struct {
+	tracenoop.Tracer
+	provider *countingProvider
+}
+
+func (t countingTracer) Start(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
+	t.provider.started.Add(1)
+	return t.Tracer.Start(ctx, name, opts...)
+}
+
+// A tracer obtained from the process-wide provider, before or after the server
+// stopped, records nothing once it has: the spans do not reach the provider that
+// is being stopped.
+func TestService_TracersOfAStoppedServerDoNotReachItsProvider(t *testing.T) {
+	setGlobals(t)
+	provider := &countingProvider{}
+	s := fakeServer(provider)
+	s.Publish(context.Background())
+	handedOut := otel.Tracer("handed out while the server ran")
+	_, span := handedOut.Start(context.Background(), "while it ran")
+	span.End()
+	require.EqualValues(t, 1, provider.started.Load(), "a span did not reach the provider while the server ran")
+
+	require.NoError(t, s.Shutdown(context.Background()))
+
+	_, span = handedOut.Start(context.Background(), "after the stop")
+	span.End()
+	_, span = otel.Tracer("taken after the stop").Start(context.Background(), "after the stop")
+	span.End()
+	assert.EqualValues(t, 1, provider.started.Load(), "a span reached the provider of a stopped server")
+	_, meterIsNoop := isNoop()
+	assert.True(t, meterIsNoop, "a meter is handed out by a stopped server")
+}
+
+// The instruments an SDK meter provider has handed out cannot export anything once
+// it has been shut down, which is what stops the ones a retired provider leaves
+// behind: its reader is gone.
+func TestSDKInstrumentsOfAStoppedMeterProviderCannotBeCollected(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	counter, err := provider.Meter("probe").Int64Counter("calls")
+	require.NoError(t, err)
+	counter.Add(context.Background(), 1)
+	require.NoError(t, provider.Shutdown(context.Background()))
+
+	counter.Add(context.Background(), 5) // does not fail
+	var collected metricdata.ResourceMetrics
+	require.ErrorIs(t, reader.Collect(context.Background(), &collected), sdkmetric.ErrReaderShutdown)
+	assert.Empty(t, collected.ScopeMetrics)
+}
+
+// lockProbe is a log handler that notes, for the line it is asked about, whether
+// the service had its locks free while it was written.
+type lockProbe struct {
+	slog.Handler
+	service **Service
+	free    *atomic.Int32
+	asked   *atomic.Int32
+}
+
+//nolint:gocritic // the slog.Handler interface takes the record by value
+func (p lockProbe) Handle(ctx context.Context, record slog.Record) error {
+	if record.Message == "setting logger as global default" {
+		p.asked.Add(1)
+		if globalsMu.TryLock() {
+			if (*p.service).mu.TryLock() {
+				p.free.Add(1)
+				(*p.service).mu.Unlock()
+			}
+			globalsMu.Unlock()
+		}
+	}
+	return p.Handler.Handle(ctx, record)
+}
+
+func (p lockProbe) WithAttrs(attrs []slog.Attr) slog.Handler {
+	p.Handler = p.Handler.WithAttrs(attrs)
+	return p
+}
+
+// The line that says the logger became the default is written with no lock held:
+// a log handler is code of the application.
+func TestService_PublishSaysTheLoggerIsTheDefaultWithNoLockHeld(t *testing.T) {
+	setGlobals(t)
+	var service *Service
+	free, asked := new(atomic.Int32), new(atomic.Int32)
+	logger := slog.New(lockProbe{slog.NewTextHandler(io.Discard, nil), &service, free, asked})
+	cfg := config.NewConfig()
+	cfg.Telemetry.Logging.Enabled = true
+	cfg.Telemetry.Logging.Backend = backendGlobal
+	service = NewService(logger, cfg, prometheus.NewRegistry())
+	require.NoError(t, service.PreRun(context.Background()))
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+
+	service.Publish(context.Background())
+
+	assert.EqualValues(t, 1, asked.Load(), "the line was not written")
+	assert.EqualValues(t, 1, free.Load(), "the line was written with a lock held")
+}

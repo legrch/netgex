@@ -7,63 +7,106 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/metric"
+	metricembedded "go.opentelemetry.io/otel/metric/embedded"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+	traceembedded "go.opentelemetry.io/otel/trace/embedded"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 )
 
-// A server makes its providers the process-wide ones when it has started, and
-// when it stops it retires them: each global that is still the one it set is
-// replaced by a provider that does nothing. It does not put back what was there
-// before. The SDK binds its default providers to the first provider ever set, once
-// and for good, so the default proxies, if they were set again, would go on
-// delegating to a provider that has been stopped; and what a later server or the
-// application has set since is not this server's to take back. A global that is no
-// longer the one this server set is left alone, whoever owns it now.
+// A server makes its providers the process-wide ones when it has started, by
+// installing providers of its own that delegate to them, and when it stops it
+// retires those: they hand out providers that do nothing from then on. It writes
+// no global when it stops. OpenTelemetry has no compare-and-swap for its globals,
+// so a write on the way out, even one that first looks at what is there, can
+// overwrite a provider the application installed in the meantime; and what is not
+// written cannot be overwritten. What the application, or another server, set
+// after this server published stays as it is.
 //
-// Whatever the order two servers of one process stop in, the globals end as
-// providers that record nothing, or as the application's own, never as a provider
-// that has been stopped.
+// The SDK binds its default providers, the proxies that spans and instruments
+// taken before anything was set go through, to the first provider ever set, once
+// and for good. That is one of these providers: after its server has stopped,
+// whatever is bound to it records nothing, and the default providers are never
+// pointed at one that has been stopped.
 
-// globalsMu serializes every change a server makes to the process-wide state,
-// publishing and retiring alike, across all the servers of the process. A retire
-// is a compare and a replace: without one lock for the whole process, a server that
-// stops could replace, with a provider that does nothing, the provider another
-// server published between its compare and its replace. A per-server lock cannot
-// help, the servers do not share one. Publishing and retiring run with it held.
+// globalsMu serializes the publications of the servers of a process, so that two
+// servers that start together do not interleave their providers and their
+// propagators. Retiring writes nothing, and needs no lock.
 var globalsMu sync.Mutex
 
-// betweenCheckAndReplace runs in a retire after it found its global to be its own
-// and before it replaces it, the window globalsMu closes. It is a test seam.
-var betweenCheckAndReplace = func() {}
+// retirement is the flag of a published provider.
+type retirement struct{ atomic.Bool }
 
-// publishTracerProvider makes tp the process-wide tracer provider, and returns
-// the function that retires it.
+// retirableTracerProvider is the tracer provider a server sets: it delegates to the
+// server's own, until it is retired.
+type retirableTracerProvider struct {
+	traceembedded.TracerProvider
+	delegate trace.TracerProvider
+	retired  *retirement
+}
+
+// Tracer returns a tracer that records nothing once the provider is retired.
+func (p *retirableTracerProvider) Tracer(name string, opts ...trace.TracerOption) trace.Tracer {
+	if p.retired.Load() {
+		return tracenoop.NewTracerProvider().Tracer(name, opts...)
+	}
+	return &retirableTracer{delegate: p.delegate.Tracer(name, opts...), retired: p.retired, name: name, opts: opts}
+}
+
+// retirableTracer is a tracer of a retirable provider: the ones already handed out
+// stop recording when it is retired, and do not reach the provider that stops.
+type retirableTracer struct {
+	traceembedded.Tracer
+	delegate trace.Tracer
+	retired  *retirement
+	name     string
+	opts     []trace.TracerOption
+}
+
+// Start starts a span that records nothing once the provider is retired.
+func (t *retirableTracer) Start(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
+	if t.retired.Load() {
+		return tracenoop.NewTracerProvider().Tracer(t.name, t.opts...).Start(ctx, name, opts...)
+	}
+	return t.delegate.Start(ctx, name, opts...)
+}
+
+// publishTracerProvider makes a provider that delegates to tp the process-wide
+// tracer provider, and returns the function that retires it.
 func publishTracerProvider(tp trace.TracerProvider) (retire func()) {
-	otel.SetTracerProvider(tp)
-	return func() {
-		if same(otel.GetTracerProvider(), tp) {
-			betweenCheckAndReplace()
-			otel.SetTracerProvider(tracenoop.NewTracerProvider())
-		}
-	}
+	retired := new(retirement)
+	otel.SetTracerProvider(&retirableTracerProvider{delegate: tp, retired: retired})
+	return func() { retired.Store(true) }
 }
 
-// publishMeterProvider makes mp the process-wide meter provider, and returns
-// the function that retires it.
+// retirableMeterProvider is the meter provider a server sets. Its instruments are
+// the ones of the server's own provider, which stops when the server does, and
+// which hands out instruments that do nothing from then on: the provider is shut
+// down right after it is retired, and its readers with it.
+type retirableMeterProvider struct {
+	metricembedded.MeterProvider
+	delegate metric.MeterProvider
+	retired  *retirement
+}
+
+// Meter returns a meter that does nothing once the provider is retired.
+func (p *retirableMeterProvider) Meter(name string, opts ...metric.MeterOption) metric.Meter {
+	if p.retired.Load() {
+		return metricnoop.NewMeterProvider().Meter(name, opts...)
+	}
+	return p.delegate.Meter(name, opts...)
+}
+
+// publishMeterProvider makes a provider that delegates to mp the process-wide
+// meter provider, and returns the function that retires it.
 func publishMeterProvider(mp metric.MeterProvider) (retire func()) {
-	otel.SetMeterProvider(mp)
-	return func() {
-		if same(otel.GetMeterProvider(), mp) {
-			betweenCheckAndReplace()
-			otel.SetMeterProvider(metricnoop.NewMeterProvider())
-		}
-	}
+	retired := new(retirement)
+	otel.SetMeterProvider(&retirableMeterProvider{delegate: mp, retired: retired})
+	return func() { retired.Store(true) }
 }
 
-// publishedPropagator is the propagator a server sets. It is a pointer type, which
-// can be compared: the composite propagator is a slice. Once it is retired it does
+// publishedPropagator is the propagator a server sets. Once it is retired it does
 // nothing, even in the hands of whoever took it before it was set: the SDK's
 // default propagator is a proxy that is bound to the first propagator ever set,
 // for good, and so keeps delegating to it after the server is gone.
@@ -97,28 +140,9 @@ func (p *publishedPropagator) Fields() []string {
 }
 
 // publishPropagator makes p the process-wide propagator, and returns the function
-// that retires it: it injects and extracts nothing from then on, and if it is
-// still the global one it is replaced by a propagator that does nothing.
+// that retires it.
 func publishPropagator(p propagation.TextMapPropagator) (retire func()) {
 	published := &publishedPropagator{inner: p}
 	otel.SetTextMapPropagator(published)
-	return func() {
-		// Whoever holds it, even if it is no longer the global one
-		published.retired.Store(true)
-		if same(otel.GetTextMapPropagator(), propagation.TextMapPropagator(published)) {
-			betweenCheckAndReplace()
-			otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator())
-		}
-	}
-}
-
-// same reports whether two values are the same one. Values of a type that cannot
-// be compared are not.
-func same[T any](a, b T) (equal bool) {
-	defer func() {
-		if recover() != nil {
-			equal = false
-		}
-	}()
-	return any(a) == any(b)
+	return func() { published.retired.Store(true) }
 }
