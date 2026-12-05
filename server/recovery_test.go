@@ -320,3 +320,31 @@ func TestServer_SurvivesAPanickingLogHandler(t *testing.T) {
 		require.NoError(t, r.stop(t))
 	})
 }
+
+// poisoned is an error of the application whose methods panic when the receiver
+// is nil, which it is when a function returns a typed nil pointer as an error.
+type poisoned struct{ code codes.Code }
+
+func (p *poisoned) Error() string              { return p.code.String() }
+func (p *poisoned) GRPCStatus() *status.Status { return status.New(p.code, "poisoned") }
+
+func noPoison() error {
+	var p *poisoned
+	return p
+}
+
+// Reading the code of an error is code of the application: with request logging
+// on, a handler that returns a typed nil error whose GRPCStatus panics does not
+// end the process, and the call gets codes.Internal.
+func TestServer_RequestLoggingSurvivesAnErrorThatPanicsWhenRead(t *testing.T) {
+	logs := &logBuffer{}
+	r := start(t, WithLogger(logs.logger()), WithRequestLogging(true),
+		WithServices(calls{noPoison}))
+	conn := dial(t, r.grpcAddress)
+
+	assertRecovered(t, callUnary(t, conn))
+	assertRecovered(t, callStream(t, conn))
+
+	assert.Equal(t, 1, countLines(logs.String(), `msg=rpc`, "method="+unaryMethod, "code=Internal"))
+	require.NoError(t, r.stop(t))
+}

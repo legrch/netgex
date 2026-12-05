@@ -366,7 +366,7 @@ func joinErrors(errs []error) error {
 func (s *Server) buildProcesses() (processes []Process, healthServer *health.Server, publish func()) {
 	processes = slices.Clone(s.processes)
 	publish = func() {}
-	// The chain, outermost first: the outer recovery and request logging, then
+	// The chain, outermost first: the outer recovery, then request logging, then
 	// what the telemetry service records, then a middle recovery, then the
 	// interceptors of the application, then the inner recovery, then the handler.
 	// Telemetry is ahead of the application's interceptors so that a call one of
@@ -407,21 +407,23 @@ func (s *Server) buildProcesses() (processes []Process, healthServer *health.Ser
 	unary = append(unary, s.grpcUnaryServerInterceptors...)
 	stream = append(stream, s.grpcStreamServerInterceptors...)
 
-	// Logging is outermost, so it records the code the caller receives
-	if s.cfg.RequestLogging {
-		outerUnary = append(outerUnary, interceptor.UnaryLogging(s.logger))
-		outerStream = append(outerStream, interceptor.StreamLogging(s.logger))
-	}
-
 	// Recovery goes in three places: next to the handler, so that everything
 	// around it sees an ordinary Internal error, below telemetry (above), for a
-	// panic in an interceptor of the application, and outermost, for one in the
-	// logging, the telemetry or an interceptor passed as a server option
+	// panic in an interceptor of the application, and outermost, around the
+	// logging too, for a panic in the logging, in the telemetry or in an
+	// interceptor passed as a server option
 	if recovery != nil {
 		unary = append(unary, recovery.Unary())
 		stream = append(stream, recovery.Stream())
 		outerUnary = append(outerUnary, recovery.Unary())
 		outerStream = append(outerStream, recovery.Stream())
+	}
+
+	// Request logging comes right after the outer recovery, so it records the code
+	// the caller receives
+	if s.cfg.RequestLogging {
+		outerUnary = append(outerUnary, interceptor.UnaryLogging(s.logger))
+		outerStream = append(outerStream, interceptor.StreamLogging(s.logger))
 	}
 
 	serverOptions := append([]grpc.ServerOption{
