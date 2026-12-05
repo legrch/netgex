@@ -354,11 +354,15 @@ func joinErrors(errs []error) error {
 func (s *Server) buildProcesses() ([]Process, *health.Server) {
 	processes := slices.Clone(s.processes)
 	// The chain, outermost first: the outer recovery and request logging, then
-	// what the telemetry service records, then the interceptors of the
-	// application, then the inner recovery, then the handler. Telemetry is ahead
-	// of the application's interceptors so that a call one of them rejects, an
-	// authentication interceptor's Unauthenticated, still gets its span and
-	// its metric.
+	// what the telemetry service records, then a middle recovery, then the
+	// interceptors of the application, then the inner recovery, then the handler.
+	// Telemetry is ahead of the application's interceptors so that a call one of
+	// them rejects, an authentication interceptor's Unauthenticated, still gets
+	// its span and its metric. The middle recovery is there for the same reason
+	// when one of them panics: the call becomes an Internal error below telemetry
+	// and logging, which record it like any other. A panic is counted and logged
+	// where it is first recovered, and the recoveries around that point see a call
+	// that returned.
 	var unary []grpc.UnaryServerInterceptor
 	var stream []grpc.StreamServerInterceptor
 	registry := prometheus.NewRegistry()
@@ -378,6 +382,14 @@ func (s *Server) buildProcesses() ([]Process, *health.Server) {
 		unary = append(unary, telemetryService.GetUnaryInterceptors()...)
 		stream = append(stream, telemetryService.GetStreamInterceptors()...)
 	}
+
+	var recovery *interceptor.Recovery
+	if !s.cfg.RecoveryDisabled {
+		recovery = interceptor.NewRecovery(s.logger, registry, s.panicHandler)
+		registered = append(registered, recovery.Expect)
+		unary = append(unary, recovery.Unary())
+		stream = append(stream, recovery.Stream())
+	}
 	unary = append(unary, s.grpcUnaryServerInterceptors...)
 	stream = append(stream, s.grpcStreamServerInterceptors...)
 
@@ -387,12 +399,11 @@ func (s *Server) buildProcesses() ([]Process, *health.Server) {
 		outerStream = append(outerStream, interceptor.StreamLogging(s.logger))
 	}
 
-	// Recovery goes at both ends of the chain: next to the handler, so that
-	// everything around it sees an ordinary Internal error, and outermost, for a
-	// panic in an interceptor
-	if !s.cfg.RecoveryDisabled {
-		recovery := interceptor.NewRecovery(s.logger, registry, s.panicHandler)
-		registered = append(registered, recovery.Expect)
+	// Recovery goes in three places: next to the handler, so that everything
+	// around it sees an ordinary Internal error, below telemetry (above), for a
+	// panic in an interceptor of the application, and outermost, for one in the
+	// logging, the telemetry or an interceptor passed as a server option
+	if recovery != nil {
 		unary = append(unary, recovery.Unary())
 		stream = append(stream, recovery.Stream())
 		outerUnary = append(outerUnary, recovery.Unary())
@@ -446,8 +457,10 @@ func (s *Server) buildProcesses() ([]Process, *health.Server) {
 
 	processes = append(processes, grpcServer, gatewayServer)
 
-	// Processes stop in reverse order, so the diagnostic servers come first: a
-	// running profile must not spend the time the application has to drain
+	// Processes stop in reverse order, so the diagnostic servers, which are first
+	// here, stop last: a scrape or a profile of a server that is draining is
+	// when it is most wanted. Telemetry stops before them, and has its last
+	// metrics exposed until then
 	diagnostics := []Process{metricsServer}
 	if s.cfg.PprofEnabled {
 		diagnostics = append(diagnostics, pprof.NewServer(s.logger, s.cfg.PprofAddress))

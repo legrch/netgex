@@ -119,3 +119,60 @@ func TestServer_RejectedCallsAreMeasured(t *testing.T) {
 	assert.True(t, c.saw(unaryMethod), "the rejected call produced no span")
 	assert.True(t, c.saw(streamMethod), "the rejected stream produced no span")
 }
+
+// A panic in an interceptor of the application becomes an Internal error below
+// telemetry and request logging: the call has its metric, its span with an error
+// status and its completion line, and the panic is counted once.
+func TestServer_PanicsInApplicationInterceptorsAreMeasured(t *testing.T) {
+	previous := otel.GetTracerProvider()
+	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+
+	boom := func(context.Context, any, *grpc.UnaryServerInfo, grpc.UnaryHandler) (any, error) { panic("boom") }
+	boomStream := func(any, grpc.ServerStream, *grpc.StreamServerInfo, grpc.StreamHandler) error { panic("boom") }
+
+	logs := &logBuffer{}
+	c := &collector{}
+	endpoint := httptest.NewServer(c)
+	t.Cleanup(endpoint.Close)
+
+	r := start(t, WithLogger(logs.logger()), WithRequestLogging(true),
+		WithTelemetry(), WithOTEL(strings.TrimPrefix(endpoint.URL, "http://"), true),
+		WithMetricsBackend("prometheus", ""), WithTracingBackend("otlp", strings.TrimPrefix(endpoint.URL, "http://")),
+		WithGRPCUnaryInterceptors(boom), WithGRPCStreamInterceptors(boomStream),
+		WithServices(calls{func() error { return nil }}))
+	conn := dial(t, r.grpcAddress)
+	assertRecovered(t, callUnary(t, conn))
+	assertRecovered(t, callStream(t, conn))
+
+	_, body := get(t, r.metricsURL+"/metrics")
+	assert.Contains(t, body, `netgex_grpc_requests_total{method="`+unaryMethod+`",status="Internal"} 1`)
+	assert.Contains(t, body, `netgex_grpc_stream_requests_total{method="`+streamMethod+`",status="Internal"} 1`)
+	assert.Contains(t, body, `netgex_grpc_panics_total{method="`+unaryMethod+`"} 1`, "counted once, not twice and not never")
+	assert.Contains(t, body, `netgex_grpc_panics_total{method="`+streamMethod+`"} 1`)
+
+	require.NoError(t, r.stop(t)) // flushes the spans
+	assert.True(t, c.saw(unaryMethod), "the call produced no span")
+	assert.True(t, c.saw("internal error"), "the span does not carry the error status")
+
+	for _, method := range []string{unaryMethod, streamMethod} {
+		assert.Equal(t, 1, countLines(logs.String(), `msg=rpc`, "method="+method, "code=Internal"),
+			"one completion line for %s", method)
+		assert.Equal(t, 1, countLines(logs.String(), `msg="panic in interceptor or handler"`, "method="+method),
+			"the panic is logged once for %s", method)
+	}
+}
+
+// countLines counts the log lines that contain every one of the parts.
+func countLines(text string, parts ...string) int {
+	count := 0
+lines:
+	for _, line := range strings.Split(text, "\n") {
+		for _, part := range parts {
+			if !strings.Contains(line, part) {
+				continue lines
+			}
+		}
+		count++
+	}
+	return count
+}
