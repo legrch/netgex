@@ -253,7 +253,7 @@ func (s *Server) Run(ctx context.Context) error {
 	cancelRun()
 	shutdownErrs := s.shutdown(ctx, processes)
 
-	// Said once the stop is under way: the log handler is code of the application
+	// Said after the stop: the log handler is code of the application
 	var errs []error
 	if failure != nil {
 		s.logSafely(func() { s.logger.Error("process error", "error", failure) })
@@ -289,7 +289,7 @@ func (s *Server) runProcess(
 	err := process.Run(runCtx)
 	returned = true
 	if err != nil {
-		if endedByStop(stopping.Load() || ctx.Err() != nil, err) {
+		if endedByStop(stopping.Load() || ctx.Err() != nil, err) || endedWithContext(ctx, err) {
 			s.logDropped(index, err)
 			return
 		}
@@ -360,6 +360,10 @@ var ErrRunDidNotReturn = errors.New("process Run did not return")
 // Run method has not returned by the time the server gave up waiting for it after
 // stopping it. The error names the process by its index. Test for it with
 // errors.Is.
+//
+// Run returns without that process, and does not stop it: its goroutine, and one
+// goroutine of the server that waits for it, stay until the stuck Run returns, if it
+// ever does, and the process should end after this error.
 var ErrProcessStillRunning = errors.New("process still running after it was stopped")
 
 // ErrShutdownTimeout is wrapped by the error Run returns for a process whose
@@ -382,6 +386,17 @@ func endedByStop(stopping bool, err error) bool {
 	return stopping && onlyAStop(err)
 }
 
+// endedWithContext reports whether a Run that returned err did so with the error of
+// the caller's context, once that context has ended: a worker that holds it and returns
+// its Err() has been stopped by it, whether that is context.Canceled or
+// context.DeadlineExceeded, which is not a stop on any other occasion. The error may be
+// wrapped as for any stop. A deadline that the worker has of its own is a failure, and
+// so is the error of a context that has not ended.
+func endedWithContext(ctx context.Context, err error) bool {
+	ctxErr := ctx.Err()
+	return ctxErr != nil && stopChain(err, ctxErr)
+}
+
 // maxStopChain bounds the walk of onlyAStop: a chain of wrappers that long, or
 // one that leads back to itself, is not a stop.
 const maxStopChain = 64
@@ -401,7 +416,11 @@ const maxStopChain = 64
 // are code of the application, and they run under one recover: a panic in any of
 // them makes the answer false, wherever in the chain it is, and whatever the nodes
 // before it said.
-func onlyAStop(err error) (stop bool) {
+func onlyAStop(err error) bool { return stopChain(err, nil) }
+
+// stopChain is onlyAStop, where the error of a context that has ended, also, counts
+// as an error of a stop too.
+func stopChain(err, also error) (stop bool) {
 	defer func() {
 		if recover() != nil {
 			stop = false
@@ -416,7 +435,7 @@ func onlyAStop(err error) (stop bool) {
 			return false // it carries more than a stop
 		}
 		var explicit bool
-		last, explicit = isStop(err)
+		last, explicit = isStop(err, also)
 		if explicit && !last {
 			return false // it says it is something other than a cancellation
 		}
@@ -433,11 +452,15 @@ func onlyAStop(err error) (stop bool) {
 // context.Canceled, http.ErrServerClosed and grpc.ErrServerStopped, or a status
 // error with codes.Canceled, which is what a gRPC client call, or a handler that
 // passes on the error of one, returns when its context ends. It also reports
-// whether err carries a status of its own, whatever its code. GRPCStatus is code
+// whether err carries a status of its own, whatever its code. also is the error of a
+// context that has ended, if there is one, and is one of a stop as well. GRPCStatus is code
 // of the application, and its panic is that of the caller to recover.
-func isStop(err error) (stop, explicit bool) {
+func isStop(err, also error) (stop, explicit bool) {
 	switch err { //nolint:errorlint // the sentinels are compared by identity on purpose
 	case context.Canceled, http.ErrServerClosed, grpc.ErrServerStopped:
+		return true, false
+	}
+	if also != nil && same(err, also) {
 		return true, false
 	}
 	withStatus, ok := err.(interface{ GRPCStatus() *status.Status })

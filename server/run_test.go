@@ -353,11 +353,18 @@ func TestJoinErrors(t *testing.T) {
 
 // workerEnding is a process that returns what its context says when it ends, as
 // a worker that does `case <-ctx.Done(): return ctx.Err()` does.
-type workerEnding struct{ err func(context.Context) error }
+// started, when set, is closed once Run has begun.
+type workerEnding struct {
+	err     func(context.Context) error
+	started chan struct{}
+}
 
 func (workerEnding) PreRun(context.Context) error   { return nil }
 func (workerEnding) Shutdown(context.Context) error { return nil }
 func (w workerEnding) Run(ctx context.Context) error {
+	if w.started != nil {
+		close(w.started)
+	}
 	<-ctx.Done()
 	return w.err(ctx)
 }
@@ -384,10 +391,12 @@ func TestServer_CleanStopIsNotAFailure(t *testing.T) {
 		"http.ErrServerClosed": func(context.Context) error { return http.ErrServerClosed },
 	} {
 		t.Run(name, func(t *testing.T) {
-			srv := newRunServer(t, workerEnding{ending})
+			started := make(chan struct{})
+			srv := newRunServer(t, workerEnding{err: ending, started: started})
 			ctx, cancel := context.WithCancel(context.Background())
 			result := make(chan error, 1)
 			go func() { result <- srv.Run(ctx) }()
+			receive(t, started) // it is the stop that ends the worker, not a Run that never began
 			cancel()
 
 			require.NoError(t, receive(t, result))
@@ -395,14 +404,64 @@ func TestServer_CleanStopIsNotAFailure(t *testing.T) {
 	}
 }
 
+// A worker that holds the context of the caller, and returns its error once it has
+// ended, has been stopped by it: that is context.Canceled for a cancellation and
+// context.DeadlineExceeded for a deadline. The deadline of a worker's own, or an
+// error of a context that has not ended, is a failure.
+func TestServer_WorkerReturningTheCallersContextErrorIsAStop(t *testing.T) {
+	t.Run("deadline", func(t *testing.T) {
+		for name, wrap := range map[string]func(error) error{
+			"bare":    func(err error) error { return err },
+			"wrapped": func(err error) error { return fmt.Errorf("worker: %w", err) },
+		} {
+			t.Run(name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				started := make(chan struct{})
+				srv := newRunServer(t, workerEnding{err: func(context.Context) error { return wrap(ctx.Err()) }, started: started})
+				result := make(chan error, 1)
+				go func() { result <- srv.Run(ctx) }()
+				receive(t, started)
+
+				require.NoError(t, receive(t, result))
+				require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded, "this test needs a deadline")
+			})
+		}
+	})
+
+	t.Run("cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		started := make(chan struct{})
+		srv := newRunServer(t, workerEnding{err: func(context.Context) error { return ctx.Err() }, started: started})
+		result := make(chan error, 1)
+		go func() { result <- srv.Run(ctx) }()
+		receive(t, started)
+		cancel()
+
+		require.NoError(t, receive(t, result))
+	})
+
+	t.Run("a deadline of the worker's own is a failure", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		started := make(chan struct{})
+		srv := newRunServer(t, workerEnding{err: func(context.Context) error { return context.DeadlineExceeded }, started: started})
+		result := make(chan error, 1)
+		go func() { result <- srv.Run(ctx) }()
+		receive(t, started)
+		cancel()
+
+		require.ErrorIs(t, receive(t, result), context.DeadlineExceeded)
+	})
+}
+
 // When a process really fails, the neighbors that end because of it with
 // context.Canceled are not part of the error: it stays the one failure.
 func TestServer_NeighborsCanceledByAFailureAreNotReported(t *testing.T) {
 	boom := errors.New("boom")
 	srv := newRunServer(t,
-		workerEnding{func(ctx context.Context) error { return ctx.Err() }},
+		workerEnding{err: func(ctx context.Context) error { return ctx.Err() }},
 		failing{boom},
-		workerEnding{func(context.Context) error { return http.ErrServerClosed }},
+		workerEnding{err: func(context.Context) error { return http.ErrServerClosed }},
 	)
 
 	result := make(chan error, 1)
@@ -419,7 +478,7 @@ func TestServer_NeighborsCanceledByAFailureAreNotReported(t *testing.T) {
 // An error other than those of a stop, returned after the stop, is a failure.
 func TestServer_OtherErrorAfterTheStopIsAFailure(t *testing.T) {
 	late := errors.New("failed while stopping")
-	srv := newRunServer(t, workerEnding{func(context.Context) error { return late }})
+	srv := newRunServer(t, workerEnding{err: func(context.Context) error { return late }})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancelOnceStarted(srv, cancel)
 	result := make(chan error, 1)
@@ -790,7 +849,7 @@ func TestServer_JoinedFlushErrorAfterStopIsReturned(t *testing.T) {
 		"stopped":  grpc.ErrServerStopped,
 	} {
 		t.Run(name, func(t *testing.T) {
-			srv := newRunServer(t, workerEnding{func(context.Context) error { return errors.Join(stop, flushErr) }})
+			srv := newRunServer(t, workerEnding{err: func(context.Context) error { return errors.Join(stop, flushErr) }})
 
 			require.ErrorIs(t, runUntilCanceled(t, srv), flushErr)
 		})

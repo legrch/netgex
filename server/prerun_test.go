@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -135,9 +136,11 @@ func TestServer_PanicNilInPreRunIsNotASuccessfulStart(t *testing.T) {
 }
 
 // callerWorker is a process that watches the caller's context, not the one the
-// server gives it, and returns its error when it ends.
+// server gives it, and returns its error when told to, which the test does once that
+// context says it has ended.
 type callerWorker struct {
 	caller   context.Context
+	proceed  chan struct{}
 	returned chan struct{}
 }
 
@@ -145,40 +148,37 @@ func (callerWorker) PreRun(context.Context) error   { return nil }
 func (callerWorker) Shutdown(context.Context) error { return nil }
 func (w callerWorker) Run(context.Context) error {
 	defer close(w.returned)
-	<-w.caller.Done()
+	<-w.proceed
 	return w.caller.Err()
 }
 
-// gateOnLog is a log handler that holds back one message until the gate is open,
-// and a little after it.
-type gateOnLog struct {
-	slog.Handler
-	msg  string
-	gate <-chan struct{}
+// lateDone is a context that reports its end through Err first, and closes Done later,
+// when the test says so: for a while a process can see the end of it that the server,
+// which waits on Done, has not noticed.
+type lateDone struct {
+	context.Context
+	ended atomic.Bool
+	done  chan struct{}
 }
 
-//nolint:gocritic // the slog.Handler interface takes the record by value
-func (h gateOnLog) Handle(ctx context.Context, record slog.Record) error {
-	if record.Message == h.msg {
-		<-h.gate
-		time.Sleep(100 * time.Millisecond)
+func (c *lateDone) Done() <-chan struct{} { return c.done }
+func (c *lateDone) Err() error {
+	if c.ended.Load() {
+		return context.Canceled
 	}
-	return h.Handler.Handle(ctx, record)
+	return nil
 }
 
 // A process that watches the caller's context and returns its error the moment it
 // ends, before the server has noticed and said it is stopping, has done what it was
-// asked to: the caller's context ending is a stop as much as the flag is. The
-// server is held back until the process has returned, so that it is always first.
+// asked to: the caller's context ending is a stop as much as the flag is. The server
+// is held where it waits for Done, which closes after the process has returned, so
+// that the process is always first.
 func TestServer_ProcessReturningTheCallersErrorBeforeTheServerNoticesHasNotFailed(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	worker := callerWorker{caller: ctx, returned: make(chan struct{})}
-	logger := slog.New(gateOnLog{
-		Handler: slog.NewTextHandler(io.Discard, nil), msg: "context canceled, stopped", gate: worker.returned,
-	})
+	ctx := &lateDone{Context: context.Background(), done: make(chan struct{})}
+	worker := callerWorker{caller: ctx, proceed: make(chan struct{}), returned: make(chan struct{})}
 	srv := NewServer(
-		WithLogger(logger),
+		WithLogger(quietLogger()),
 		WithGRPCAddress(freeAddress(t)),
 		WithHTTPAddress(freeAddress(t)),
 		WithMetricsAddress(freeAddress(t)),
@@ -189,7 +189,12 @@ func TestServer_ProcessReturningTheCallersErrorBeforeTheServerNoticesHasNotFaile
 	result := make(chan error, 1)
 	go func() { result <- srv.Run(ctx) }()
 	time.Sleep(3 * StartupDelay)
-	cancel()
+
+	ctx.ended.Store(true)
+	close(worker.proceed)
+	receive(t, worker.returned)
+	time.Sleep(200 * time.Millisecond) // the server has looked at what the process returned
+	close(ctx.done)
 
 	require.NoError(t, receive(t, result), "a process that returned the error of the caller's context failed")
 }

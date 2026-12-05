@@ -294,8 +294,7 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 
 	if err := s.prepare(ctx); err != nil {
-		// Not logged here: the server logs the error of a process, once its stop is
-		// under way
+		// Not logged here: the server logs the error of a process, after the stop
 		return err
 	}
 
