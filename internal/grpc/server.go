@@ -150,6 +150,9 @@ func WithRegisteredHook(hook func(map[string]grpc.ServiceInfo)) Option {
 	}
 }
 
+// ErrRunBeforePreRun is returned by Run on a server that was not prepared.
+var ErrRunBeforePreRun = errors.New("Run before PreRun") //nolint:revive,staticcheck // names the call, as Go's own "Close before Open" do
+
 // PreRun prepares the gRPC server and binds its address
 func (s *Server) PreRun(_ context.Context) error {
 	lis, err := net.Listen("tcp", s.address)
@@ -238,12 +241,10 @@ func newServer(opts []grpc.ServerOption) (srv *grpc.Server, ok bool) {
 
 // Run starts the gRPC server
 func (s *Server) Run(_ context.Context) error {
+	// The address is bound, and the server built, in PreRun
 	lis := s.listener
-	if lis == nil {
-		var err error
-		if lis, err = net.Listen("tcp", s.address); err != nil {
-			return fmt.Errorf("failed to listen: %w", err)
-		}
+	if lis == nil || s.server == nil {
+		return ErrRunBeforePreRun
 	}
 
 	// Whoever registered a service on the server after PreRun is counted in as

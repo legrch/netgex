@@ -88,7 +88,7 @@ func TestServer_PreRun(t *testing.T) {
 	// Arrange
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	closeTimeout := 5 * time.Second
-	address := ":50051"
+	address := "127.0.0.1:0"
 
 	registrar1 := mocksvc.NewRegistrar(t)
 	registrar1.EXPECT().RegisterGRPC(mock.Anything).Return()
@@ -107,6 +107,7 @@ func TestServer_PreRun(t *testing.T) {
 
 	// Assert
 	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, srv.Shutdown(context.Background())) })
 	assert.NotNil(t, srv.server)
 }
 
@@ -279,4 +280,12 @@ func TestServer_Shutdown_Timeout(t *testing.T) {
 
 	// Clean up the original server
 	originalServer.Stop()
+}
+
+// A server that was not prepared has neither an address nor a gRPC server: Run
+// says so, rather than binding one itself.
+func TestServer_RunBeforePreRun(t *testing.T) {
+	srv := NewServer(slog.New(slog.NewJSONHandler(io.Discard, nil)), time.Second, "127.0.0.1:0")
+
+	require.ErrorIs(t, srv.Run(context.Background()), ErrRunBeforePreRun)
 }
