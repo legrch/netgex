@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/sdk/resource"
@@ -87,7 +86,7 @@ func (s *Service) setupTracing(ctx context.Context) error {
 
 	// The global provider serves spans started with otel.Tracer. The spans of
 	// this server's calls use tp itself, whatever the global one becomes.
-	s.afterPreRun(func() { otel.SetTracerProvider(tp) })
+	s.afterPreRun(func() func() { return tracerProviders.claim(tp) })
 	s.tracer = tp
 	s.traces = tp
 

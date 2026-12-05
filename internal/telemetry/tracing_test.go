@@ -94,9 +94,15 @@ func TestService_CallSpansStayWithTheirServer(t *testing.T) {
 
 			first, firstCollector := startTracing(t, unified)
 			second, secondCollector := startTracing(t, unified)
+			// Both are published, so that the second one really takes the global
+			// provider from the first and gives it back when it stops
+			first.Publish()
+			second.Publish()
+			require.Same(t, second.traces, otel.GetTracerProvider(), "the second server did not take the global provider")
 
 			call(t, first, "/test.First/Early")
 			require.NoError(t, second.Shutdown(context.Background()))
+			assert.Same(t, first.traces, otel.GetTracerProvider(), "the first server's provider is not the global one again")
 			call(t, first, "/test.First/Late")
 			require.NoError(t, first.Shutdown(context.Background()))
 

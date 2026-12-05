@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/sdk/metric"
@@ -63,7 +62,7 @@ func (s *Service) setupMetrics(ctx context.Context) error {
 		)
 
 		// Made global by PreRun once everything has succeeded
-		s.afterPreRun(func() { otel.SetMeterProvider(mp) })
+		s.afterPreRun(func() func() { return meterProviders.claim(mp) })
 		s.meter = mp
 		s.logger.Info("initialized OTLP metrics exporter", "endpoint", cfg.Endpoint)
 

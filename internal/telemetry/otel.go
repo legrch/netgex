@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
@@ -111,12 +110,16 @@ func (s *Service) setupOTELTracing(
 	)
 
 	// Made global by PreRun once everything has succeeded
-	s.afterPreRun(func() {
-		otel.SetTracerProvider(tp)
-		otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+	s.afterPreRun(func() func() {
+		releaseTracer := tracerProviders.claim(tp)
+		releasePropagator := propagators.claim(&publishedPropagator{propagation.NewCompositeTextMapPropagator(
 			propagation.TraceContext{},
 			propagation.Baggage{},
-		))
+		)})
+		return func() {
+			releasePropagator()
+			releaseTracer()
+		}
 	})
 
 	s.logger.Info("OTLP tracing initialized",
@@ -161,7 +164,7 @@ func (s *Service) setupOTELMetrics(
 	)
 
 	// Made global by PreRun once everything has succeeded
-	s.afterPreRun(func() { otel.SetMeterProvider(mp) })
+	s.afterPreRun(func() func() { return meterProviders.claim(mp) })
 
 	s.logger.Info("OTLP metrics initialized",
 		"endpoint", cfg.Endpoint)

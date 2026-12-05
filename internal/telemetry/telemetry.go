@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -23,9 +24,11 @@ const (
 	backendGlobal     = "global"
 )
 
-// expiredShutdownGrace is how long the providers get to stop when the context
-// they were given has ended already.
-const expiredShutdownGrace = 2 * time.Second
+// shutdownGrace is how long a provider gets to stop, flushing what it holds,
+// when the context it would be given has ended already. It is shorter than the
+// allowance the server gives a Shutdown beyond its close timeout, so that a
+// provider whose turn comes after the deadline has passed still fits in it.
+const shutdownGrace = time.Second
 
 // Service represents the telemetry service which handles tracing, metrics, logging, and profiling
 type Service struct {
@@ -44,9 +47,13 @@ type Service struct {
 	profiler interface{ Stop() error }
 	// otelProvider is the unified OpenTelemetry provider if enabled
 	otelProvider interface{ Shutdown(context.Context) error }
+	// mu guards publish and released
+	mu sync.Mutex
 	// publish are the changes to the process-wide OpenTelemetry state that
-	// PreRun prepares and Publish makes
-	publish []func()
+	// PreRun prepares and Publish makes; each returns the function that undoes it
+	publish []func() (release func())
+	// released are those functions, once Publish has made the changes
+	released []func()
 	// served is what call metrics may be labeled with; any other method is
 	// recorded as rpcmethod.Unknown
 	served rpcmethod.Set
@@ -122,25 +129,47 @@ func (s *Service) PreRun(ctx context.Context) (err error) {
 	return nil
 }
 
-// Publish makes the providers the process-wide OpenTelemetry ones. It is called
-// once the whole server has been prepared, not at the end of PreRun: a server
-// that fails to start after this service was prepared, over a port that is taken,
-// would otherwise leave the globals, which the SDK binds the first time they
-// are set, pointing at providers that are about to be stopped.
+// Publish makes the providers the process-wide OpenTelemetry ones, until
+// Shutdown gives the process back what it had. It is called once the whole
+// server has been prepared, not at the end of PreRun: a server that fails to start
+// after this service was prepared, over a port that is taken, would otherwise
+// leave the globals, which the SDK binds the first time they are set, pointing at
+// providers that are about to be stopped.
 func (s *Service) Publish() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	for _, set := range s.publish {
-		set()
+		s.released = append(s.released, set())
 	}
 	s.publish = nil
 }
 
+// unpublish gives the process-wide state back, newest change first, wherever it
+// is still the one this service made. It runs before the providers are stopped:
+// a global must never point at a provider that is no longer running.
+func (s *Service) unpublish() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for i := len(s.released) - 1; i >= 0; i-- {
+		s.released[i]()
+	}
+	s.released = nil
+	s.publish = nil
+}
+
 // afterPreRun queues a change to the process-wide OpenTelemetry state, which
-// PreRun makes only when everything it sets up has succeeded.
+// Publish makes once everything PreRun sets up has succeeded. set returns the
+// function that gives the previous state back.
 //
 // It matters because the SDK binds its default providers to the first provider
 // ever set, once, and cannot unbind them: a provider published and then stopped
 // by a later failure would stay behind every tracer taken before it was set.
-func (s *Service) afterPreRun(set func()) {
+func (s *Service) afterPreRun(set func() (release func())) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	s.publish = append(s.publish, set)
 }
 
@@ -155,38 +184,34 @@ func (*Service) Run(ctx context.Context) error {
 func (s *Service) Shutdown(ctx context.Context) error {
 	s.logger.Info("shutting down telemetry services")
 
-	// The SDK's providers look at the context before they stop their workers: one
-	// that has ended already makes Shutdown mark the provider as shut down and
-	// return, and the batch processor goes on running for good, with nothing left
-	// that could stop it. They get a short time of their own instead.
-	if ctx.Err() != nil {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), expiredShutdownGrace)
-		defer cancel()
-	}
+	// First the process gets its own providers back
+	s.unpublish()
 
 	var errs []error
-
-	// Shutdown tracing
-	if s.tracer != nil {
-		if err := s.tracer.Shutdown(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("trace provider shutdown: %w", err))
+	stop := func(name string, provider interface{ Shutdown(context.Context) error }) {
+		if provider == nil {
+			return
+		}
+		// The SDK's providers look at the context before they stop their workers:
+		// one that has ended already makes Shutdown mark the provider as shut down
+		// and return, and the batch processor goes on running for good, with
+		// nothing left that could stop it. So each provider is given a short time of
+		// its own when the context has ended by its turn, which an earlier one
+		// that took all the time left makes of it.
+		providerCtx := ctx
+		if ctx.Err() != nil {
+			var cancel context.CancelFunc
+			providerCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), shutdownGrace)
+			defer cancel()
+		}
+		if err := provider.Shutdown(providerCtx); err != nil {
+			errs = append(errs, fmt.Errorf("%s shutdown: %w", name, err))
 		}
 	}
 
-	// Shutdown metrics
-	if s.meter != nil {
-		if err := s.meter.Shutdown(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("meter provider shutdown: %w", err))
-		}
-	}
-
-	// Shutdown unified OTEL provider if exists
-	if s.otelProvider != nil {
-		if err := s.otelProvider.Shutdown(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("OTEL provider shutdown: %w", err))
-		}
-	}
+	stop("trace provider", s.tracer)
+	stop("meter provider", s.meter)
+	stop("OTEL provider", s.otelProvider)
 
 	// Shutdown profiler
 	if s.profiler != nil {
