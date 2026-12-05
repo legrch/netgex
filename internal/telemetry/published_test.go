@@ -822,3 +822,40 @@ func TestService_ReentrantErrorHandlerDeadlocksOnlyOpenTelemetry(t *testing.T) {
 		t.Fatal("a server stuck in OpenTelemetry cannot be shut down")
 	}
 }
+
+// stateOnLog is a log handler that notes, for every record, whether the provider has
+// been stopped by then.
+type stateOnLog struct {
+	slog.Handler
+	stopped *atomic.Bool
+	seen    *[]bool
+	mu      *sync.Mutex
+}
+
+func (h stateOnLog) Handle(context.Context, slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	*h.seen = append(*h.seen, h.stopped.Load())
+	return nil
+}
+
+type stoppable struct{ stopped *atomic.Bool }
+
+func (s stoppable) Shutdown(context.Context) error { s.stopped.Store(true); return nil }
+
+// The service stops its providers before it writes a line about it: the log handler is
+// code of the application, and what is to be stopped is stopped first.
+func TestService_ShutdownStopsTheProvidersBeforeItLogs(t *testing.T) {
+	var stopped atomic.Bool
+	var seen []bool
+	logger := slog.New(stateOnLog{Handler: slog.NewTextHandler(io.Discard, nil), stopped: &stopped, seen: &seen, mu: new(sync.Mutex)})
+	s := NewService(logger, config.NewConfig(), prometheus.NewRegistry())
+	s.tracer = stoppable{&stopped}
+
+	require.NoError(t, s.Shutdown(context.Background()))
+
+	require.NotEmpty(t, seen, "the service wrote nothing, which this test needs")
+	for _, wasStopped := range seen {
+		assert.True(t, wasStopped, "a line was written before the provider was stopped")
+	}
+}

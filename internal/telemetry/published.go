@@ -33,9 +33,11 @@ import (
 // exception: they belong to the meter provider of the server that was current when
 // they were created, and record nothing once that server has stopped.
 
-// globalsMu serializes the publications of the servers of a process, so that two
-// servers that start together do not interleave their delegates. No setter of a
-// global runs while it, or any other lock of netgex, is held.
+// globalsMu serializes the publications of the servers of a process: one kind of
+// delegate at a time, so that the delegates of one kind are never half published.
+// Two servers that start together may interleave their kinds (the tracer provider of
+// one, the meter provider of the other); a worker takes what is current when it asks.
+// No setter of a global runs while it, or any other lock of netgex, is held.
 var globalsMu sync.Mutex
 
 // process is what this process publishes. It is a variable for the tests, which
@@ -63,7 +65,10 @@ type delegate[T any] struct {
 type installation struct {
 	claimed atomic.Bool
 	failed  atomic.Bool
-	done    chan struct{}
+	// given is set when the claim was given back: nothing was written, and the next
+	// caller finds a new installation
+	given atomic.Bool
+	done  chan struct{}
 }
 
 func newInstallation() *installation { return &installation{done: make(chan struct{})} }
@@ -130,36 +135,51 @@ const (
 // with the delegate that is current then, which must be the one that writes. Any other
 // caller waits until the write is done, and publishes after it: one whose ctx ends
 // while it waits was never current, so it takes nothing that was buffered. A caller
-// whose ctx has ended does not claim the write, and does not wait for it. The write is
-// tried once. A set that does not return leaves the object marked as failed: the
-// servers that follow find it done, publish nothing for it, and run with their own
-// providers only.
+// whose ctx has ended does not claim the write, and does not wait for it. One that
+// claims it and finds its ctx has ended by the time it would write gives the claim
+// back instead, with nothing published and nothing written: the buffered instruments
+// would be bound to a provider that is about to stop, for good. The waiters then try
+// again, and the next server claims it. The write is tried once. A set that does not
+// return leaves the object marked as failed: the servers that follow find it done,
+// publish nothing for it, and run with their own providers only.
 func (s *slot[T]) ensureInstalled(ctx context.Context, publish, set func()) installResult {
-	if ctx.Err() != nil {
-		return installAbandoned
-	}
-	inst := s.install.Load()
-	if inst.claimed.CompareAndSwap(false, true) {
+	for {
+		if ctx.Err() != nil {
+			return installAbandoned
+		}
+		inst := s.install.Load()
+		if inst.claimed.CompareAndSwap(false, true) {
+			if ctx.Err() != nil {
+				s.install.Store(newInstallation()) // before the waiters wake
+				inst.given.Store(true)
+				close(inst.done)
+				return installAbandoned
+			}
+			s.write(inst, publish, set)
+			return installed
+		}
+		select {
+		case <-inst.done:
+		case <-ctx.Done():
+			return installAbandoned
+		}
+		if ctx.Err() != nil {
+			return installAbandoned
+		}
+		if inst.given.Load() {
+			continue
+		}
+		if inst.failed.Load() {
+			return installFailed
+		}
 		publish()
-		s.write(inst, set)
 		return installed
 	}
-	select {
-	case <-inst.done:
-	case <-ctx.Done():
-		return installAbandoned
-	}
-	if ctx.Err() != nil {
-		return installAbandoned
-	}
-	if inst.failed.Load() {
-		return installFailed
-	}
-	publish()
-	return installed
 }
 
-func (*slot[T]) write(inst *installation, set func()) {
+// write publishes and writes, under the close of done: whatever happens in either, a
+// waiter is let go, and finds the write failed if it did not return.
+func (*slot[T]) write(inst *installation, publish, set func()) {
 	returned := false
 	defer func() {
 		if !returned {
@@ -167,6 +187,7 @@ func (*slot[T]) write(inst *installation, set func()) {
 		}
 		close(inst.done)
 	}()
+	publish()
 	set()
 	returned = true
 }

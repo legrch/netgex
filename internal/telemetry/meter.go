@@ -212,11 +212,14 @@ func (m *processMeter) Float64ObservableGauge(
 // Errors of RegisterCallback. The registration returned with them does nothing, and
 // can be used as any other.
 var (
-	// errForeignInstrument is returned for an instrument that this package did not make.
+	// errForeignInstrument is returned for an instrument that this package did not make,
+	// or that another meter made.
 	errForeignInstrument = errors.New("netgex: the callback has an observable instrument of another meter")
-	// errMixedDelegates is returned for instruments made while different servers published.
+	// errMixedDelegates is returned for instruments made while different servers
+	// published, or by meters of different instrumentation scopes.
 	errMixedDelegates = errors.New(
 		"netgex: the instruments of the callback were made while different servers published, " +
+			"or by meters of different scopes (name, version, schema URL or attributes), " +
 			"and one callback cannot observe both")
 	// errNoDelegate is returned for instruments made while no server published.
 	errNoDelegate = errors.New("netgex: the instruments of the callback were made while no server published, and observe nothing")
@@ -240,6 +243,9 @@ func (m *processMeter) RegisterCallback(f metric.Callback, instruments ...metric
 			return metricnoop.Registration{}, errNoDelegate
 		}
 		if first == nil {
+			if from.scope != m.scope() {
+				return metricnoop.Registration{}, errForeignInstrument // made by another meter
+			}
 			first = &from
 		} else if from.delegate != first.delegate || from.scope != first.scope {
 			return metricnoop.Registration{}, errMixedDelegates

@@ -243,6 +243,76 @@ func TestSlot_NoNewWorkAfterCancellation(t *testing.T) {
 	})
 }
 
+// endingAfterClaim is a context that is alive for its first look and ended for every
+// look after it, the second of which, when gate is set, waits for the gate: the
+// context of a server that is canceled between the check before it claims the
+// installation and the check after.
+type endingAfterClaim struct {
+	looks atomic.Int32
+	gate  chan struct{}
+}
+
+func (*endingAfterClaim) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (*endingAfterClaim) Done() <-chan struct{}       { return nil }
+func (*endingAfterClaim) Value(any) any               { return nil }
+func (c *endingAfterClaim) Err() error {
+	switch looks := c.looks.Add(1); {
+	case looks == 1:
+		return nil
+	case looks == 2 && c.gate != nil:
+		<-c.gate
+	}
+	return context.Canceled
+}
+
+// A server whose context ends after it claimed the installation gives the claim back
+// without publishing or writing anything: what OpenTelemetry would hand over would
+// be bound to a provider that is about to stop. The next server claims it, and one
+// that was waiting for the first takes over.
+func TestSlot_ClaimerThatIsCanceledGivesTheInstallationBack(t *testing.T) {
+	t.Run("the next server claims it", func(t *testing.T) {
+		s := newSlot[trace.TracerProvider](tracenoop.NewTracerProvider())
+		var published, written atomic.Bool
+
+		got := s.ensureInstalled(&endingAfterClaim{}, func() { published.Store(true) }, func() { written.Store(true) })
+
+		assert.Equal(t, installAbandoned, got)
+		assert.False(t, published.Load(), "a delegate was published for a server that had gone")
+		assert.False(t, written.Load(), "a global was written for a server that had gone")
+		assert.False(t, s.install.Load().claimed.Load(), "the installation stayed claimed")
+
+		var nextPublished, nextWritten atomic.Bool
+		got = s.ensureInstalled(context.Background(), func() { nextPublished.Store(true) }, func() { nextWritten.Store(true) })
+		assert.Equal(t, installed, got)
+		assert.True(t, nextPublished.Load() && nextWritten.Load(), "the next server did not install")
+	})
+
+	t.Run("a waiter takes over", func(t *testing.T) {
+		s := newSlot[trace.TracerProvider](tracenoop.NewTracerProvider())
+		claimer := &endingAfterClaim{gate: make(chan struct{})}
+		claimerResult := make(chan installResult, 1)
+		var claimerPublished atomic.Bool
+		go func() {
+			claimerResult <- s.ensureInstalled(claimer, func() { claimerPublished.Store(true) }, func() {})
+		}()
+		require.Eventually(t, func() bool { return s.install.Load().claimed.Load() }, 5*time.Second, time.Millisecond)
+
+		var waiterPublished, waiterWrote atomic.Bool
+		waiterResult := make(chan installResult, 1)
+		go func() {
+			waiterResult <- s.ensureInstalled(context.Background(),
+				func() { waiterPublished.Store(true) }, func() { waiterWrote.Store(true) })
+		}()
+		time.Sleep(100 * time.Millisecond) // it waits for the claimer
+		close(claimer.gate)
+
+		assert.Equal(t, installAbandoned, receive(t, claimerResult))
+		assert.Equal(t, installed, receive(t, waiterResult))
+		assert.False(t, claimerPublished.Load(), "the claimer that had gone published")
+		assert.True(t, waiterPublished.Load() && waiterWrote.Load(), "the waiter did not take over")
+	})
+}
+
 // silentlyEnding is a context that reports its end through Err and never closes Done.
 type silentlyEnding struct{ ended atomic.Bool }
 
@@ -612,11 +682,26 @@ func TestProcessMeter_CallbackOverInstrumentsOfDifferentScopesIsRejected(t *test
 		require.NoError(t, reg.Unregister(), name)
 	}
 
+	// An instrument that another meter made is not observed by this one, whatever
+	// the scope of the rest
+	elsewhere, err := process.meter.Meter("elsewhere").Int64ObservableGauge("gauge_elsewhere")
+	require.NoError(t, err)
+	var elsewhereCalled atomic.Int32
+	reg, err := v1.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+		elsewhereCalled.Add(1)
+		o.ObserveInt64(elsewhere, 1)
+		return nil
+	}, elsewhere)
+	require.Error(t, err, "an instrument of another meter was accepted")
+	require.NoError(t, reader.Collect(context.Background(), new(metricdata.ResourceMetrics)))
+	assert.Zero(t, elsewhereCalled.Load(), "a callback over the instrument of another meter is installed")
+	require.NoError(t, reg.Unregister())
+
 	// The same scope, listed twice over, is one scope
 	same, err := process.meter.Meter("scoped", metric.WithInstrumentationVersion("1")).Int64ObservableGauge("gauge_same")
 	require.NoError(t, err)
 	var called atomic.Int32
-	reg, err := v1.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+	reg, err = v1.RegisterCallback(func(_ context.Context, o metric.Observer) error {
 		called.Add(1)
 		o.ObserveInt64(same, 1)
 		return nil
@@ -699,4 +784,16 @@ func BenchmarkProcessTracerStart(b *testing.B) {
 			}
 		})
 	})
+}
+
+// receive waits for a value, failing the test instead of hanging it.
+func receive[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatal("nothing arrived")
+		panic("unreachable")
+	}
 }

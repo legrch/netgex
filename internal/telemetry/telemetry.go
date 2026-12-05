@@ -285,17 +285,11 @@ func providerContext(ctx context.Context) (context.Context, context.CancelFunc) 
 	return context.WithTimeout(context.WithoutCancel(ctx), grace)
 }
 
-// logSafely writes an informational line, and survives a logger that panics.
-func (s *Service) logSafely(msg string) {
-	safelog.Call(func() { s.logger.Info(msg) })
-}
-
 // Shutdown gracefully terminates telemetry components
 func (s *Service) Shutdown(ctx context.Context) error {
 	// First the process-wide providers of this service are retired: the rollback
 	// of a failed start runs this, and releases before it logs
 	s.unpublish()
-	s.logSafely("shutting down telemetry services")
 
 	var errs []error
 	stop := func(name string, provider interface{ Shutdown(context.Context) error }) {
@@ -329,5 +323,7 @@ func (s *Service) Shutdown(ctx context.Context) error {
 
 	// One error is returned as it is; several are joined, so that errors.Is and
 	// errors.As reach each of them
-	return errjoin.Join(errs...)
+	err := errjoin.Join(errs...)
+	safelog.Stopped(s.logger, "telemetry services", err)
+	return err
 }
