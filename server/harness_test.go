@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,14 +22,33 @@ type running struct {
 	done        chan error
 }
 
+// freeAddress returns a loopback address that was free a moment ago. The kernel
+// may hand the same port out again once it is closed, so an address is never
+// returned twice in one test binary: a server given the same port for two of its
+// listeners would fail to start.
 func freeAddress(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	address := l.Addr().String()
-	require.NoError(t, l.Close())
-	return address
+	for range 100 {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		address := l.Addr().String()
+		require.NoError(t, l.Close())
+		handedOut.Lock()
+		_, again := handedOut.seen[address]
+		handedOut.seen[address] = struct{}{}
+		handedOut.Unlock()
+		if !again {
+			return address
+		}
+	}
+	require.FailNow(t, "no free address that was not handed out before")
+	return ""
 }
+
+var handedOut = struct {
+	sync.Mutex
+	seen map[string]struct{}
+}{seen: map[string]struct{}{}}
 
 func quietLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
