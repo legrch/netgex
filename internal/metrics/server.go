@@ -99,7 +99,7 @@ func (m *Server) PreRun(_ context.Context) error {
 // Run starts the metrics server
 func (m *Server) Run(_ context.Context) error {
 	m.logger.Info("starting metrics server", "address", m.server.Addr)
-	if err := m.serve(); err != nil && err != http.ErrServerClosed {
+	if err := m.serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("metrics server error: %w", err)
 	}
 	return nil

@@ -246,7 +246,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	// Start the HTTP server
 	s.logger.Info("starting gRPC-Gateway server", "address", s.server.Addr)
-	if err := s.serve(); err != nil && err != http.ErrServerClosed {
+	if err := s.serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("gateway server error: %w", err)
 	}
 

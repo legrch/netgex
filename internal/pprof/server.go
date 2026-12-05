@@ -80,7 +80,7 @@ func (p *Server) PreRun(_ context.Context) error {
 // Run starts the pprof server
 func (p *Server) Run(_ context.Context) error {
 	p.logger.Info("starting pprof server", "address", p.server.Addr)
-	if err := p.serve(); err != nil && err != http.ErrServerClosed {
+	if err := p.serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("pprof server error: %w", err)
 	}
 	return nil

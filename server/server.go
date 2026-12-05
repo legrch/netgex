@@ -266,7 +266,7 @@ func onlyAStop(err error) bool {
 		case context.Canceled, http.ErrServerClosed, grpc.ErrServerStopped:
 			return true
 		}
-		wrapper, ok := err.(interface{ Unwrap() error }) //nolint:errorlint // single-unwrap chain only
+		wrapper, ok := err.(interface{ Unwrap() error })
 		if !ok {
 			return false // a leaf, or a joined error (Unwrap() []error)
 		}
