@@ -60,6 +60,13 @@ func WithProcesses(processes ...Process) Option {
 
 // WithGRPCServerOptions sets additional options for the gRPC server.
 // It replaces anything set by an earlier call; see WithAdditionalGRPCServerOptions.
+//
+// A grpc.ChainUnaryInterceptor or grpc.ChainStreamInterceptor passed here runs
+// inside the request logging and the outer recovery, and what it returns is what
+// they report. A single grpc.UnaryInterceptor or grpc.StreamInterceptor stands
+// outside all of it: it sees the final status, and an error it changes afterwards
+// reaches the caller but not the log or the metrics. Remap errors in
+// WithGRPCUnaryInterceptors or in a chained interceptor.
 func WithGRPCServerOptions(options ...grpc.ServerOption) Option {
 	return func(s *Server) {
 		s.grpcServerOptions = options

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"sync"
@@ -419,9 +421,9 @@ func TestServer_OtherErrorAfterTheStopIsAFailure(t *testing.T) {
 	late := errors.New("failed while stopping")
 	srv := newRunServer(t, workerEnding{func(context.Context) error { return late }})
 	ctx, cancel := context.WithCancel(context.Background())
+	cancelOnceStarted(srv, cancel)
 	result := make(chan error, 1)
 	go func() { result <- srv.Run(ctx) }()
-	cancel()
 
 	require.ErrorIs(t, receive(t, result), late)
 }
@@ -485,12 +487,43 @@ func (h *holding) Shutdown(context.Context) error {
 	return nil
 }
 
+// cancelOnceStarted makes srv cancel the context of its Run as soon as it has begun
+// to start its processes: a context that is canceled before that is a start that is
+// given up, which starts no process.
+func cancelOnceStarted(srv *Server, cancel context.CancelFunc) {
+	var once sync.Once
+	srv.logger = slog.New(onMessage{
+		Handler: slog.NewTextHandler(io.Discard, nil),
+		message: "starting process",
+		run:     func() { once.Do(cancel) },
+	})
+}
+
+// onMessage is a log handler that runs a function when a message is logged.
+type onMessage struct {
+	slog.Handler
+	message string
+	run     func()
+}
+
+func (h onMessage) Handle(ctx context.Context, record slog.Record) error { //nolint:gocritic // slog.Handler takes the record by value
+	if record.Message == h.message {
+		h.run()
+	}
+	return h.Handler.Handle(ctx, record)
+}
+
+func (h onMessage) WithAttrs(attrs []slog.Attr) slog.Handler {
+	h.Handler = h.Handler.WithAttrs(attrs)
+	return h
+}
+
 func runUntilCanceled(t *testing.T, srv *Server) error {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
+	cancelOnceStarted(srv, cancel)
 	result := make(chan error, 1)
 	go func() { result <- srv.Run(ctx) }()
-	cancel()
 	select {
 	case err := <-result:
 		return err

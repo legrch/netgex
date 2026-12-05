@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -147,21 +146,27 @@ func (s *Service) PreRun(ctx context.Context) (err error) {
 // first time they are set, pointing at providers that are about to be stopped.
 //
 // It runs with the lock of the publications of the process held, and looks at ctx
-// and at failed between one change and the next: a start that is abandoned in the
-// middle, because the context ended or a process failed, which sets failed before
-// it queues its error, retires what it has published and publishes no more. A
-// change that is under way is not interrupted, so the Shutdown that follows an
-// abandoned start still has something to retire. failed may be nil.
+// between one change and the next: a start that is abandoned in the middle retires
+// what it has published and publishes no more. A change that is under way is not
+// interrupted, so the Shutdown that follows an abandoned start still has something
+// to retire.
 //
-// The default logger is set after the lock is released: slog.SetDefault takes a
-// lock of package log, which a handler of the application that writes through
-// package log may hold for good (see docs/telemetry.md), and no other server of the
-// process may wait for it.
-func (s *Service) Publish(ctx context.Context, failed *atomic.Bool) {
-	abandoned := func() bool { return ctx.Err() != nil || (failed != nil && failed.Load()) }
+// The changes are the delegates of the process-wide providers, which call nothing.
+// The setters of the globals, slog.SetDefault and the OpenTelemetry ones, run after
+// the locks are released: both call code of the application, the first through a
+// lock of package log that a handler that writes through package log may hold for
+// good (see docs/telemetry.md), the second through the error handler of the
+// application, which may call OpenTelemetry again; no other server of the process
+// may wait for either.
+func (s *Service) Publish(ctx context.Context) {
+	abandoned := func() bool { return ctx.Err() != nil }
 
 	s.publishChanges(abandoned)
-	if s.defaultLogger != nil && !abandoned() {
+	if abandoned() {
+		return
+	}
+	process.install()
+	if s.defaultLogger != nil {
 		slog.SetDefault(s.defaultLogger)
 		s.logger.Info("setting logger as global default")
 	}

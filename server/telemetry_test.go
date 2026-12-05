@@ -21,9 +21,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
-	metricnoop "go.opentelemetry.io/otel/metric/noop"
-	"go.opentelemetry.io/otel/trace"
-	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -55,8 +52,7 @@ func (c *collector) saw(text string) bool {
 // The unified OpenTelemetry configuration, set only through the public options
 // as examples/otel does, records the spans of calls.
 func TestServer_OpenTelemetryRecordsCallSpans(t *testing.T) {
-	previous := otel.GetTracerProvider()
-	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+	restoreGlobals(t)
 
 	c := &collector{}
 	endpoint := httptest.NewServer(c)
@@ -85,8 +81,7 @@ func TestServer_CallMetrics(t *testing.T) {
 // WithCallSpans(false) stops the span of every call but leaves the provider up,
 // so the spans the application starts itself still reach the collector.
 func TestServer_CallSpansCanBeSwitchedOff(t *testing.T) {
-	previous := otel.GetTracerProvider()
-	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+	restoreGlobals(t)
 
 	c := &collector{}
 	endpoint := httptest.NewServer(c)
@@ -94,7 +89,7 @@ func TestServer_CallSpansCanBeSwitchedOff(t *testing.T) {
 
 	r := start(t, WithTelemetry(), WithOTEL(strings.TrimPrefix(endpoint.URL, "http://"), true), WithCallSpans(false),
 		WithServices(calls{func() error { return nil }}))
-	awaitPublished(t, previous)
+	awaitPublished(t)
 	require.NoError(t, callUnary(t, dial(t, r.grpcAddress)))
 	_, own := otel.Tracer("application").Start(context.Background(), "span-of-the-application")
 	own.End()
@@ -108,8 +103,7 @@ func TestServer_CallSpansCanBeSwitchedOff(t *testing.T) {
 // interceptor for one, is still counted and traced: telemetry sits ahead of the
 // application's interceptors in the chain.
 func TestServer_RejectedCallsAreMeasured(t *testing.T) {
-	previous := otel.GetTracerProvider()
-	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+	restoreGlobals(t)
 
 	reject := func(context.Context, any, *grpc.UnaryServerInfo, grpc.UnaryHandler) (any, error) {
 		return nil, status.Error(codes.Unauthenticated, "no credentials")
@@ -141,8 +135,7 @@ func TestServer_RejectedCallsAreMeasured(t *testing.T) {
 // telemetry and request logging: the call has its metric, its span with an error
 // status and its completion line, and the panic is counted once.
 func TestServer_PanicsInApplicationInterceptorsAreMeasured(t *testing.T) {
-	previous := otel.GetTracerProvider()
-	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+	restoreGlobals(t)
 
 	boom := func(context.Context, any, *grpc.UnaryServerInfo, grpc.UnaryHandler) (any, error) { panic("boom") }
 	boomStream := func(any, grpc.ServerStream, *grpc.StreamServerInfo, grpc.StreamHandler) error { panic("boom") }
@@ -199,8 +192,7 @@ lines:
 // about to be stopped, as the process-wide ones: the first server's tracer goes
 // on working for the whole process.
 func TestServer_FailedStartLeavesTheGlobalProvidersAlone(t *testing.T) {
-	previous := otel.GetTracerProvider()
-	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+	restoreGlobals(t)
 
 	c := &collector{}
 	endpoint := httptest.NewServer(c)
@@ -208,7 +200,7 @@ func TestServer_FailedStartLeavesTheGlobalProvidersAlone(t *testing.T) {
 	collectorAddress := strings.TrimPrefix(endpoint.URL, "http://")
 
 	a := start(t, WithTelemetry(), WithOTEL(collectorAddress, true), WithServices(calls{func() error { return nil }}))
-	published := awaitPublished(t, previous)
+	awaitPublished(t)
 
 	// B prepares its telemetry before it fails on the gRPC address of A
 	b := NewServer(
@@ -223,7 +215,7 @@ func TestServer_FailedStartLeavesTheGlobalProvidersAlone(t *testing.T) {
 	err := b.Run(context.Background())
 
 	require.ErrorIs(t, err, syscall.EADDRINUSE)
-	assert.Same(t, published, otel.GetTracerProvider(), "the failed server replaced the tracer provider")
+	assert.True(t, recordsSpans(), "the failed server took the tracer provider")
 
 	_, span := otel.Tracer("application").Start(context.Background(), "span-after-the-failed-start")
 	span.End()
@@ -231,13 +223,35 @@ func TestServer_FailedStartLeavesTheGlobalProvidersAlone(t *testing.T) {
 	assert.True(t, c.saw("span-after-the-failed-start"), "the tracer no longer goes through the running server")
 }
 
-// awaitPublished waits for a server to make its tracer provider the global one,
-// which it does after the listeners accept, and returns it.
-func awaitPublished(t *testing.T, previous trace.TracerProvider) trace.TracerProvider {
+// restoreGlobals puts the process-wide providers, the propagator, the default logger
+// and package log back as they are now when the test ends. The servers of a test
+// retire what they publish, and restore nothing.
+func restoreGlobals(t *testing.T) {
 	t.Helper()
-	require.Eventually(t, func() bool { return otel.GetTracerProvider() != previous },
-		5*time.Second, 10*time.Millisecond, "the server did not publish its tracer provider")
-	return otel.GetTracerProvider()
+	tracer, meter, propagator := otel.GetTracerProvider(), otel.GetMeterProvider(), otel.GetTextMapPropagator()
+	logger, writer, flags := slog.Default(), log.Writer(), log.Flags()
+	t.Cleanup(func() {
+		otel.SetTracerProvider(tracer)
+		otel.SetMeterProvider(meter)
+		otel.SetTextMapPropagator(propagator)
+		slog.SetDefault(logger)
+		log.SetOutput(writer) // SetDefault redirects the log package, and so undoing it does not
+		log.SetFlags(flags)
+	})
+}
+
+// recordsSpans reports whether a span taken from the process-wide tracer provider
+// records, which it does while a server that traces is running.
+func recordsSpans() bool {
+	_, span := otel.Tracer("probe").Start(context.Background(), "probe")
+	defer span.End()
+	return span.IsRecording()
+}
+
+// awaitPublished waits for a server to make its tracer provider the global one.
+func awaitPublished(t *testing.T) {
+	t.Helper()
+	require.Eventually(t, recordsSpans, 5*time.Second, 10*time.Millisecond, "the server did not publish its tracer provider")
 }
 
 // failingGateway registers on the gRPC server and fails to register on the gateway.
@@ -247,20 +261,20 @@ func (failingGateway) RegisterHTTP(context.Context, *runtime.ServeMux, string, [
 	return errors.New("cannot register")
 }
 
-// Whatever can fail in starting is done before the providers are published: a
-// gateway that cannot register its handlers fails the start of the second server,
-// and the first one keeps the process-wide providers.
-func TestServer_FailedGatewayRegistrationLeavesTheGlobalProvidersAlone(t *testing.T) {
-	previous := otel.GetTracerProvider()
-	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+// A server whose gateway cannot register its handlers fails after it has published its
+// providers, which it retires when it stops: the first server, which runs, gets the
+// process-wide providers back, and its spans go on reaching its own collector.
+func TestServer_FailedGatewayRegistrationGivesTheGlobalProvidersBack(t *testing.T) {
+	restoreGlobals(t)
 
-	c := &collector{}
-	endpoint := httptest.NewServer(c)
-	t.Cleanup(endpoint.Close)
-	collectorAddress := strings.TrimPrefix(endpoint.URL, "http://")
+	first, second := &collector{}, &collector{}
+	endpointA, endpointB := httptest.NewServer(first), httptest.NewServer(second)
+	t.Cleanup(endpointA.Close)
+	t.Cleanup(endpointB.Close)
 
-	a := start(t, WithTelemetry(), WithOTEL(collectorAddress, true), WithServices(calls{func() error { return nil }}))
-	published := awaitPublished(t, previous)
+	a := start(t, WithTelemetry(), WithOTEL(strings.TrimPrefix(endpointA.URL, "http://"), true),
+		WithServices(calls{func() error { return nil }}))
+	awaitPublished(t)
 
 	b := NewServer(
 		WithLogger(quietLogger()),
@@ -269,14 +283,17 @@ func TestServer_FailedGatewayRegistrationLeavesTheGlobalProvidersAlone(t *testin
 		WithMetricsAddress(freeAddress(t)),
 		WithPprofAddress(freeAddress(t)),
 		WithCloseTimeout(2*time.Second),
-		WithTelemetry(), WithOTEL(collectorAddress, true),
+		WithTelemetry(), WithOTEL(strings.TrimPrefix(endpointB.URL, "http://"), true),
 		WithServices(failingGateway{calls{func() error { return nil }}}),
 	)
 	err := b.Run(context.Background())
 
 	require.ErrorContains(t, err, "cannot register")
-	assert.Same(t, published, otel.GetTracerProvider(), "the failed server replaced the tracer provider")
-	require.NoError(t, a.stop(t))
+	_, span := otel.Tracer("application").Start(context.Background(), "span-after-the-failed-start")
+	span.End()
+	require.NoError(t, a.stop(t)) // flushes the spans
+	assert.True(t, first.saw("span-after-the-failed-start"), "the tracer no longer goes through the running server")
+	assert.False(t, second.saw("span-after-the-failed-start"), "the tracer goes through the server that failed")
 }
 
 // dialingGateway is a registrar that talks to the gRPC server while it is
@@ -347,14 +364,8 @@ func (f failingAfterPublish) Run(ctx context.Context) error {
 // before they stop, and what is global once Run returns does nothing. The
 // default logger is the configured one to the end, as it always was.
 func TestServer_ProcessFailingAfterThePublicationRetiresTheGlobals(t *testing.T) {
-	previous, previousLogger := otel.GetTracerProvider(), slog.Default()
-	writer, flags := log.Writer(), log.Flags()
-	t.Cleanup(func() {
-		otel.SetTracerProvider(previous)
-		slog.SetDefault(previousLogger)
-		log.SetOutput(writer) // SetDefault redirects the log package, and so undoing it does not
-		log.SetFlags(flags)
-	})
+	restoreGlobals(t)
+	previousLogger := slog.Default()
 
 	endpoint := httptest.NewServer(&collector{})
 	t.Cleanup(endpoint.Close)
@@ -371,7 +382,7 @@ func TestServer_ProcessFailingAfterThePublicationRetiresTheGlobals(t *testing.T)
 		WithTelemetry(), WithOTEL(strings.TrimPrefix(endpoint.URL, "http://"), true),
 		WithProcesses(failingAfterPublish{
 			published: func() bool {
-				if otel.GetTracerProvider() == previous || slog.Default() == previousLogger {
+				if !recordsSpans() || slog.Default() == previousLogger {
 					return false
 				}
 				publishedLogger.Store(slog.Default())
@@ -389,10 +400,7 @@ func TestServer_ProcessFailingAfterThePublicationRetiresTheGlobals(t *testing.T)
 	err := srv.Run(ctx)
 
 	require.ErrorIs(t, err, failure)
-	_, isNoop := otel.GetTracerProvider().Tracer("probe").(tracenoop.Tracer)
-	assert.True(t, isNoop, "the process was left with the tracer provider of a stopped server")
-	_, isNoop = otel.GetMeterProvider().Meter("probe").(metricnoop.Meter)
-	assert.True(t, isNoop, "the process was left with the meter provider of a stopped server")
+	assert.False(t, recordsSpans(), "the process was left with the tracer provider of a stopped server")
 	assert.Same(t, publishedLogger.Load(), slog.Default(), "the shutdown changed the default logger")
 }
 
@@ -416,69 +424,6 @@ func TestServer_LogLevelIsSetAtTheStart(t *testing.T) {
 	require.NoError(t, srv.Run(ctx))
 
 	assert.Equal(t, slog.LevelDebug, slog.SetLogLoggerLevel(slog.LevelWarn), "the level of LOG_LEVEL was not applied")
-}
-
-// The start has not succeeded until the gateway has registered its handlers, and
-// providers are published only by a start that has: one that was abandoned, or
-// that a process has failed already, publishes nothing. The channels are read
-// together with the stop in one select, so any one of several ready cases may be
-// picked, and each case is run many times.
-func TestWaitForStop_PublishesOnlyAStartThatSucceeded(t *testing.T) {
-	srv := NewServer(WithLogger(quietLogger()))
-	registered := func() <-chan struct{} {
-		ch := make(chan struct{})
-		close(ch)
-		return ch
-	}
-
-	t.Run("succeeded", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		published := make(chan struct{}, 1)
-		done := make(chan []error, 1)
-		go func() {
-			done <- srv.waitForStop(ctx, make(chan error, 1), new(atomic.Bool), registered(),
-				func(context.Context, *atomic.Bool) { published <- struct{}{} })
-		}()
-
-		receive(t, published)
-		cancel()
-		assert.Empty(t, receive(t, done))
-	})
-
-	t.Run("abandoned", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		var publications int
-		for range 200 {
-			srv.waitForStop(ctx, make(chan error, 1), new(atomic.Bool), registered(),
-				func(context.Context, *atomic.Bool) { publications++ })
-		}
-		assert.Zero(t, publications, "an abandoned start was published")
-	})
-
-	t.Run("failed", func(t *testing.T) {
-		failure := errors.New("process failed")
-		var publications int
-		for range 200 {
-			errCh, failed := make(chan error, 1), new(atomic.Bool)
-			failed.Store(true) // as a process does, before it queues its error
-			errCh <- failure
-			errs := srv.waitForStop(context.Background(), errCh, failed, registered(),
-				func(context.Context, *atomic.Bool) { publications++ })
-			require.Equal(t, []error{failure}, errs)
-		}
-		assert.Zero(t, publications, "a start with a failed process was published")
-	})
-
-	t.Run("not registered", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		var publications int
-		srv.waitForStop(ctx, make(chan error, 1), new(atomic.Bool), make(chan struct{}),
-			func(context.Context, *atomic.Bool) { publications++ })
-		assert.Zero(t, publications)
-	})
 }
 
 // recordingGateway notes that the gateway registered it.

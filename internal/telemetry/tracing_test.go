@@ -91,21 +91,19 @@ func call(t *testing.T, s *Service, method string) {
 func TestService_CallSpansStayWithTheirServer(t *testing.T) {
 	for name, unified := range map[string]bool{"tracing": false, "OpenTelemetry": true} {
 		t.Run(name, func(t *testing.T) {
-			previous := otel.GetTracerProvider()
-			t.Cleanup(func() { otel.SetTracerProvider(previous) })
+			setGlobals(t)
 
 			first, firstCollector := startTracing(t, unified)
 			second, secondCollector := startTracing(t, unified)
 			// Both are published, so that the second one really takes the global
 			// provider from the first and gives it back when it stops
-			first.Publish(context.Background(), nil)
-			second.Publish(context.Background(), nil)
+			first.Publish(context.Background())
+			second.Publish(context.Background())
 			require.Same(t, second.traces, delegateOf(t), "the second server did not take the global provider")
 
 			call(t, first, "/test.First/Early")
 			require.NoError(t, second.Shutdown(context.Background()))
-			isNoop, _ := isNoop()
-			assert.True(t, isNoop, "the stopped second server's provider is still recording")
+			assert.Same(t, first.traces, delegateOf(t), "the stopped second server's provider is still the global one")
 			call(t, first, "/test.First/Late")
 			require.NoError(t, first.Shutdown(context.Background()))
 
@@ -164,8 +162,7 @@ func TestService_SpansOfUnservedMethodsAreNotNamedAfterThem(t *testing.T) {
 // the provider running: the server does not call Shutdown on a process whose
 // preparation failed.
 func TestService_FailedPreRunStopsWhatItStarted(t *testing.T) {
-	previous := otel.GetTracerProvider()
-	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+	setGlobals(t)
 
 	cfg := config.NewConfig()
 	cfg.Telemetry.Logging.Enabled = false
@@ -204,6 +201,7 @@ func TestService_CallSpansCanBeSwitchedOff(t *testing.T) {
 func TestService_FailedPreRunLeavesTheGlobalProvidersAlone(t *testing.T) {
 	for name, tune := range failingSetups {
 		t.Run(name, func(t *testing.T) {
+			setGlobals(t)
 			tracer, meter, propagators := tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider(), propagation.Baggage{}
 			otel.SetTracerProvider(tracer)
 			otel.SetMeterProvider(meter)
@@ -223,16 +221,16 @@ func TestService_FailedPreRunLeavesTheGlobalProvidersAlone(t *testing.T) {
 // the process-wide ones by Publish, which the server calls once every one of its
 // processes has been prepared.
 func TestService_PublishMakesTheProvidersGlobal(t *testing.T) {
+	setGlobals(t)
 	tracer := tracenoop.NewTracerProvider()
 	otel.SetTracerProvider(tracer)
 	otel.SetMeterProvider(metricnoop.NewMeterProvider())
-	t.Cleanup(func() { otel.SetTracerProvider(tracer) })
 
 	s, _ := startTracing(t, true)
 	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
 	assert.Equal(t, tracer, otel.GetTracerProvider(), "PreRun replaced the tracer provider")
 
-	s.Publish(context.Background(), nil)
+	s.Publish(context.Background())
 	assert.NotEqual(t, tracer, otel.GetTracerProvider(), "Publish did not replace it")
 }
 
@@ -254,6 +252,7 @@ func (h onMessage) Handle(ctx context.Context, record slog.Record) error { //nol
 // not undo them: the other server's providers are installed while this one is
 // still starting, as when two servers start in one process.
 func TestService_FailedPreRunDoesNotOverwriteAHealthyServer(t *testing.T) {
+	setGlobals(t)
 	healthy := sdktrace.NewTracerProvider()
 	t.Cleanup(func() { _ = healthy.Shutdown(context.Background()) })
 
@@ -375,7 +374,7 @@ func TestService_GlobalLoggerIsPublishedNotPrepared(t *testing.T) {
 	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
 	assert.Same(t, previous, slog.Default(), "PreRun replaced the default logger")
 
-	s.Publish(context.Background(), nil)
+	s.Publish(context.Background())
 	assert.NotSame(t, previous, slog.Default(), "Publish did not replace it")
 }
 

@@ -173,6 +173,22 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	}
 
+	// A caller that has given up while the processes were prepared gets them back
+	// as they were, with nothing started: a Process.Run that begins now would only
+	// be told to stop
+	if ctx.Err() != nil {
+		s.logger.Info("context canceled before the start, shutting down")
+		return joinErrors(s.shutdown(ctx, processes))
+	}
+
+	// The telemetry providers become the process-wide ones now, once every process
+	// is prepared and the addresses are bound, and before any process runs: a
+	// worker that takes a tracer or an instrument from the OpenTelemetry globals
+	// when it starts gets this server's, not the ones of an earlier server or the
+	// SDK's default. A start that fails from here on retires them, when the
+	// telemetry service stops.
+	built.publish(ctx)
+
 	// Create error channel, with room for every process: none blocks on it
 	errCh := make(chan error, len(processes))
 
@@ -189,12 +205,6 @@ func (s *Server) Run(ctx context.Context) error {
 	// said earlier: a process that watches it, and returns its error, can do so
 	// before the server has noticed and set stopping.
 	var stopping atomic.Bool
-
-	// failed is set by a process that fails, before it queues its error: what
-	// publishes the process-wide state looks at it, with its lock held, and a start
-	// in which a process has failed publishes nothing, however late the error is
-	// seen
-	var failed atomic.Bool
 
 	// Start all processes
 	var running sync.WaitGroup
@@ -213,7 +223,6 @@ func (s *Server) Run(ctx context.Context) error {
 					s.logDropped(index, err)
 					return
 				}
-				failed.Store(true)
 				errCh <- fmt.Errorf("process %d error: %w", index, err)
 			}
 		}()
@@ -225,7 +234,7 @@ func (s *Server) Run(ctx context.Context) error {
 	// Display splash screen after processes have started
 	s.displaySplash()
 
-	errs := s.waitForStop(ctx, errCh, &failed, built.registered, built.publish)
+	errs := s.waitForStop(ctx, errCh)
 	stopping.Store(true)
 
 	// Report NOT_SERVING before anything drains, so that no new work is sent
@@ -274,29 +283,15 @@ func (*Server) logSafely(write func()) {
 }
 
 // waitForStop waits for the context to end or for a process to fail, and returns
-// that failure. The OpenTelemetry providers and the default logger become the
-// process-wide ones once the gateway has registered its handlers, the last thing
-// that can fail in a start, and only if the start has not been abandoned by then:
-// one that failed leaves nothing behind that points at providers about to be
-// stopped.
-func (s *Server) waitForStop(
-	ctx context.Context, errCh <-chan error, failed *atomic.Bool, registered <-chan struct{},
-	publish func(context.Context, *atomic.Bool),
-) []error {
-	for {
-		select {
-		case <-registered:
-			registered = nil
-			if ctx.Err() == nil && !failed.Load() {
-				publish(ctx, failed)
-			}
-		case <-ctx.Done():
-			s.logger.Info("context canceled, shutting down")
-			return nil
-		case err := <-errCh:
-			s.logger.Error("process error", "error", err)
-			return []error{err}
-		}
+// that failure.
+func (s *Server) waitForStop(ctx context.Context, errCh <-chan error) []error {
+	select {
+	case <-ctx.Done():
+		s.logger.Info("context canceled, shutting down")
+		return nil
+	case err := <-errCh:
+		s.logger.Error("process error", "error", err)
+		return []error{err}
 	}
 }
 
@@ -521,7 +516,7 @@ func joinErrors(errs []error) error { return errjoin.Join(errs...) }
 // process-wide ones, and is to be called once every process has been prepared.
 func (s *Server) buildProcesses() *assembly {
 	processes := slices.Clone(s.processes)
-	publish := func(context.Context, *atomic.Bool) {}
+	publish := func(context.Context) {}
 	// The chain, outermost first: the outer recovery, then request logging, then
 	// what the telemetry service records, then a middle recovery, then the
 	// interceptors of the application, then the inner recovery, then the handler.
@@ -531,11 +526,12 @@ func (s *Server) buildProcesses() *assembly {
 	// when one of them panics: the call becomes an Internal error below telemetry
 	// and logging, which record it like any other. A panic is counted and logged
 	// where it is first recovered, and the recoveries around that point see a call
-	// that returned. Every recovery reads the error a call returns inside its own
-	// guard, so that one that panics when read is recovered below the interceptors
-	// that read it again; the outer one, the last before gRPC, also answers with
-	// the status error gRPC would have made of it, so that gRPC meets no method of
-	// the application's.
+	// that returned. The recoveries inside only recover panics, and do not read the
+	// error. The outer one, the last before gRPC, reads the final error of the
+	// call once, tells request logging and telemetry what it made of it, and answers
+	// with the status error gRPC would have made of it, so that gRPC meets no method
+	// of the application's. An interceptor passed as the single grpc.UnaryInterceptor
+	// or grpc.StreamInterceptor option stands outside all of this.
 	var unary []grpc.UnaryServerInterceptor
 	var stream []grpc.StreamServerInterceptor
 	registry := prometheus.NewRegistry()
@@ -643,10 +639,9 @@ func (s *Server) buildProcesses() *assembly {
 	}
 
 	return &assembly{
-		processes:  append(diagnostics, processes...),
-		health:     healthServer,
-		publish:    publish,
-		registered: gatewayServer.Registered(),
+		processes: append(diagnostics, processes...),
+		health:    healthServer,
+		publish:   publish,
 	}
 }
 
@@ -657,9 +652,7 @@ type assembly struct {
 	health *health.Server
 	// publish, never nil, makes the telemetry providers the process-wide ones. It
 	// is to be called once the start has succeeded
-	publish func(context.Context, *atomic.Bool)
-	// registered is closed once the gateway has registered its handlers
-	registered <-chan struct{}
+	publish func(context.Context)
 }
 
 // shutdown stops the processes in reverse order and returns every error they
