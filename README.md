@@ -327,16 +327,25 @@ stops first does not take the providers of a server that runs. With none left th
 hand out tracers, meters and a propagator that do nothing, also to what was handed
 out before. A stop writes no global: what the application sets after the first
 server published stays as it is, and the default logger is never touched on the
-way out. A tracer taken at package level with `otel.Tracer` follows the current
-delegate; an instrument taken with `otel.Meter` stays with the meter provider that
-was current when it was created, and records nothing once that has stopped. The
+way out. A tracer or meter taken with
+`otel.Tracer` or `otel.Meter`, at package level or later, also while no server runs,
+follows the current delegate; an instrument stays with the meter provider that was
+current when it was created, and records nothing once that has stopped. The workers
+of a server therefore get the delegate of whichever server of the process published
+last, which is the intended model. The
 providers behind `otel.GetTracerProvider()` and `otel.GetMeterProvider()` are
 netgex's types, which forward `ForceFlush` to the current provider; the default
 logger is the application's own handler with the service attributes. An error
 handler of OpenTelemetry that calls `otel.Meter` can deadlock OpenTelemetry's own
 setter when a buffered invalid instrument is reported; that stays inside
-OpenTelemetry, and no lock of netgex is held while it does. `LOG_LEVEL` is applied
-to the default logger at the start of `Run`.
+OpenTelemetry, and no lock of netgex is held while it does: another server that
+needs that global waits for it until its context ends. `LOG_LEVEL` is applied to the
+default logger at the start of `Run`. Installing once has consequences: a provider
+the application set before the first server published is replaced for good, also
+when that start fails; the default logger stays set after a failed start; and a
+provider the application sets after the first installation makes the servers that
+follow non-global, so set your own providers before `Run`, or not at all. A panic
+while the telemetry is published rolls the start back like one in `PreRun`.
 
 Four limits of this chain are accepted, and not bugs:
 

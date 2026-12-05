@@ -17,6 +17,10 @@ unkeyed literal: the struct gained fields. Read "Changed" before upgrading: some
 defaults behave differently.
 
 ### Added
+- `PanicStack(ctx)`: the stack of the panic a function passed to `WithPanicHandler`
+  is called for, taken from the context it receives. For a panic in a method of the
+  error of a call, read after the call returned, it is the stack of the method, where
+  `debug.Stack()` in the handler would be that of the recovery.
 - Panic recovery for unary and streaming calls, on by default, with the
   `netgex_grpc_panics_total{method}` counter. `WithRecovery(false)` or
   `GRPC_RECOVERY_DISABLED=true` turns it off.
@@ -147,17 +151,29 @@ defaults behave differently.
   current: the providers of the server that published last. The first server of a
   process installs them (with `otel.SetTracerProvider`, `otel.SetMeterProvider` and
   `otel.SetTextMapPropagator`), outside every lock of netgex; every later server only
-  changes the delegate. A server that stops retires its delegate, which restores the
+  changes the delegate, and waits, before it starts a worker, until the global it
+  needs has been written by the first one (or until its context ends, when it
+  gives up and starts nothing). Only the globals a server published are written:
+  a server that traces nothing never writes the tracer provider. A setter that
+  panics, because the application's error handler does, leaves the global to be
+  written again by the next server. A server that stops retires its delegate, which restores the
   previous one that is still alive, so a start that fails after it published, or a
   server that stops first, does not take the providers of a server that runs. With
   no live delegate left they hand out tracers that start no span that records,
   meters that do nothing and a propagator that injects and extracts nothing, also
   to what was handed out before; the instruments of a meter provider that stopped
   record nothing, as the SDK's shut down provider has no reader left. The
-  tracers and instruments a package took at package level, before or after any
-  publication, are bound to the wrapper, not to a server: they follow the delegate
-  that is current for tracers and propagation, while an instrument stays with the
-  meter provider that was current when it was created. **Stopping writes no
+  tracers and meters a package took, at package level or later, also while no
+  server ran, follow the delegate that is current: a tracer kept from when nothing
+  ran records once a server runs. An instrument stays with the meter provider that
+  was current when it was created. **The workers of a server get the delegate that is
+  current when they take a tracer or an instrument, which is the one of whichever
+  server published last**: if another server of the process published between this
+  server's publication and its worker taking a meter, the instrument is that
+  server's, and records into its provider; when that server stops, instruments
+  created afterwards are this server's again. This is the model, not a race to be
+  closed: tracers, propagation and the meters taken through the globals follow the
+  delegate. **Stopping writes no
   global:** OpenTelemetry has no compare-and-swap for them, so a write on the way
   out can overwrite a provider the application installed in the meantime. What the
   application sets after the first server published is left as it is. The default
@@ -166,13 +182,23 @@ defaults behave differently.
   SDK's `*sdktrace.TracerProvider` and `*sdkmetric.MeterProvider`; `ForceFlush`
   called on either is forwarded to the current delegate.
 
-  **A handler of the OpenTelemetry error handler that calls `otel.Meter` can still
+  **An error handler of OpenTelemetry that calls `otel.Meter` can still
   deadlock OpenTelemetry itself.** OTel v1.35 runs the handler for an invalid
   instrument it had buffered while it holds its own delegate lock, when the first
   provider is set; a handler that asks for a meter then waits for that lock. That is
   inside OpenTelemetry, and netgex cannot prevent it, but it is confined there: no
-  lock of netgex is held while it happens, so another server's start and every
-  `Shutdown` go on (`docs/telemetry.md`).
+  lock of netgex is held while it happens, so every `Shutdown` goes on, and another
+  server that needs that global waits for it only until its own context ends
+  (`docs/telemetry.md`).
+
+  **What installing once means.** A provider or propagator the application set
+  before the first server published is replaced for good, also when that start then
+  fails: nothing puts it back. The default logger of the `global` backend stays set
+  after a failed start, as after a stop. A provider the application sets after the
+  first installation makes the servers that follow non-global: their delegates are
+  published, but `otel` no longer reaches them, so their workers' spans and
+  instruments are not recorded by them; the calls of each server keep their own
+  provider. Set the providers of the application before `Run`, or not at all.
 
   The logger that becomes the default with the `global` backend is the application's
   own handler with the service attributes, not netgex's guarded wrapper: slog
@@ -348,6 +374,13 @@ defaults behave differently.
   span and the metric of that call say `Internal`, as the caller sees, not `OK`, and
   the panic is counted once. The line is written even when the panic passes through
   the request logging.
+- **A panic while the telemetry is published rolls the start back, and a context
+  that ends while it is published starts no process.** A panic of the application's
+  error handler in OpenTelemetry's setter, a `panic(nil)` or `runtime.Goexit` stops
+  every prepared process again (the addresses are released, what the server
+  published is retired) before it goes on to the caller of `Run`. A context that has
+  ended by the time publishing returns, also one that ended while the server waited
+  for another to install a global, gets the same rollback and no `Process.Run`.
 - **A layer that finishes after the call was answered still reports.** An
   interceptor passed as a server option that gives up and returns while the layers
   inside it run on no longer loses their span and metric: they report with the error

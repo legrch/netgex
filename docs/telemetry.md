@@ -283,12 +283,16 @@ The first server of a process installs three objects of netgex into the
 OpenTelemetry globals: a tracer provider, a meter provider and a propagator that
 delegate to the providers of the server that published last. Every later server,
 and every stop, only changes what they delegate to; the globals are written once
-per process, with no lock of netgex held.
+per process, with no lock of netgex held. A server that needs a global that another
+is still writing waits for it, until its context ends, before its workers start. A
+provider the application set before the first server published is replaced for
+good, and one it sets afterwards makes the following servers non-global.
 
 There is a trap in OpenTelemetry itself (v1.35): when the first provider is set,
 it reports the invalid instruments it had buffered to the error handler while it
 holds its own delegate lock. An error handler that calls `otel.Meter` (to count
 the errors, say) then waits for that lock, and the setter never returns. Do not
 create instruments from the error handler: create them first, or count with an
-atomic. netgex confines the damage to OpenTelemetry: another server's start and
-every `Shutdown` go on while one setter is stuck.
+atomic. netgex confines the damage to OpenTelemetry: no lock of netgex is held, so every
+`Shutdown` goes on while one setter is stuck, and a server that waits for it gives
+up when its context ends.
