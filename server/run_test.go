@@ -441,6 +441,21 @@ func TestServer_WorkerReturningTheCallersContextErrorIsAStop(t *testing.T) {
 		require.NoError(t, receive(t, result))
 	})
 
+	t.Run("a DeadlineExceeded after the caller's deadline is taken for the stop", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		started := make(chan struct{})
+		srv := newRunServer(t, workerEnding{
+			err:     func(context.Context) error { return fmt.Errorf("own timeout: %w", context.DeadlineExceeded) },
+			started: started,
+		})
+		result := make(chan error, 1)
+		go func() { result <- srv.Run(ctx) }()
+		receive(t, started)
+
+		require.NoError(t, receive(t, result))
+	})
+
 	t.Run("a deadline of the worker's own is a failure", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		started := make(chan struct{})

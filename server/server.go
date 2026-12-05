@@ -390,8 +390,11 @@ func endedByStop(stopping bool, err error) bool {
 // the caller's context, once that context has ended: a worker that holds it and returns
 // its Err() has been stopped by it, whether that is context.Canceled or
 // context.DeadlineExceeded, which is not a stop on any other occasion. The error may be
-// wrapped as for any stop. A deadline that the worker has of its own is a failure, and
-// so is the error of a context that has not ended.
+// wrapped as for any stop. The error of a context that has not ended is a failure,
+// and so is a deadline of the worker's own while that context has not ended. Once the
+// context given to Run has ended by its deadline, any bare or singly wrapped
+// context.DeadlineExceeded that a worker returns is taken for that stop: the two
+// cannot be told apart by the error.
 func endedWithContext(ctx context.Context, err error) bool {
 	ctxErr := ctx.Err()
 	return ctxErr != nil && stopChain(err, ctxErr)

@@ -989,3 +989,23 @@ func TestService_DefaultLoggersAreSetOneAtATime(t *testing.T) {
 	wg.Wait()
 	assert.Zero(t, overlapped.Load(), "two servers were in slog.SetDefault at once")
 }
+
+// A tracer without instrumentation attributes costs a span no allocation beyond the
+// SDK's own: the options for the SDK's tracer are built once, not on every call. With
+// attributes, a copy of them is the one more.
+func TestProcessTracer_StartAllocatesNoMoreThanTheSDK(t *testing.T) {
+	setGlobals(t)
+	tp := sdktrace.NewTracerProvider()
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+	defer publishTracerProvider(tp)()
+
+	start := func(tracer trace.Tracer) float64 {
+		return testing.AllocsPerRun(200, func() {
+			_, span := tracer.Start(context.Background(), "span")
+			span.End()
+		})
+	}
+	plain := process.tracer.Tracer("plain", trace.WithInstrumentationVersion("1"), trace.WithSchemaURL("https://example.test/1"))
+	sdk := tp.Tracer("plain", trace.WithInstrumentationVersion("1"), trace.WithSchemaURL("https://example.test/1"))
+	assert.LessOrEqual(t, start(plain), start(sdk), "the process-wide tracer allocates more than the SDK's")
+}

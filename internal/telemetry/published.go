@@ -304,51 +304,60 @@ func (p *processTracerProvider) Tracer(name string, opts ...trace.TracerOption) 
 // instrumentation is the scope a caller asked for, applied once when the tracer or
 // the meter is made: nothing of the caller's slices, the options or the attributes
 // they hold, is read again, so that they may be reused or changed once it is handed
-// out. The attributes are an immutable set. The options for the SDK are made from it
-// on every call, with a copy of the attributes each time: the SDK sorts the slice it
-// is given in place, and one slice shared by the calls of many goroutines would be a
-// data race.
+// out. The version and the schema URL are options built once, and shared, as nothing
+// changes them: nil when there are none. The attributes are an immutable set, copied
+// into a new option on every call, and only then: the SDK sorts the slice it is given
+// in place, and one slice shared by the calls of many goroutines would be a data race.
+// Only the options of the kind of handle that was made are set.
 type instrumentation struct {
 	version, schemaURL string
 	attributes         attribute.Set
+	traceBase          []trace.TracerOption
+	meterBase          []metric.MeterOption
 }
 
 func traceInstrumentation(opts []trace.TracerOption) instrumentation {
 	cfg := trace.NewTracerConfig(opts...)
-	return instrumentation{cfg.InstrumentationVersion(), cfg.SchemaURL(), cfg.InstrumentationAttributes()}
+	i := instrumentation{version: cfg.InstrumentationVersion(), schemaURL: cfg.SchemaURL(), attributes: cfg.InstrumentationAttributes()}
+	if i.version != "" {
+		i.traceBase = append(i.traceBase, trace.WithInstrumentationVersion(i.version))
+	}
+	if i.schemaURL != "" {
+		i.traceBase = append(i.traceBase, trace.WithSchemaURL(i.schemaURL))
+	}
+	return i
 }
 
 func meterInstrumentation(opts []metric.MeterOption) instrumentation {
 	cfg := metric.NewMeterConfig(opts...)
-	return instrumentation{cfg.InstrumentationVersion(), cfg.SchemaURL(), cfg.InstrumentationAttributes()}
-}
-
-func (i instrumentation) tracerOptions() []trace.TracerOption {
-	opts := make([]trace.TracerOption, 0, 3)
+	i := instrumentation{version: cfg.InstrumentationVersion(), schemaURL: cfg.SchemaURL(), attributes: cfg.InstrumentationAttributes()}
 	if i.version != "" {
-		opts = append(opts, trace.WithInstrumentationVersion(i.version))
+		i.meterBase = append(i.meterBase, metric.WithInstrumentationVersion(i.version))
 	}
 	if i.schemaURL != "" {
-		opts = append(opts, trace.WithSchemaURL(i.schemaURL))
+		i.meterBase = append(i.meterBase, metric.WithSchemaURL(i.schemaURL))
 	}
-	if i.attributes.Len() > 0 {
-		opts = append(opts, trace.WithInstrumentationAttributes(i.attributes.ToSlice()...))
-	}
-	return opts
+	return i
 }
 
-func (i instrumentation) meterOptions() []metric.MeterOption {
-	opts := make([]metric.MeterOption, 0, 3)
-	if i.version != "" {
-		opts = append(opts, metric.WithInstrumentationVersion(i.version))
+// tracerOptions are the options for the SDK's tracer: the shared ones as they are,
+// when there are no attributes, and a copy with the attributes added otherwise.
+func (i *instrumentation) tracerOptions() []trace.TracerOption {
+	if i.attributes.Len() == 0 {
+		return i.traceBase
 	}
-	if i.schemaURL != "" {
-		opts = append(opts, metric.WithSchemaURL(i.schemaURL))
+	opts := make([]trace.TracerOption, len(i.traceBase), len(i.traceBase)+1)
+	copy(opts, i.traceBase)
+	return append(opts, trace.WithInstrumentationAttributes(i.attributes.ToSlice()...))
+}
+
+func (i *instrumentation) meterOptions() []metric.MeterOption {
+	if i.attributes.Len() == 0 {
+		return i.meterBase
 	}
-	if i.attributes.Len() > 0 {
-		opts = append(opts, metric.WithInstrumentationAttributes(i.attributes.ToSlice()...))
-	}
-	return opts
+	opts := make([]metric.MeterOption, len(i.meterBase), len(i.meterBase)+1)
+	copy(opts, i.meterBase)
+	return append(opts, metric.WithInstrumentationAttributes(i.attributes.ToSlice()...))
 }
 
 // ForceFlush flushes the provider that is current: what the SDK's providers offer,
