@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -347,9 +348,12 @@ func (f failingAfterPublish) Run(ctx context.Context) error {
 // default logger is the configured one to the end, as it always was.
 func TestServer_ProcessFailingAfterThePublicationRetiresTheGlobals(t *testing.T) {
 	previous, previousLogger := otel.GetTracerProvider(), slog.Default()
+	writer, flags := log.Writer(), log.Flags()
 	t.Cleanup(func() {
 		otel.SetTracerProvider(previous)
 		slog.SetDefault(previousLogger)
+		log.SetOutput(writer) // SetDefault redirects the log package, and so undoing it does not
+		log.SetFlags(flags)
 	})
 
 	endpoint := httptest.NewServer(&collector{})

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -359,8 +360,12 @@ func TestService_ShutdownKeepsTheIdentityOfItsErrors(t *testing.T) {
 // in Publish, with the providers, and not before: a start that fails after
 // PreRun leaves the default logger of the program as it was.
 func TestService_GlobalLoggerIsPublishedNotPrepared(t *testing.T) {
-	previous := slog.Default()
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	previous, writer, flags := slog.Default(), log.Writer(), log.Flags()
+	t.Cleanup(func() {
+		slog.SetDefault(previous)
+		log.SetOutput(writer) // SetDefault redirects the log package, and so undoing it does not
+		log.SetFlags(flags)
+	})
 
 	cfg := config.NewConfig()
 	cfg.Telemetry.Logging.Enabled = true

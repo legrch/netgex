@@ -4,9 +4,15 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // broken is a handler that panics on every call.
@@ -37,4 +43,74 @@ func TestNew_PassesWhatTheHandlerAcceptsAndIsIdempotent(t *testing.T) {
 	assert.Contains(t, out.String(), "a=1")
 	assert.Same(t, logger, New(logger))
 	assert.Nil(t, New(nil))
+}
+
+// nilPanics panics with nil on every call. Under GODEBUG=panicnil=1 recover()
+// reports that as no panic at all.
+type nilPanics struct{}
+
+func (nilPanics) Enabled(context.Context, slog.Level) bool { panic(nil) }
+
+func (nilPanics) Handle(context.Context, slog.Record) error { panic(nil) }
+func (nilPanics) WithAttrs([]slog.Attr) slog.Handler        { panic(nil) }
+func (nilPanics) WithGroup(string) slog.Handler             { panic(nil) }
+
+const nilChild = "NETGEX_SAFELOG_NIL_CHILD"
+
+// A handler that panics with nil under panicnil=1 is a panic as well: no method
+// returns a nil handler, or reports the record as written. It runs in a process of
+// its own, with the setting.
+func TestNew_SurvivesAHandlerThatPanicsWithNil(t *testing.T) {
+	if os.Getenv(nilChild) == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestNew_SurvivesAHandlerThatPanicsWithNil$", "-test.count=1", "-test.v")
+		cmd.Env = append(os.Environ(), nilChild+"=1", "GODEBUG=panicnil=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		assert.Contains(t, string(out), "--- PASS: TestNew_SurvivesAHandlerThatPanicsWithNil ", "the child did not run the test")
+		return
+	}
+
+	h := New(slog.New(nilPanics{})).Handler()
+	ctx := context.Background()
+
+	assert.False(t, h.Enabled(ctx, slog.LevelError))
+	require.NoError(t, h.Handle(ctx, slog.NewRecord(time.Now(), slog.LevelError, "x", 0)))
+	require.NotNil(t, h.WithAttrs([]slog.Attr{slog.Int("a", 1)}), "WithAttrs returned a nil handler")
+	require.NotNil(t, h.WithGroup("g"), "WithGroup returned a nil handler")
+	assert.NotPanics(t, func() { slog.New(h).With("a", 1).WithGroup("g").Error("x") })
+}
+
+// The first record the handler drops is told of on standard error, once.
+func TestNew_TellsOnceThatARecordWasDropped(t *testing.T) {
+	var out bytes.Buffer
+	previousOut, previousOnce := noticeOut, noticeOnce
+	noticeOut, noticeOnce = &out, new(sync.Once)
+	t.Cleanup(func() { noticeOut, noticeOnce = previousOut, previousOnce })
+
+	logger := New(slog.New(broken{}))
+	logger.Info("one")
+	logger.Info("two")
+	logger.With("a", 1).Info("three")
+
+	assert.Equal(t, 1, strings.Count(out.String(), "\n"), out.String())
+	assert.Contains(t, out.String(), "netgex: a log handler panicked")
+	assert.Contains(t, out.String(), "Enabled", "the value of the panic is not told")
+}
+
+// Inner is the logger as the application's handler writes it, with what was added
+// to the logger since, and it is not the wrapper.
+func TestInner_IsTheApplicationsOwnLoggerWithItsAttributes(t *testing.T) {
+	var out bytes.Buffer
+	wrapped := New(slog.New(slog.NewTextHandler(&out, nil))).With("service", "svc").WithGroup("g")
+
+	inner := Inner(wrapped)
+	_, isWrapper := inner.Handler().(handler)
+	assert.False(t, isWrapper, "Inner returned the wrapper")
+	inner.Info("written", "k", "v")
+	assert.Contains(t, out.String(), "service=svc")
+	assert.Contains(t, out.String(), "g.k=v")
+
+	plain := slog.New(slog.NewTextHandler(&out, nil))
+	assert.Same(t, plain, Inner(plain))
+	assert.Nil(t, Inner(nil))
 }
