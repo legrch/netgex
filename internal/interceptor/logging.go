@@ -37,7 +37,7 @@ func StreamLogging(logger *slog.Logger) grpc.StreamServerInterceptor {
 // error is not replaced here: the recovery must see it to count the panic and
 // call the application's handler, whether logging is on or off.
 func logCall(ctx context.Context, logger *slog.Logger, method string, start time.Time, err error) error {
-	st, _ := rpcstatus.Safe(err)
+	st, _ := rpcstatus.Read(ctx, err)
 	code := st.Code()
 
 	// Codes that mean the server failed, as opposed to refusing a request

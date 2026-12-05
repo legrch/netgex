@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -178,4 +180,144 @@ func TestOf_StatusOfTheErrorItselfAndOfWhatItWraps(t *testing.T) {
 	assert.Equal(t, codes.NotFound, wrapped.Code())
 	assert.Equal(t, "call: rpc error: code = NotFound desc = gone", wrapped.Message())
 	assert.Equal(t, codes.DeadlineExceeded, Of(errors.Join(errors.New("a"), fmt.Errorf("b: %w", context.DeadlineExceeded))).Code())
+}
+
+// sliceError is an error that cannot be compared, and carries a status.
+type sliceError []string
+
+func (sliceError) Error() string              { return "slice" }
+func (sliceError) GRPCStatus() *status.Status { return status.New(codes.AlreadyExists, "carried") }
+
+// nilStatus carries a status that is nil, around another error.
+type nilStatus struct{ wrapped error }
+
+func (nilStatus) Error() string              { return "nil status" }
+func (e nilStatus) Unwrap() error            { return e.wrapped }
+func (nilStatus) GRPCStatus() *status.Status { return nil }
+
+// saysItIs is an error that says it is the context error, by its Is method, as the
+// timeouts of net and net/http do.
+type saysItIs struct{ target error }
+
+func (saysItIs) Error() string     { return "says it is" }
+func (e saysItIs) Is(t error) bool { return t == e.target }
+
+// multi is a join that keeps its nil errors.
+type multi []error
+
+func (multi) Error() string     { return "multi" }
+func (m multi) Unwrap() []error { return m }
+
+// dialWith returns the error of a dial made with a context that has ended in the
+// way ctx did.
+func dialWith(t *testing.T, ctx context.Context) error {
+	t.Helper()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", "127.0.0.1:1")
+	if conn != nil {
+		_ = conn.Close()
+	}
+	require.Error(t, err)
+	return err
+}
+
+// The mapping is the one gRPC makes: the first status in the chain, in the order
+// errors.As takes, then DeadlineExceeded wherever it is, then Canceled, then Unknown.
+func TestOf_MapsAsGRPCDoes(t *testing.T) {
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	permission := status.Error(codes.PermissionDenied, "no")
+
+	for name, tc := range map[string]struct {
+		err  error
+		code codes.Code
+	}{
+		"dial with an expired context":    {dialWith(t, expired), codes.DeadlineExceeded},
+		"dial with a canceled context":    {dialWith(t, canceled), codes.Canceled},
+		"wrapped dial, expired":           {fmt.Errorf("connect: %w", dialWith(t, expired)), codes.DeadlineExceeded},
+		"wrapped dial, canceled":          {fmt.Errorf("connect: %w", dialWith(t, canceled)), codes.Canceled},
+		"says it is a deadline":           {saysItIs{context.DeadlineExceeded}, codes.DeadlineExceeded},
+		"wrapped, says it is canceled":    {fmt.Errorf("x: %w", saysItIs{context.Canceled}), codes.Canceled},
+		"status first in a join":          {errors.Join(context.Canceled, permission), codes.PermissionDenied},
+		"deadline over canceled":          {errors.Join(context.Canceled, context.DeadlineExceeded), codes.DeadlineExceeded},
+		"deadline later in the chain":     {errors.Join(context.Canceled, fmt.Errorf("x: %w", context.DeadlineExceeded)), codes.DeadlineExceeded},
+		"non-comparable with a status":    {sliceError{"a"}, codes.AlreadyExists},
+		"non-comparable, wrapped":         {fmt.Errorf("x: %w", sliceError{"a"}), codes.AlreadyExists},
+		"nil status, context after it":    {nilStatus{context.Canceled}, codes.Canceled},
+		"nil status, nothing after it":    {nilStatus{errors.New("x")}, codes.Unknown},
+		"wrapped nil status, canceled":    {fmt.Errorf("x: %w", nilStatus{context.Canceled}), codes.Canceled},
+		"wrapped nil status, plain":       {fmt.Errorf("x: %w", nilStatus{errors.New("x")}), codes.Unknown},
+		"nil status hides a later status": {nilStatus{permission}, codes.Unknown},
+		"plain":                           {errors.New("boom"), codes.Unknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.code, Of(tc.err).Code())
+			// and it is what gRPC itself makes of it
+			want, ok := status.FromError(tc.err)
+			if !ok {
+				want = status.FromContextError(tc.err)
+			}
+			assert.Equal(t, want.Code(), Of(tc.err).Code(), "not what gRPC makes of it")
+			assert.Equal(t, want.Message(), Of(tc.err).Message(), "not the text gRPC gives it")
+		})
+	}
+}
+
+// The nil errors a join keeps are part of the budget: 1e6 of them are not
+// iterated, and a status that comes after the budget is not seen.
+func TestOf_NilErrorsOfAJoinAreBounded(t *testing.T) {
+	nils := make(multi, 1_000_000)
+	nils = append(nils, status.Error(codes.NotFound, "late"))
+
+	done := make(chan *status.Status, 1)
+	go func() { done <- Of(nils) }()
+	select {
+	case st := <-done:
+		assert.Equal(t, codes.Unknown, st.Code())
+	case <-time.After(5 * time.Second):
+		t.Fatal("Of iterated a join of a million nils")
+	}
+}
+
+// Read gives the status made of an error once per call, and the same failure to
+// everyone who asks after it met one; another error is read afresh.
+func TestRead_OncePerCallAndPerError(t *testing.T) {
+	asked := new(atomic.Int32)
+	flaky := panicsOnce{asked}
+	ctx := WithHolder(context.Background())
+
+	first, failure := Read(ctx, flaky)
+	require.NotNil(t, failure, "the first read did not meet the panic")
+	assert.Equal(t, codes.Internal, first.Code())
+	assert.Equal(t, "first read", failure.Value)
+	assert.NotEmpty(t, failure.Stack)
+
+	second, again := Read(ctx, flaky)
+	assert.Same(t, failure, again, "the second reader was not given the failure of the first")
+	assert.Same(t, first, second)
+	assert.EqualValues(t, 1, asked.Load(), "the error was read more than once")
+
+	other, otherFailure := Read(ctx, status.Error(codes.NotFound, "x"))
+	assert.Nil(t, otherFailure)
+	assert.Equal(t, codes.NotFound, other.Code(), "another error was given the status of the first")
+
+	// without a holder every read is its own
+	asked.Store(0)
+	_, _ = Read(context.Background(), flaky)
+	st, failure := Read(context.Background(), flaky)
+	assert.Nil(t, failure)
+	assert.Equal(t, codes.NotFound, st.Code())
+}
+
+// panicsOnce is an error whose Unwrap panics the first time it is asked and then
+// wraps a status.
+type panicsOnce struct{ asked *atomic.Int32 }
+
+func (panicsOnce) Error() string { return "panics once" }
+func (e panicsOnce) Unwrap() error {
+	if e.asked.Add(1) == 1 {
+		panic("first read")
+	}
+	return status.Error(codes.NotFound, "second read")
 }

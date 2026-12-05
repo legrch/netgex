@@ -416,6 +416,8 @@ func (panickingError) Error() string  { panic("Error") }
 func TestServer_ErrorsThatPanicWhenReadAreAnsweredWithInternal(t *testing.T) {
 	for name, failure := range map[string]error{
 		"typed nil with GRPCStatus": noPoison(),
+		"Is":                        panickingIs{},
+		"wrapping Is":               fmt.Errorf("call: %w", panickingIs{}),
 		"Unwrap":                    panickingUnwrap{},
 		"Error":                     panickingError{},
 		"wrapping Unwrap":           fmt.Errorf("call: %w", panickingUnwrap{}),
@@ -646,11 +648,12 @@ func TestServer_PanicWhenReadIsCountedOnceWithRequestLoggingOnAndOff(t *testing.
 	}
 }
 
-// The Is and As methods of an error are not asked by the server, which reads the
-// chain itself: an error that panics in them is answered as any other.
-func TestServer_IsAndAsMethodsOfAnErrorAreNotAsked(t *testing.T) {
+// The As method of an error is not asked by the server, which reads the chain
+// itself (the Is method is, as it is when gRPC answers): an error that panics in it
+// is answered as any other.
+func TestServer_AsMethodOfAnErrorIsNotAsked(t *testing.T) {
 	for name, failure := range map[string]error{
-		"Is": panickingIs{}, "As": panickingAs{}, "wrapped Is": fmt.Errorf("call: %w", panickingIs{}),
+		"As": panickingAs{}, "wrapped As": fmt.Errorf("call: %w", panickingAs{}),
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := start(t, WithServices(calls{func() error { return failure }}))
@@ -658,6 +661,45 @@ func TestServer_IsAndAsMethodsOfAnErrorAreNotAsked(t *testing.T) {
 
 			for call, invoke := range map[string]func(*testing.T, *grpc.ClientConn) error{"unary": callUnary, "stream": callStream} {
 				assert.Equal(t, codes.Unknown, status.Code(invoke(t, conn)), call)
+			}
+			require.NoError(t, r.stop(t))
+		})
+	}
+}
+
+// flaky is an error whose chain can be read once: the first read panics, and the
+// next ones find a status that the first one did not.
+type flaky struct{ reads *atomic.Int32 }
+
+func (flaky) Error() string { return "flaky" }
+func (f flaky) Unwrap() error {
+	if f.reads.Add(1) == 1 {
+		panic("the first read")
+	}
+	return status.Error(codes.NotFound, "the second read")
+}
+
+// An error is read once for each call, by whoever of logging, telemetry or the
+// recovery at the outer end reads it first, and the others take what that read
+// found: the code on the wire, the one in the log and the one in the metrics are
+// one, and the panic of the read is counted and given to the handler once.
+func TestServer_ErrorIsReadOncePerCall(t *testing.T) {
+	for logging, enabled := range map[string]bool{"logging on": true, "logging off": false} {
+		t.Run(logging, func(t *testing.T) {
+			reads, logs, p := new(atomic.Int32), &logBuffer{}, &panics{}
+			r := start(t, WithLogger(logs.logger()), WithRequestLogging(enabled), WithPanicHandler(p.handle),
+				WithMetricsBackend("prometheus", ""),
+				WithServices(calls{func() error { return flaky{reads} }}))
+
+			assertRecovered(t, callUnary(t, dial(t, r.grpcAddress)))
+
+			_, metrics := get(t, r.metricsURL+"/metrics")
+			assert.Contains(t, metrics, `netgex_grpc_panics_total{method="`+unaryMethod+`"} 1`)
+			assert.Len(t, p.got(), 1, "the panic handler was not called once")
+			assert.EqualValues(t, 1, reads.Load(), "the chain of the error was read more than once")
+			assert.NotContains(t, metrics, `grpc_code="NotFound"`, "a later read was given to the telemetry")
+			if enabled {
+				assert.Equal(t, 1, countLines(logs.String(), `msg=rpc`, "method="+unaryMethod, "code=Internal"))
 			}
 			require.NoError(t, r.stop(t))
 		})
