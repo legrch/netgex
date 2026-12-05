@@ -10,6 +10,8 @@ import (
 
 	"net/http/pprof"
 	"time"
+
+	"github.com/legrch/netgex/internal/errjoin"
 )
 
 // Server represents a server for exposing pprof profiling endpoints
@@ -41,29 +43,34 @@ func NewServer(logger *slog.Logger, address string) *Server {
 // gets 405, HEAD included: net/http/pprof would start a CPU profile or a trace
 // for a HEAD request and discard what it recorded.
 //
+// The guard is around the whole mux, not around each handler: the mux answers
+// with a redirect, before it reaches a handler, to a path that is not clean or
+// that lacks its trailing slash, and a redirect is not what a method that is not
+// served should get.
+//
 // The routes are plain patterns, with the method checked here, rather than
 // "GET /path" patterns: GODEBUG=httpmuxgo121=1 turns the mux back into the one
 // from before Go 1.22, which has no methods in patterns and would never match
 // them.
 func handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("/debug/pprof/", getOnly(pprof.Index))
-	mux.Handle("/debug/pprof/cmdline", getOnly(pprof.Cmdline))
-	mux.Handle("/debug/pprof/profile", getOnly(pprof.Profile))
-	mux.Handle("/debug/pprof/symbol", getOnly(pprof.Symbol))
-	mux.Handle("/debug/pprof/trace", getOnly(pprof.Trace))
-	return mux
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	return getOnly(mux)
 }
 
 // getOnly refuses every method but GET with 405.
-func getOnly(next http.HandlerFunc) http.Handler {
+func getOnly(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 			return
 		}
-		next(w, r)
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -102,7 +109,7 @@ func (p *Server) Shutdown(ctx context.Context) error {
 	defer p.closeListener()
 	if err := p.server.Shutdown(ctx); err != nil {
 		// A running CPU profile or trace outlives any deadline; close it.
-		return fmt.Errorf("pprof server shutdown error: %w", errors.Join(err, p.server.Close()))
+		return fmt.Errorf("pprof server shutdown error: %w", errjoin.Join(err, p.server.Close()))
 	}
 	return nil
 }

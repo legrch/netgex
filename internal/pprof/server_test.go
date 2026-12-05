@@ -2,6 +2,7 @@ package pprof
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -34,19 +35,20 @@ func TestNewServer(t *testing.T) {
 func TestServer_PreRun(t *testing.T) {
 	// Arrange
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	server := NewServer(logger, ":6060")
+	server := NewServer(logger, "127.0.0.1:0")
 
 	// Act
 	err := server.PreRun(context.Background())
 
 	// Assert
 	assert.NoError(t, err)
+	assert.NoError(t, server.Shutdown(context.Background()))
 }
 
 func TestServer_Shutdown(t *testing.T) {
 	// Arrange
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	server := NewServer(logger, ":6060")
+	server := NewServer(logger, "127.0.0.1:0")
 	ctx := context.Background()
 
 	// Act
@@ -57,51 +59,31 @@ func TestServer_Shutdown(t *testing.T) {
 }
 
 func TestServer_Integration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
-	}
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 
-	// Arrange
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	// A random port: the address is the one PreRun bound
+	server := NewServer(logger, "127.0.0.1:0")
 
-	// Use a random port for testing
-	server := NewServer(logger, ":0")
-
-	// Start server in background
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Cleanup(cancel)
 
-	// Pre-run
-	err := server.PreRun(ctx)
-	require.NoError(t, err)
+	require.NoError(t, server.PreRun(ctx))
+	t.Cleanup(func() { assert.NoError(t, server.Shutdown(context.Background())) })
+	address := server.listener.Addr().String()
 
-	// Extract actual port from listener
-	port := server.server.Addr
+	go func() { _ = server.Run(ctx) }()
 
-	// Run server
-	go func() {
-		_ = server.Run(ctx)
-	}()
-
-	// Give server time to start
-	time.Sleep(100 * time.Millisecond)
-
-	// Act - Try to access a pprof endpoint
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost"+port+"/debug/pprof/", http.NoBody)
+	// The listener is bound already, so the request needs no waiting for the server
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+address+"/debug/pprof/", http.NoBody)
 	require.NoError(t, err)
 	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
 
-	// Assert
-	if err == nil {
-		defer resp.Body.Close()
-		assert.Equal(t, http.StatusOK, resp.StatusCode)
-		body, _ := io.ReadAll(resp.Body)
-		assert.Contains(t, string(body), "profiles:")
-	}
-
-	// Cleanup
-	err = server.Shutdown(ctx)
-	assert.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Contains(t, string(body), "heap", "the index of profiles")
 }
 
 // The pprof port serves the pprof handlers only. What an application registered
@@ -212,8 +194,24 @@ func checkRouting(t *testing.T) {
 			assert.Equal(t, http.MethodGet, rec.Header().Get("Allow"))
 		}
 	}
-	// A route that does not exist stays a 404, whatever the method
+	// The mux redirects a path without its trailing slash, or one that is not
+	// clean, before it reaches a handler: a method that is not served gets 405
+	// there too, and a GET still gets the redirect
+	for _, path := range []string{"/debug/pprof", "/debug//pprof/heap", "/debug/pprof/../pprof/heap"} {
+		for _, method := range []string{http.MethodHead, http.MethodPost, http.MethodDelete} {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(method, path, http.NoBody))
+			assert.Equal(t, http.StatusMethodNotAllowed, rec.Code, method+" "+path)
+			assert.Equal(t, http.MethodGet, rec.Header().Get("Allow"), method+" "+path)
+		}
+	}
 	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/debug/pprof", http.NoBody))
+	assert.Contains(t, []int{http.StatusMovedPermanently, http.StatusTemporaryRedirect}, rec.Code,
+		"a GET is redirected: 301 from the mux of Go 1.21, 307 from the one of Go 1.22")
+
+	// A route that does not exist stays a 404 for GET
+	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody))
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
@@ -272,4 +270,30 @@ func TestServer_PreRunBindsTheAddress(t *testing.T) {
 	again, err := net.Listen("tcp", address)
 	require.NoError(t, err, "Shutdown did not release the address")
 	require.NoError(t, again.Close())
+}
+
+// A drain that runs out of time, when closing the connections then succeeds, is
+// one failure and comes back as one: not as a join of the drain error and nil.
+func TestServer_ShutdownReturnsTheDrainErrorAlone(t *testing.T) {
+	srv := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), "127.0.0.1:0")
+	require.NoError(t, srv.PreRun(context.Background()))
+	go func() { _ = srv.Run(context.Background()) }()
+
+	// A request that has begun and does not end keeps the drain from finishing
+	conn, err := net.Dial("tcp", srv.listener.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	_, err = io.WriteString(conn, "GET /debug/pprof/ HTTP/1.1\r\nHost: test\r\n")
+	require.NoError(t, err)
+	time.Sleep(200 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	err = srv.Shutdown(ctx)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	for chain := err; chain != nil; chain = errors.Unwrap(chain) {
+		_, joined := chain.(interface{ Unwrap() []error }) //nolint:errorlint // looking for the join itself
+		require.False(t, joined, "the drain error comes joined to nil: %v", chain)
+	}
 }
