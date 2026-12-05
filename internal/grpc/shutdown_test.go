@@ -598,14 +598,14 @@ func (h slowToLeave) register(s *grpc.Server) {
 // has left.
 func TestServer_ForcedStopWaitsForHandlersThatRespectTheirContext(t *testing.T) {
 	h := slowToLeave{canceled: make(chan struct{}), finish: make(chan struct{}), exited: make(chan struct{})}
-	entered := make(chan struct{})
+	entered := newBeginSignal()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	address := l.Addr().String()
 	require.NoError(t, l.Close())
 
 	s := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), 200*time.Millisecond, address,
-		WithOptions(grpc.StatsHandler(beginSignal(entered))))
+		WithOptions(grpc.StatsHandler(entered)))
 	require.NoError(t, s.PreRun(context.Background()))
 	h.register(s.server)
 	go func() { _ = s.Run(context.Background()) }()
@@ -637,6 +637,11 @@ func TestServer_ForcedStopWaitsForHandlersThatRespectTheirContext(t *testing.T) 
 
 // beginSignal is a stats handler that signals the start of the first call.
 type beginSignal chan struct{}
+
+// newBeginSignal creates one with room for the signal. The handler never blocks,
+// so with no room the signal is lost whenever the test has not reached its
+// receive yet, which is how this test used to fail now and then.
+func newBeginSignal() beginSignal { return make(beginSignal, 1) }
 
 func (beginSignal) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context { return ctx }
 func (b beginSignal) HandleRPC(_ context.Context, event stats.RPCStats) {
@@ -670,5 +675,17 @@ func TestServer_GracefulStopWaitsForHandlersToFinish(t *testing.T) {
 	case <-h.exited:
 	default:
 		t.Fatal("Shutdown returned before the handler")
+	}
+}
+
+// The signal of a call that began before anyone waited for it is not lost.
+func TestBeginSignal_KeepsASignalNobodyWaitedFor(t *testing.T) {
+	signal := newBeginSignal()
+	signal.HandleRPC(context.Background(), &stats.Begin{})
+
+	select {
+	case <-signal:
+	default:
+		t.Fatal("the signal was dropped")
 	}
 }
