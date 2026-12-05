@@ -298,8 +298,14 @@ func joinErrors(errs []error) error {
 // are disabled.
 func (s *Server) buildProcesses() ([]Process, *health.Server) {
 	processes := slices.Clone(s.processes)
-	unary := slices.Clone(s.grpcUnaryServerInterceptors)
-	stream := slices.Clone(s.grpcStreamServerInterceptors)
+	// The chain, outermost first: the outer recovery and request logging, then
+	// what the telemetry service records, then the interceptors of the
+	// application, then the inner recovery, then the handler. Telemetry is ahead
+	// of the application's interceptors so that a call one of them rejects, an
+	// authentication interceptor's Unauthenticated, still gets its span and
+	// its metric.
+	var unary []grpc.UnaryServerInterceptor
+	var stream []grpc.StreamServerInterceptor
 	registry := prometheus.NewRegistry()
 	// Interceptors in outerUnary and outerStream run before any the caller
 	// passed as a server option
@@ -317,6 +323,8 @@ func (s *Server) buildProcesses() ([]Process, *health.Server) {
 		unary = append(unary, telemetryService.GetUnaryInterceptors()...)
 		stream = append(stream, telemetryService.GetStreamInterceptors()...)
 	}
+	unary = append(unary, s.grpcUnaryServerInterceptors...)
+	stream = append(stream, s.grpcStreamServerInterceptors...)
 
 	// Logging is outermost, so it records the code the caller receives
 	if s.cfg.RequestLogging {

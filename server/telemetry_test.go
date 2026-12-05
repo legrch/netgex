@@ -13,6 +13,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // collector records what an OTLP exporter sends to it.
@@ -82,4 +85,37 @@ func TestServer_CallSpansCanBeSwitchedOff(t *testing.T) {
 
 	assert.True(t, c.saw("span-of-the-application"), "the provider is not running")
 	assert.False(t, c.saw(unaryMethod), "the call produced a span")
+}
+
+// A call that an interceptor of the application rejects, an authentication
+// interceptor for one, is still counted and traced: telemetry sits ahead of the
+// application's interceptors in the chain.
+func TestServer_RejectedCallsAreMeasured(t *testing.T) {
+	previous := otel.GetTracerProvider()
+	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+
+	reject := func(context.Context, any, *grpc.UnaryServerInfo, grpc.UnaryHandler) (any, error) {
+		return nil, status.Error(codes.Unauthenticated, "no credentials")
+	}
+	rejectStream := func(any, grpc.ServerStream, *grpc.StreamServerInfo, grpc.StreamHandler) error {
+		return status.Error(codes.Unauthenticated, "no credentials")
+	}
+	c := &collector{}
+	endpoint := httptest.NewServer(c)
+	t.Cleanup(endpoint.Close)
+
+	r := start(t, WithTelemetry(), WithOTEL(strings.TrimPrefix(endpoint.URL, "http://"), true),
+		WithMetricsBackend("prometheus", ""), WithTracingBackend("otlp", strings.TrimPrefix(endpoint.URL, "http://")),
+		WithGRPCUnaryInterceptors(reject), WithGRPCStreamInterceptors(rejectStream),
+		WithServices(calls{func() error { return nil }}))
+	conn := dial(t, r.grpcAddress)
+	require.Equal(t, codes.Unauthenticated, status.Code(callUnary(t, conn)))
+	require.Equal(t, codes.Unauthenticated, status.Code(callStream(t, conn)))
+
+	_, body := get(t, r.metricsURL+"/metrics")
+	assert.Contains(t, body, `netgex_grpc_requests_total{method="`+unaryMethod+`",status="Unauthenticated"} 1`)
+	assert.Contains(t, body, `netgex_grpc_stream_requests_total{method="`+streamMethod+`",status="Unauthenticated"} 1`)
+	require.NoError(t, r.stop(t)) // flushes the spans
+	assert.True(t, c.saw(unaryMethod), "the rejected call produced no span")
+	assert.True(t, c.saw(streamMethod), "the rejected stream produced no span")
 }
