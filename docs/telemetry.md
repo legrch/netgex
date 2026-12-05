@@ -276,3 +276,19 @@ server a handler that writes to a file or a descriptor of its own.
 The server calls `slog.SetDefault` with no lock of its own held, so one server
 stuck there does not stop another server in the same process from publishing its
 providers.
+
+## OpenTelemetry globals and the error handler
+
+The first server of a process installs three objects of netgex into the
+OpenTelemetry globals: a tracer provider, a meter provider and a propagator that
+delegate to the providers of the server that published last. Every later server,
+and every stop, only changes what they delegate to; the globals are written once
+per process, with no lock of netgex held.
+
+There is a trap in OpenTelemetry itself (v1.35): when the first provider is set,
+it reports the invalid instruments it had buffered to the error handler while it
+holds its own delegate lock. An error handler that calls `otel.Meter` (to count
+the errors, say) then waits for that lock, and the setter never returns. Do not
+create instruments from the error handler: create them first, or count with an
+atomic. netgex confines the damage to OpenTelemetry: another server's start and
+every `Shutdown` go on while one setter is stuck.

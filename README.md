@@ -312,23 +312,31 @@ read the error once for themselves.
 The gateway registers its handlers (`RegisterHTTP` of each service) in `Run`,
 after the gRPC server has signaled that it serves (immediately before `Serve`), so
 a registrar may call it: with a dial and a readiness check or a call with a
-deadline, for one. If a registrar fails, `Run` returns its error, and the
-OpenTelemetry providers and the default logger, which become process-wide only
-after the registration, are left as they were. The server makes providers of its own that delegate to its tracer and meter
-providers the process-wide ones. When it stops, before its providers do, it
-retires them, and a retired provider hands out tracers, meters and a propagator
-that do nothing, also to what was handed out before. A stop writes no global:
-what the application, or another server, set after the server published stays as
-it is. The default logger is never touched on the way out. `LOG_LEVEL` is applied to the default logger at the start of `Run`.
-With two servers in one process, the one that published last owns the globals:
-if it stops first they record nothing while the other still runs. A tracer taken at
-package level with `otel.Tracer` before the first publication stays bound to the
-provider of the first server the process ever published, which records nothing
-once that server has stopped, and so does a metric instrument taken at package
-level with `otel.Meter`. The calls of each server are recorded with its own
-provider. The providers that become global are types of netgex, which forward
-`ForceFlush` to the server's providers; the default logger is the application's own
-handler with the service attributes.
+deadline, for one. If a registrar fails, `Run` returns its error.
+
+The OpenTelemetry providers and the default logger become process-wide at the
+start of `Run`, once every process is prepared and the addresses are bound, and
+before any process runs: a worker that takes a tracer or an instrument from
+`otel` when it starts gets this server's. A context that is canceled by then
+rolls the start back and runs nothing. netgex installs one tracer provider, one
+meter provider and one propagator of its own into the OpenTelemetry globals, once
+per process, and swaps what they delegate to: the providers of the server that
+published last. When a server stops, before its providers do, it retires its
+delegate and the previous live one comes back, so a failed start or a server that
+stops first does not take the providers of a server that runs. With none left they
+hand out tracers, meters and a propagator that do nothing, also to what was handed
+out before. A stop writes no global: what the application sets after the first
+server published stays as it is, and the default logger is never touched on the
+way out. A tracer taken at package level with `otel.Tracer` follows the current
+delegate; an instrument taken with `otel.Meter` stays with the meter provider that
+was current when it was created, and records nothing once that has stopped. The
+providers behind `otel.GetTracerProvider()` and `otel.GetMeterProvider()` are
+netgex's types, which forward `ForceFlush` to the current provider; the default
+logger is the application's own handler with the service attributes. An error
+handler of OpenTelemetry that calls `otel.Meter` can deadlock OpenTelemetry's own
+setter when a buffered invalid instrument is reported; that stays inside
+OpenTelemetry, and no lock of netgex is held while it does. `LOG_LEVEL` is applied
+to the default logger at the start of `Run`.
 
 Four limits of this chain are accepted, and not bugs:
 
@@ -344,6 +352,11 @@ Four limits of this chain are accepted, and not bugs:
   not recovered. It sees the error of a call as the recovery returns it, with the
   status the caller gets, wrapping the original, so `errors.Is` and `errors.As`
   still find your errors in it.
+  It also runs after the report: if it changes the error, the request log and the
+  metrics have already recorded the status it received, and the caller sees the
+  changed one. Do remapping in `WithGRPCUnaryInterceptors` or in a
+  `grpc.ChainUnaryInterceptor` passed through `WithGRPCServerOptions`, which the
+  report follows.
 - The refusal of calls during a forced stop is a tap handler, and gRPC arms the
   deadline timer of a call before the tap handler runs. The timer of a refused
   call stays armed until the deadline the client set. This is how grpc-go works

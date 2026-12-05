@@ -130,55 +130,50 @@ defaults behave differently.
   process that was prepared and never ran, so a `Process` must cope with that.
   The telemetry service stops the providers it had started, also after a panic or
   a `runtime.Goexit` in its preparation, and registers each for that as soon as it
-  exists, and makes its
-  providers and propagators the global OpenTelemetry ones only once every process
-  of the server has been prepared and the gateway has registered its handlers, so
-  a server that fails to start leaves the globals, and another server's
-  providers, as they were. That holds for
-  `slog.SetDefault` too, with the `global` logging backend: it is called with the
-  providers, no longer in `PreRun`. Everything that can fail in starting a server
-  now fails before that point. What it makes global are providers of its own that delegate to the
-  server's providers (a tracer provider and a meter provider; the propagator is
-  one of its own as well), and when the telemetry service stops, before its
-  providers are stopped, it retires them: from then on they hand out tracers that
-  start no span that records, meters that do nothing and a propagator that injects
-  and extracts nothing, and the tracers and the propagator that were handed out
-  before stop recording and carrying too, without reaching the provider that stops.
-  The instruments of the meter provider stop with it: the SDK's shut down provider
-  has no reader left to export them. A process that fails a moment after the
-  publication, or an application that goes on after `Run` returns, is never left
-  with a provider that records into one that has stopped, or with a propagator
-  that carries the baggage and the trace of a call into every request it makes.
-  **Stopping writes no global.** OpenTelemetry has no compare-and-swap for them,
-  so a write on the way out, even one that first looks at what is there, can
-  overwrite a provider the application installed in the meantime; what is not
-  written cannot be overwritten. What the application, or another server, set
-  after this server published is left as it is, whatever order the stops come in.
-  The default logger is never touched on the way out either: the configured
-  logger, and the `log` package that follows it, stay to the end, as in 1.2.0.
-  Publications are serialized across the servers of a process. A start that is
-  abandoned in the middle of its publication, the context having ended, publishes
-  no more and retires what it had published; one that ends between the check and
-  the call publishes, and the shutdown that follows retires it. The line that says
-  the logger became the default is written after the publication, with no lock
-  held. Two limits of the SDK remain. With two servers in one process, the one
-  that published last owns the globals: if it stops first they are its retired
-  providers, which record nothing, while the other server still runs, and the
-  spans that application code starts with `otel.Tracer` are not recorded until it
-  sets a provider of its own; the calls of each server keep their own provider. If
-  the one that published first stops first, the later one stays global and live.
-  And a `trace.Tracer` taken at package level before the first publication, which
-  the SDK binds to the first provider ever set, stays bound to the provider of that
-  server: after it has stopped it records nothing, also in a later `Run` of the same
-  or of another server in the process, since the binding is permanent.
-  The same holds for the metric instruments created at package level, such as a
-  `metric.Float64Counter` made with `otel.Meter` before the first publication: they
-  bind to the meter provider of the first server the process ever published, and
-  record nothing once that one has stopped. The providers that become global are
-  types of netgex (not the SDK's `*sdktrace.TracerProvider` and
-  `*sdkmetric.MeterProvider`): code that asserts the type of `otel.GetTracerProvider()`
-  or `otel.GetMeterProvider()` gets a netgex type, and `ForceFlush` called on either
-  is forwarded to the server's provider, until the provider is retired.
+  exists.
+
+  **The providers become the process-wide ones once, at the start of `Run`, after
+  every process is prepared and the addresses are bound, and before any process
+  runs.** A worker that takes a tracer or an instrument from the OpenTelemetry
+  globals when it starts gets this server's, not an earlier server's or the SDK's
+  default. A context that is already canceled at that point rolls the preparation
+  back and starts no process; `Run` returns the rollback's errors, nil when it was
+  clean. That holds for `slog.SetDefault` too, with the `global` logging backend,
+  which is called right after the providers, with no lock held.
+
+  **netgex installs three objects of its own into the OpenTelemetry globals, at
+  most once per process, and swaps what they delegate to.** There is one tracer
+  provider, one meter provider and one propagator, each holding the delegate that is
+  current: the providers of the server that published last. The first server of a
+  process installs them (with `otel.SetTracerProvider`, `otel.SetMeterProvider` and
+  `otel.SetTextMapPropagator`), outside every lock of netgex; every later server only
+  changes the delegate. A server that stops retires its delegate, which restores the
+  previous one that is still alive, so a start that fails after it published, or a
+  server that stops first, does not take the providers of a server that runs. With
+  no live delegate left they hand out tracers that start no span that records,
+  meters that do nothing and a propagator that injects and extracts nothing, also
+  to what was handed out before; the instruments of a meter provider that stopped
+  record nothing, as the SDK's shut down provider has no reader left. The
+  tracers and instruments a package took at package level, before or after any
+  publication, are bound to the wrapper, not to a server: they follow the delegate
+  that is current for tracers and propagation, while an instrument stays with the
+  meter provider that was current when it was created. **Stopping writes no
+  global:** OpenTelemetry has no compare-and-swap for them, so a write on the way
+  out can overwrite a provider the application installed in the meantime. What the
+  application sets after the first server published is left as it is. The default
+  logger is never touched on the way out either, as in 1.2.0. The types behind
+  `otel.GetTracerProvider()` and `otel.GetMeterProvider()` are netgex's, not the
+  SDK's `*sdktrace.TracerProvider` and `*sdkmetric.MeterProvider`; `ForceFlush`
+  called on either is forwarded to the current delegate.
+
+  **A handler of the OpenTelemetry error handler that calls `otel.Meter` can still
+  deadlock OpenTelemetry itself.** OTel v1.35 runs the handler for an invalid
+  instrument it had buffered while it holds its own delegate lock, when the first
+  provider is set; a handler that asks for a meter then waits for that lock. That is
+  inside OpenTelemetry, and netgex cannot prevent it, but it is confined there: no
+  lock of netgex is held while it happens, so another server's start and every
+  `Shutdown` go on (`docs/telemetry.md`).
+
   The logger that becomes the default with the `global` backend is the application's
   own handler with the service attributes, not netgex's guarded wrapper: slog
   redirects the `log` package into a default logger whose handler is not its own,
@@ -192,21 +187,16 @@ defaults behave differently.
   global. The error names the address as before, and `Shutdown` releases an
   address that was bound and never served. Calling the gRPC server's `Run` before
   its `PreRun` is an error (`netgex/grpc: Run before PreRun`).
-- **The gateway registers its handlers in `Run`, after the gRPC server serves, and
-  the telemetry providers, with the level of the default logger, become global once
-  that has succeeded.** The gateway waits for the gRPC server's signal that it
-  serves, given immediately before `Serve`, and registers after it, so
-  `RegisterHTTP` of a registrar may talk to the gRPC server, with a dial and a call
-  with a deadline of its own, as it could at 1.2.0, where the processes started
-  together. A registrar that fails ends the start with its error and leaves the
-  global providers and the default logger as they were; so does a start that is
-  abandoned, because the context of `Run` ended, or one in which a process has
-  failed, before that point. A line is logged before the registration starts. The
-  providers become global after the registration, so after `StartupDelay`, which
-  starts with the processes: spans started with `otel.Tracer` in that window go to
-  the SDK's default provider, which records nothing. The level of the default
-  logger (`LOG_LEVEL`) is the application's own setting and is applied first thing
-  in `Run`, as at 1.2.0; only `slog.SetDefault` waits.
+- **The gateway registers its handlers in `Run`, after the gRPC server serves.**
+  The gateway waits for the gRPC server's signal that it serves, given immediately
+  before `Serve`, and registers after it, so `RegisterHTTP` of a registrar may talk
+  to the gRPC server, with a dial and a call with a deadline of its own, as it could
+  at 1.2.0, where the processes started together. A registrar that fails ends the
+  start with its error. The telemetry providers do not wait for it: they become
+  global before any process runs, so a registrar and a worker use this server's
+  providers; one that fails gives them back (see above). A line is logged before
+  the registration starts. The level of the default logger (`LOG_LEVEL`) is the
+  application's own setting and is applied first thing in `Run`, as at 1.2.0.
 - A drain of the gateway, metrics or pprof server that ran out of time, when
   closing the connections then worked, is returned as that one error, not as a
   join of it with nil.
@@ -345,16 +335,23 @@ defaults behave differently.
 - **An error is answered as gRPC answers it, and read once per call.** See "The
   interceptor chain" above. The log handler's `panic(nil)` under `GODEBUG=panicnil=1`
   is a panic like any other for the guarded logger: no method returns a nil handler.
-  A record the guarded logger drops is counted and written nowhere: not to standard
+  A record the guarded logger drops is counted (the count is internal, read by the tests, and not exported as a metric) and written nowhere: not to standard
   error either, where a closed descriptor ends the process.
-- **A server stuck in `slog.SetDefault` does not block the others, and a start in
-  which a process has failed installs nothing.** With the `global` logging backend
-  `slog.SetDefault` is called after the lock of the process's publications is
-  released: it takes a lock of package `log`, which a log handler that writes
-  through package `log` holds for good (see `docs/telemetry.md`). A process that
-  fails sets a flag before it queues its error, and the publication looks at it with
-  the lock held, as it does at the context, so a failure that is queued while it
-  waits for the lock stops it.
+- **A server stuck in `slog.SetDefault` or in OpenTelemetry's global setters does
+  not block the others.** `slog.SetDefault` is called with no lock of netgex held:
+  it takes a lock of package `log`, which a log handler that writes through package
+  `log` holds for good (see `docs/telemetry.md`). So are the setters of the
+  OpenTelemetry globals, which run the error handler of OpenTelemetry under their
+  own lock.
+- **A panic in an interceptor passed as a server option, after the layers inside
+  it have returned, is reported as `Internal` once.** The request log line, the
+  span and the metric of that call say `Internal`, as the caller sees, not `OK`, and
+  the panic is counted once. The line is written even when the panic passes through
+  the request logging.
+- **A layer that finishes after the call was answered still reports.** An
+  interceptor passed as a server option that gives up and returns while the layers
+  inside it run on no longer loses their span and metric: they report with the error
+  they end with.
 - The spans of a server's calls go to its own trace exporter. Before, they used
   the global provider, which a second server in the same process replaces. Spans
   your code starts with `otel.Tracer` still use the global provider, which is
