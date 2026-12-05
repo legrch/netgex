@@ -154,9 +154,12 @@ defaults behave differently.
   changes the delegate, and waits, before it starts a worker, until the global it
   needs has been written by the first one (or until its context ends, when it
   gives up and starts nothing). Only the globals a server published are written:
-  a server that traces nothing never writes the tracer provider. A setter that
-  panics, because the application's error handler does, leaves the global to be
-  written again by the next server. A server that stops retires its delegate, which restores the
+  a server that traces nothing never writes the tracer provider. A write is tried
+  once: a setter that does not return (a bug, not the application's error handler,
+  see below) marks the global as failed for the rest of the process, and the servers
+  that follow run without waiting for it, with their own providers and no global. A
+  server whose context has ended claims no write and waits for none, also when what
+  it waited for ends at the moment its context does. A server that stops retires its delegate, which restores the
   previous one that is still alive, so a start that fails after it published, or a
   server that stops first, does not take the providers of a server that runs. With
   no live delegate left they hand out tracers that start no span that records,
@@ -182,8 +185,48 @@ defaults behave differently.
   SDK's `*sdktrace.TracerProvider` and `*sdkmetric.MeterProvider`; `ForceFlush`
   called on either is forwarded to the current delegate.
 
-  **An error handler of OpenTelemetry that calls `otel.Meter` can still
-  deadlock OpenTelemetry itself.** OTel v1.35 runs the handler for an invalid
+  **The error handler of the application is guarded while a global is written.**
+  OpenTelemetry hands what was taken before a provider was set (package-level
+  meters and their instruments) to the first provider, once, inside the setter, and
+  reports every instrument the provider refuses to the error handler of the
+  application there. A handler that panics ends the handover half way, and it is not
+  repeated: the rest stay disconnected for good. While a global is written netgex
+  replaces the handler with one that calls the application's on a goroutine of its
+  own, drops a panic or a `runtime.Goexit` of it, and counts it (the count is
+  internal, read by the tests), and puts the application's back afterwards, unless
+  the application has replaced it meanwhile. `otel.SetErrorHandler` can be called any
+  number of times in v1.35 and is an atomic store, so the swap is safe against the
+  reports of OpenTelemetry on other goroutines. An application that has set no handler
+  is left alone: the default one only logs.
+
+  **Observable instruments and their callbacks stay with the provider that made
+  them.** An observable instrument remembers the delegate meter that created it, and
+  `RegisterCallback` registers on that meter, not on whichever is current later. A
+  callback that mixes instruments of different delegates (or of different meters),
+  of a delegate that has no meter provider, or that was not made by this meter,
+  returns an error together with a no-op registration, never a nil one, so
+  `Unregister` is always safe to call. The tracers and meters the globals hand out
+  keep nothing per handle: every call resolves the delegate that is current, so an
+  idle handle does not keep a retired provider alive (measured in
+  `BenchmarkProcessTracerStart`: 464 ns/op with the SDK tracer, 509 ns/op through
+  the process-wide one, the same 528 B and 2 allocations).
+
+  **A stop releases before it logs.** The addresses, the providers and the
+  delegates a server holds are released before the "shutting down" line is
+  written, in the server, the gRPC, gateway, metrics and pprof servers and the
+  telemetry service, and a log call runs on a goroutine of its own, so a handler
+  that panics or ends the goroutine with `runtime.Goexit` cannot keep a port
+  bound or a delegate published. The same goes for the rollback of a failed start,
+  also when the failure is in the publication of the providers.
+
+  **Embedding.** The wrappers netgex hands to OpenTelemetry (tracer and meter
+  providers, tracers, meters) embed the no-op types of OpenTelemetry
+  (`go.opentelemetry.io/otel/trace/noop`, `.../metric/noop`), not the `embedded`
+  marker types. A method that a newer OpenTelemetry adds to one of these
+  interfaces, under the version in your `go.mod`, is then a no-op instead of a
+  build error; the methods that matter are all forwarded.
+
+  **An error handler that calls `otel.Meter` still deadlocks OpenTelemetry itself.** OTel v1.35 runs the handler for an invalid
   instrument it had buffered while it holds its own delegate lock, when the first
   provider is set; a handler that asks for a meter then waits for that lock. That is
   inside OpenTelemetry, and netgex cannot prevent it, but it is confined there: no

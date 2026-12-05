@@ -296,3 +296,16 @@ create instruments from the error handler: create them first, or count with an
 atomic. netgex confines the damage to OpenTelemetry: no lock of netgex is held, so every
 `Shutdown` goes on while one setter is stuck, and a server that waits for it gives
 up when its context ends.
+
+While a global is written, netgex replaces your error handler with one that calls
+yours on a goroutine of its own and drops a panic (or a `runtime.Goexit`) of it, then
+puts yours back, unless you replaced it meanwhile. Without that, a handler that
+panics would end the one-time handover of the buffered package-level instruments
+half way, and the rest would stay disconnected for good. Each global is written
+once: a setter that does not return marks it failed for the rest of the process,
+and the servers that follow run without it, with their own providers.
+
+Observable instruments (and `RegisterCallback`) stay with the meter provider that
+created them: register the callback on instruments of one provider. A mix of
+providers, or an instrument of a meter without a provider, makes `RegisterCallback`
+return an error with a registration that is safe to `Unregister`.
