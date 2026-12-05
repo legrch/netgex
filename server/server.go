@@ -239,10 +239,29 @@ var ErrShutdownTimeout = errors.New("shutdown did not return in time")
 // server that returns http.ErrServerClosed once it is shut down, and a gRPC
 // server whose Serve began after its Stop (grpc.ErrServerStopped) have done what
 // they were asked to, and 1.2.0 did not count that as a failure. Any other error
-// after the stop, net.ErrClosed included, is one.
+// after the stop, net.ErrClosed included, is one, and so is a joined error: it
+// carries more than the stop, and the rest must not be dropped with it.
 func endedByStop(ctx, runCtx context.Context, err error) bool {
-	return (ctx.Err() != nil || runCtx.Err() != nil) &&
-		(errors.Is(err, context.Canceled) || errors.Is(err, http.ErrServerClosed) || errors.Is(err, grpc.ErrServerStopped))
+	return (ctx.Err() != nil || runCtx.Err() != nil) && onlyAStop(err)
+}
+
+// onlyAStop reports whether err is one of the errors of a stop, possibly wrapped
+// by single-error wrapping (fmt.Errorf with one %w). The chain is followed by
+// hand: errors.Is would also look inside a joined error, and a failure joined to
+// a stop would count as the stop.
+func onlyAStop(err error) bool {
+	for err != nil {
+		switch err { //nolint:errorlint // the sentinels are compared by identity on purpose
+		case context.Canceled, http.ErrServerClosed, grpc.ErrServerStopped:
+			return true
+		}
+		wrapper, ok := err.(interface{ Unwrap() error }) //nolint:errorlint // single-unwrap chain only
+		if !ok {
+			return false // a leaf, or a joined error (Unwrap() []error)
+		}
+		err = wrapper.Unwrap()
+	}
+	return false
 }
 
 // logDropped notes an error of a stopped process that is not a failure. A bare

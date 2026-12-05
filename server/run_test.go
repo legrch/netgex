@@ -587,6 +587,50 @@ func TestEndedByStop(t *testing.T) {
 	assert.False(t, endedByStop(live, live, context.Canceled), "nothing has stopped yet")
 	assert.False(t, endedByStop(ended, ended, net.ErrClosed), "net.ErrClosed is a failure")
 	assert.False(t, endedByStop(ended, ended, errors.New("other")))
+	assert.True(t, endedByStop(ended, ended, fmt.Errorf("a: %w", fmt.Errorf("b: %w", context.Canceled))))
+}
+
+// A stop joined to a failure is a failure: the flush error must not be lost
+// because the error it travels with is an ordinary stop.
+func TestEndedByStop_JoinedFailuresAreKept(t *testing.T) {
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	flushErr := errors.New("flush failed")
+
+	for name, stop := range map[string]error{
+		"canceled":    context.Canceled,
+		"server":      http.ErrServerClosed,
+		"grpc":        grpc.ErrServerStopped,
+		"wrapped":     fmt.Errorf("x: %w", context.Canceled),
+		"joined last": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			joined := errors.Join(stop, flushErr)
+			if stop == nil {
+				joined = errors.Join(flushErr, context.Canceled)
+			}
+			assert.False(t, endedByStop(ended, ended, joined))
+			assert.False(t, endedByStop(ended, ended, fmt.Errorf("wrapping: %w", joined)))
+			assert.False(t, endedByStop(ended, ended, fmt.Errorf("both: %w, %w", stop, flushErr)))
+		})
+	}
+}
+
+// End to end: a worker that returns errors.Join(stop, flushErr) after the stop
+// reports the flush error from Run.
+func TestServer_JoinedFlushErrorAfterStopIsReturned(t *testing.T) {
+	flushErr := errors.New("flush failed")
+	for name, stop := range map[string]error{
+		"canceled": context.Canceled,
+		"closed":   http.ErrServerClosed,
+		"stopped":  grpc.ErrServerStopped,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newRunServer(t, workerEnding{func(context.Context) error { return errors.Join(stop, flushErr) }})
+
+			require.ErrorIs(t, runUntilCanceled(t, srv), flushErr)
+		})
+	}
 }
 
 // A dropped error is logged: at debug when it is the bare error of a stop, and
