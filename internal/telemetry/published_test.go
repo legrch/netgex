@@ -19,12 +19,15 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/baggage"
+	"go.opentelemetry.io/otel/metric"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
@@ -695,8 +698,8 @@ func TestService_PublishedProvidersForwardForceFlush(t *testing.T) {
 	setGlobals(t)
 	tracer, meter := &flushing{}, &flushingMeter{}
 	retireTracer, retireMeter := publishTracerProvider(tracer), publishMeterProvider(meter)
-	require.Equal(t, installed, process.install(context.Background(), kindTracer, func() {}))
-	require.Equal(t, installed, process.install(context.Background(), kindMeter, func() {}))
+	require.Equal(t, installed, process.install(context.Background(), kindTracer, func() bool { return true }))
+	require.Equal(t, installed, process.install(context.Background(), kindMeter, func() bool { return true }))
 
 	flusher, ok := otel.GetTracerProvider().(interface{ ForceFlush(context.Context) error })
 	require.True(t, ok, "the global tracer provider cannot be flushed")
@@ -858,4 +861,131 @@ func TestService_ShutdownStopsTheProvidersBeforeItLogs(t *testing.T) {
 	for _, wasStopped := range seen {
 		assert.True(t, wasStopped, "a line was written before the provider was stopped")
 	}
+}
+
+// The tracer and the meter of the process keep their scope: what a caller does to the
+// options or the attributes it passed, once it has the tracer, does not change it.
+func TestProcessProviders_HandlesKeepTheirScopeWhenTheCallerReusesItsOptions(t *testing.T) {
+	setGlobals(t)
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	defer publishTracerProvider(tp)()
+	defer publishMeterProvider(mp)()
+
+	attrs := []attribute.KeyValue{attribute.String("scope", "mine")}
+	traceOpts := []trace.TracerOption{trace.WithInstrumentationVersion("1.0.0"), trace.WithInstrumentationAttributes(attrs...)}
+	meterOpts := []metric.MeterOption{metric.WithInstrumentationVersion("1.0.0"), metric.WithInstrumentationAttributes(attrs...)}
+	tracer := process.tracer.Tracer("scoped", traceOpts...)
+	meter := process.meter.Meter("scoped", meterOpts...)
+
+	// The caller reuses everything it passed
+	traceOpts[0] = trace.WithInstrumentationVersion("2.0.0")
+	meterOpts[0] = metric.WithInstrumentationVersion("2.0.0")
+	attrs[0] = attribute.String("scope", "changed")
+
+	_, span := tracer.Start(context.Background(), "span")
+	span.End()
+	counter, err := meter.Int64Counter("calls")
+	require.NoError(t, err)
+	counter.Add(context.Background(), 1)
+
+	ended := recorder.Ended()
+	require.Len(t, ended, 1)
+	scope := ended[0].InstrumentationScope()
+	assert.Equal(t, "1.0.0", scope.Version)
+	assert.Equal(t, attribute.NewSet(attribute.String("scope", "mine")), scope.Attributes)
+
+	var collected metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &collected))
+	require.Len(t, collected.ScopeMetrics, 1)
+	assert.Equal(t, "1.0.0", collected.ScopeMetrics[0].Scope.Version)
+	assert.Equal(t, attribute.NewSet(attribute.String("scope", "mine")), collected.ScopeMetrics[0].Scope.Attributes)
+}
+
+// A tracer with instrumentation attributes is used from many goroutines at once, while
+// the caller reuses the attributes it passed: no data race.
+func TestProcessTracer_ConcurrentStartWithInstrumentationAttributes(t *testing.T) {
+	setGlobals(t)
+	tp := sdktrace.NewTracerProvider()
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+	defer publishTracerProvider(tp)()
+
+	attrs := []attribute.KeyValue{attribute.String("a", "1"), attribute.String("b", "2")}
+	tracer := process.tracer.Tracer("concurrent", trace.WithInstrumentationAttributes(attrs...))
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				_, span := tracer.Start(context.Background(), "span")
+				span.End()
+			}
+		}()
+	}
+	for i := range 200 {
+		attrs[i%2] = attribute.String("reused", "yes")
+	}
+	wg.Wait()
+}
+
+// The servers of a process make their loggers the default one at a time: two that start
+// together do not interleave in slog.SetDefault. The lock that does it is held for
+// nothing else, and never with the lock of the publications, so a server stuck there
+// blocks no publication.
+func TestService_DefaultLoggersAreSetOneAtATime(t *testing.T) {
+	setGlobals(t)
+	var inside, overlapped atomic.Int32
+	entered, release := make(chan struct{}, 2), make(chan struct{})
+	original := slogSetDefault
+	slogSetDefault = func(logger *slog.Logger) {
+		if inside.Add(1) > 1 {
+			overlapped.Add(1)
+		}
+		entered <- struct{}{}
+		<-release
+		inside.Add(-1)
+		original(logger)
+	}
+	t.Cleanup(func() { slogSetDefault = original })
+
+	newService := func() *Service {
+		cfg := config.NewConfig()
+		cfg.Telemetry.Logging.Enabled = true
+		cfg.Telemetry.Logging.Backend = backendGlobal
+		s := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), cfg, prometheus.NewRegistry())
+		require.NoError(t, s.PreRun(context.Background()))
+		t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+		return s
+	}
+	first, second := newService(), newService()
+	var wg sync.WaitGroup
+	for _, s := range []*Service{first, second} {
+		wg.Add(1)
+		go func() { defer wg.Done(); s.Publish(context.Background()) }()
+	}
+
+	<-entered
+	select {
+	case <-entered:
+		t.Error("two servers were in slog.SetDefault at once")
+	case <-time.After(300 * time.Millisecond):
+	}
+	if assert.True(t, globalsMu.TryLock(), "the lock of the publications is held while the default logger is set") {
+		globalsMu.Unlock()
+	}
+	if setDefaultMu.TryLock() {
+		setDefaultMu.Unlock()
+		t.Error("the lock of the default logger is not held by the server in slog.SetDefault")
+	}
+	other, published := quietService(), new(atomic.Bool)
+	other.afterPreRun(kindPropagator, func() func() { published.Store(true); return func() {} })
+	other.Publish(context.Background())
+	assert.True(t, published.Load(), "a publication waited for the default logger")
+	close(release)
+	wg.Wait()
+	assert.Zero(t, overlapped.Load(), "two servers were in slog.SetDefault at once")
 }

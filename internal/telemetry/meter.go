@@ -21,7 +21,8 @@ type processMeter struct {
 	metricnoop.Meter
 	provider *processMeterProvider
 	name     string
-	opts     []metric.MeterOption
+	// resolved once, when the meter is made, from the options of the caller
+	instrumentation instrumentation
 }
 
 // created says where an observable instrument was created: the delegate that was
@@ -42,15 +43,14 @@ type scopeKey struct {
 }
 
 func (m *processMeter) scope() scopeKey {
-	cfg := metric.NewMeterConfig(m.opts...)
-	attrs := cfg.InstrumentationAttributes()
-	return scopeKey{m.name, cfg.InstrumentationVersion(), cfg.SchemaURL(), attrs.Equivalent()}
+	i := m.instrumentation
+	return scopeKey{m.name, i.version, i.schemaURL, i.attributes.Equivalent()}
 }
 
 // resolve is the meter of the delegate that is current.
 func (m *processMeter) resolve() (metric.Meter, created) {
 	d := m.provider.current.Load()
-	meter := d.value.Meter(m.name, m.opts...)
+	meter := d.value.Meter(m.name, m.instrumentation.meterOptions()...)
 	return meter, created{delegate: d, meter: meter, scope: m.scope(), noop: d == m.provider.noop}
 }
 
@@ -148,10 +148,12 @@ func (m *processMeter) Int64ObservableCounter(
 ) (metric.Int64ObservableCounter, error) {
 	meter, from := m.resolve()
 	inst, err := meter.Int64ObservableCounter(name, o...)
-	if err != nil {
-		return inst, err
+	if inst == nil {
+		return nil, err
 	}
-	return &int64ObservableCounter{inst, from}, nil
+	// An instrument that comes with an error, the SDK makes one for a name it does
+	// not accept, is still wrapped: a callback of this meter accepts it
+	return &int64ObservableCounter{inst, from}, err
 }
 
 func (m *processMeter) Int64ObservableUpDownCounter(
@@ -159,10 +161,12 @@ func (m *processMeter) Int64ObservableUpDownCounter(
 ) (metric.Int64ObservableUpDownCounter, error) {
 	meter, from := m.resolve()
 	inst, err := meter.Int64ObservableUpDownCounter(name, o...)
-	if err != nil {
-		return inst, err
+	if inst == nil {
+		return nil, err
 	}
-	return &int64ObservableUpDownCounter{inst, from}, nil
+	// An instrument that comes with an error, the SDK makes one for a name it does
+	// not accept, is still wrapped: a callback of this meter accepts it
+	return &int64ObservableUpDownCounter{inst, from}, err
 }
 
 func (m *processMeter) Int64ObservableGauge(
@@ -170,10 +174,12 @@ func (m *processMeter) Int64ObservableGauge(
 ) (metric.Int64ObservableGauge, error) {
 	meter, from := m.resolve()
 	inst, err := meter.Int64ObservableGauge(name, o...)
-	if err != nil {
-		return inst, err
+	if inst == nil {
+		return nil, err
 	}
-	return &int64ObservableGauge{inst, from}, nil
+	// An instrument that comes with an error, the SDK makes one for a name it does
+	// not accept, is still wrapped: a callback of this meter accepts it
+	return &int64ObservableGauge{inst, from}, err
 }
 
 func (m *processMeter) Float64ObservableCounter(
@@ -181,10 +187,12 @@ func (m *processMeter) Float64ObservableCounter(
 ) (metric.Float64ObservableCounter, error) {
 	meter, from := m.resolve()
 	inst, err := meter.Float64ObservableCounter(name, o...)
-	if err != nil {
-		return inst, err
+	if inst == nil {
+		return nil, err
 	}
-	return &float64ObservableCounter{inst, from}, nil
+	// An instrument that comes with an error, the SDK makes one for a name it does
+	// not accept, is still wrapped: a callback of this meter accepts it
+	return &float64ObservableCounter{inst, from}, err
 }
 
 func (m *processMeter) Float64ObservableUpDownCounter(
@@ -192,10 +200,12 @@ func (m *processMeter) Float64ObservableUpDownCounter(
 ) (metric.Float64ObservableUpDownCounter, error) {
 	meter, from := m.resolve()
 	inst, err := meter.Float64ObservableUpDownCounter(name, o...)
-	if err != nil {
-		return inst, err
+	if inst == nil {
+		return nil, err
 	}
-	return &float64ObservableUpDownCounter{inst, from}, nil
+	// An instrument that comes with an error, the SDK makes one for a name it does
+	// not accept, is still wrapped: a callback of this meter accepts it
+	return &float64ObservableUpDownCounter{inst, from}, err
 }
 
 func (m *processMeter) Float64ObservableGauge(
@@ -203,10 +213,12 @@ func (m *processMeter) Float64ObservableGauge(
 ) (metric.Float64ObservableGauge, error) {
 	meter, from := m.resolve()
 	inst, err := meter.Float64ObservableGauge(name, o...)
-	if err != nil {
-		return inst, err
+	if inst == nil {
+		return nil, err
 	}
-	return &float64ObservableGauge{inst, from}, nil
+	// An instrument that comes with an error, the SDK makes one for a name it does
+	// not accept, is still wrapped: a callback of this meter accepts it
+	return &float64ObservableGauge{inst, from}, err
 }
 
 // Errors of RegisterCallback. The registration returned with them does nothing, and

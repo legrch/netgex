@@ -350,11 +350,9 @@ func (s *Server) Shutdown(_ context.Context) error {
 	safelog.Call(func() { s.logger.Info("shutting down gRPC server") })
 
 	// Wait for shutdown or timeout
-	select {
-	case <-stopped:
+	if completedBefore(stopped, drain.C) {
 		safelog.Call(func() { s.logger.Info("gRPC server stopped gracefully") })
 		return nil
-	case <-drain.C:
 	}
 
 	s.refuse()
@@ -374,9 +372,34 @@ func (s *Server) Shutdown(_ context.Context) error {
 		// The graceful stop finished after all, which waits for handlers too
 		return nil
 	case <-grace.C:
+		if isClosed(forced) || isClosed(stopped) {
+			return nil // it finished as the time ran out
+		}
 		safelog.Call(func() { s.logger.Error("the gRPC server has not finished stopping, not waiting for it") })
 		return fmt.Errorf("%w: stop still in progress after %s; a handler may still be running",
 			ErrForcedStopIncomplete, forceStopGrace)
+	}
+}
+
+// completedBefore waits for done or for timeout, and reports whether done is closed:
+// a stop that has completed is not a timeout when both are ready at once, which a
+// select alone would pick between at random.
+func completedBefore(done <-chan struct{}, timeout <-chan time.Time) bool {
+	select {
+	case <-done:
+		return true
+	case <-timeout:
+		return isClosed(done)
+	}
+}
+
+// isClosed reports whether done is closed, without waiting.
+func isClosed(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
 	}
 }
 

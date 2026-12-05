@@ -2,10 +2,12 @@ package telemetry
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
@@ -39,6 +41,26 @@ import (
 // one, the meter provider of the other); a worker takes what is current when it asks.
 // No setter of a global runs while it, or any other lock of netgex, is held.
 var globalsMu sync.Mutex
+
+// setDefaultMu serializes the calls of slog.SetDefault of the servers of a process, so
+// that the default logger and the output of package log, which it rewires, are those
+// of one server, not of two that interleaved. It is held for nothing else, never
+// together with globalsMu or any other lock of netgex, and never while anything but
+// slog.SetDefault runs. That call waits for the lock of package log, which a log
+// handler that writes through package log may hold for good (see docs/telemetry.md):
+// a server stuck there blocks only the servers that set the default logger after it,
+// never a publication of the providers.
+var setDefaultMu sync.Mutex
+
+// slogSetDefault is slog.SetDefault; the tests replace it.
+var slogSetDefault = slog.SetDefault
+
+// setDefaultLogger makes logger the default one, one server at a time.
+func setDefaultLogger(logger *slog.Logger) {
+	setDefaultMu.Lock()
+	defer setDefaultMu.Unlock()
+	slogSetDefault(logger)
+}
 
 // process is what this process publishes. It is a variable for the tests, which
 // start from a process that has published nothing.
@@ -134,15 +156,18 @@ const (
 // over when it binds, the instruments taken before any provider was set, is created
 // with the delegate that is current then, which must be the one that writes. Any other
 // caller waits until the write is done, and publishes after it: one whose ctx ends
-// while it waits was never current, so it takes nothing that was buffered. A caller
-// whose ctx has ended does not claim the write, and does not wait for it. One that
-// claims it and finds its ctx has ended by the time it would write gives the claim
-// back instead, with nothing published and nothing written: the buffered instruments
-// would be bound to a provider that is about to stop, for good. The waiters then try
-// again, and the next server claims it. The write is tried once. A set that does not
-// return leaves the object marked as failed: the servers that follow find it done,
-// publish nothing for it, and run with their own providers only.
-func (s *slot[T]) ensureInstalled(ctx context.Context, publish, set func()) installResult {
+// while it waits was never current, so it takes nothing that was buffered. publish
+// reports whether it published: it looks at the context of the server again, with
+// the lock of the publications held, and publishes nothing for one that has ended.
+// A caller whose ctx has ended does not claim the write, and does not wait for it.
+// One that claims it and finds its ctx has ended, before it publishes or when publish
+// finds so, gives the claim back instead, with nothing published and nothing written:
+// the buffered instruments would be bound to a provider that is about to stop, for
+// good. The waiters then try again, and the next server claims it. The write is tried
+// once. A set that does not return leaves the object marked as failed: the servers
+// that follow find it done, publish nothing for it, and run with their own providers
+// only.
+func (s *slot[T]) ensureInstalled(ctx context.Context, publish func() bool, set func()) installResult {
 	for {
 		if ctx.Err() != nil {
 			return installAbandoned
@@ -150,13 +175,10 @@ func (s *slot[T]) ensureInstalled(ctx context.Context, publish, set func()) inst
 		inst := s.install.Load()
 		if inst.claimed.CompareAndSwap(false, true) {
 			if ctx.Err() != nil {
-				s.install.Store(newInstallation()) // before the waiters wake
-				inst.given.Store(true)
-				close(inst.done)
+				s.giveBack(inst)
 				return installAbandoned
 			}
-			s.write(inst, publish, set)
-			return installed
+			return s.write(inst, publish, set)
 		}
 		select {
 		case <-inst.done:
@@ -172,24 +194,44 @@ func (s *slot[T]) ensureInstalled(ctx context.Context, publish, set func()) inst
 		if inst.failed.Load() {
 			return installFailed
 		}
-		publish()
+		if !publish() {
+			return installAbandoned
+		}
 		return installed
 	}
 }
 
+// giveBack gives the claim of inst back: nothing was written, and the next caller
+// finds a new installation, which is put in place before the waiters wake.
+func (s *slot[T]) giveBack(inst *installation) {
+	s.install.Store(newInstallation())
+	inst.given.Store(true)
+	close(inst.done)
+}
+
 // write publishes and writes, under the close of done: whatever happens in either, a
-// waiter is let go, and finds the write failed if it did not return.
-func (*slot[T]) write(inst *installation, publish, set func()) {
-	returned := false
+// waiter is let go, and finds the write failed if it did not return. A server that
+// publishes nothing writes nothing, and gives the claim back.
+func (s *slot[T]) write(inst *installation, publish func() bool, set func()) installResult {
+	returned, gaveBack := false, false
 	defer func() {
-		if !returned {
+		switch {
+		case gaveBack:
+		case !returned:
 			inst.failed.Store(true)
+			close(inst.done)
+		default:
+			close(inst.done)
 		}
-		close(inst.done)
 	}()
-	publish()
+	if !publish() {
+		gaveBack = true
+		s.giveBack(inst)
+		return installAbandoned
+	}
 	set()
 	returned = true
+	return installed
 }
 
 // processGlobals is the three process-wide objects.
@@ -231,7 +273,7 @@ const (
 // waits until it is written, or ctx ends. OpenTelemetry may be stuck in its own
 // handler for an error of the application, and that stays between it and the servers
 // that wait for it: no lock of netgex is held meanwhile.
-func (g *processGlobals) install(ctx context.Context, k kind, publish func()) installResult {
+func (g *processGlobals) install(ctx context.Context, k kind, publish func() bool) installResult {
 	switch k {
 	case kindTracer:
 		return g.tracer.ensureInstalled(ctx, publish, func() { setTracerProvider(g.tracer) })
@@ -256,7 +298,57 @@ type processTracerProvider struct {
 // span starts, and nothing while none is. It is always the one that follows, also
 // while no server is running: a tracer kept from then records once one starts.
 func (p *processTracerProvider) Tracer(name string, opts ...trace.TracerOption) trace.Tracer {
-	return &processTracer{provider: p, name: name, opts: opts}
+	return &processTracer{provider: p, name: name, scope: traceInstrumentation(opts)}
+}
+
+// instrumentation is the scope a caller asked for, applied once when the tracer or
+// the meter is made: nothing of the caller's slices, the options or the attributes
+// they hold, is read again, so that they may be reused or changed once it is handed
+// out. The attributes are an immutable set. The options for the SDK are made from it
+// on every call, with a copy of the attributes each time: the SDK sorts the slice it
+// is given in place, and one slice shared by the calls of many goroutines would be a
+// data race.
+type instrumentation struct {
+	version, schemaURL string
+	attributes         attribute.Set
+}
+
+func traceInstrumentation(opts []trace.TracerOption) instrumentation {
+	cfg := trace.NewTracerConfig(opts...)
+	return instrumentation{cfg.InstrumentationVersion(), cfg.SchemaURL(), cfg.InstrumentationAttributes()}
+}
+
+func meterInstrumentation(opts []metric.MeterOption) instrumentation {
+	cfg := metric.NewMeterConfig(opts...)
+	return instrumentation{cfg.InstrumentationVersion(), cfg.SchemaURL(), cfg.InstrumentationAttributes()}
+}
+
+func (i instrumentation) tracerOptions() []trace.TracerOption {
+	opts := make([]trace.TracerOption, 0, 3)
+	if i.version != "" {
+		opts = append(opts, trace.WithInstrumentationVersion(i.version))
+	}
+	if i.schemaURL != "" {
+		opts = append(opts, trace.WithSchemaURL(i.schemaURL))
+	}
+	if i.attributes.Len() > 0 {
+		opts = append(opts, trace.WithInstrumentationAttributes(i.attributes.ToSlice()...))
+	}
+	return opts
+}
+
+func (i instrumentation) meterOptions() []metric.MeterOption {
+	opts := make([]metric.MeterOption, 0, 3)
+	if i.version != "" {
+		opts = append(opts, metric.WithInstrumentationVersion(i.version))
+	}
+	if i.schemaURL != "" {
+		opts = append(opts, metric.WithSchemaURL(i.schemaURL))
+	}
+	if i.attributes.Len() > 0 {
+		opts = append(opts, metric.WithInstrumentationAttributes(i.attributes.ToSlice()...))
+	}
+	return opts
 }
 
 // ForceFlush flushes the provider that is current: what the SDK's providers offer,
@@ -278,12 +370,12 @@ type processTracer struct {
 	tracenoop.Tracer
 	provider *processTracerProvider
 	name     string
-	opts     []trace.TracerOption
+	scope    instrumentation // resolved once, when the tracer is made
 }
 
 // Start starts a span with the tracer of the current delegate.
 func (t *processTracer) Start(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
-	return t.provider.current.Load().value.Tracer(t.name, t.opts...).Start(ctx, name, opts...)
+	return t.provider.current.Load().value.Tracer(t.name, t.scope.tracerOptions()...).Start(ctx, name, opts...)
 }
 
 // publishTracerProvider makes tp what the process-wide tracer provider delegates to,
@@ -310,7 +402,7 @@ type processMeterProvider struct {
 // meter creates instruments that do nothing, and creates working ones again once a
 // server runs, also when it was kept from before.
 func (p *processMeterProvider) Meter(name string, opts ...metric.MeterOption) metric.Meter {
-	return &processMeter{provider: p, name: name, opts: opts}
+	return &processMeter{provider: p, name: name, instrumentation: meterInstrumentation(opts)}
 }
 
 // ForceFlush flushes the provider that is current.

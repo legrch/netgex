@@ -213,7 +213,8 @@ func TestSlot_NoNewWorkAfterCancellation(t *testing.T) {
 		s := newSlot[trace.TracerProvider](tracenoop.NewTracerProvider())
 		var called atomic.Bool
 		var published atomic.Bool
-		assert.Equal(t, installAbandoned, s.ensureInstalled(canceled, func() { published.Store(true) }, func() { called.Store(true) }))
+		got := s.ensureInstalled(canceled, func() bool { published.Store(true); return true }, func() { called.Store(true) })
+		assert.Equal(t, installAbandoned, got)
 		assert.False(t, called.Load(), "a setter was called for a server that has gone")
 		assert.False(t, published.Load(), "a delegate was published for a server that has gone")
 		assert.False(t, s.install.Load().claimed.Load(), "an installation was claimed for a server that has gone")
@@ -229,7 +230,9 @@ func TestSlot_NoNewWorkAfterCancellation(t *testing.T) {
 		ctx := &silentlyEnding{}
 		result := make(chan installResult, 1)
 		var published atomic.Bool
-		go func() { result <- s.ensureInstalled(ctx, func() { published.Store(true) }, func() {}) }()
+		go func() {
+			result <- s.ensureInstalled(ctx, func() bool { published.Store(true); return true }, func() {})
+		}()
 		time.Sleep(50 * time.Millisecond) // it waits
 		ctx.end()
 		close(inst.done)
@@ -274,7 +277,7 @@ func TestSlot_ClaimerThatIsCanceledGivesTheInstallationBack(t *testing.T) {
 		s := newSlot[trace.TracerProvider](tracenoop.NewTracerProvider())
 		var published, written atomic.Bool
 
-		got := s.ensureInstalled(&endingAfterClaim{}, func() { published.Store(true) }, func() { written.Store(true) })
+		got := s.ensureInstalled(&endingAfterClaim{}, func() bool { published.Store(true); return true }, func() { written.Store(true) })
 
 		assert.Equal(t, installAbandoned, got)
 		assert.False(t, published.Load(), "a delegate was published for a server that had gone")
@@ -282,7 +285,7 @@ func TestSlot_ClaimerThatIsCanceledGivesTheInstallationBack(t *testing.T) {
 		assert.False(t, s.install.Load().claimed.Load(), "the installation stayed claimed")
 
 		var nextPublished, nextWritten atomic.Bool
-		got = s.ensureInstalled(context.Background(), func() { nextPublished.Store(true) }, func() { nextWritten.Store(true) })
+		got = s.ensureInstalled(context.Background(), func() bool { nextPublished.Store(true); return true }, func() { nextWritten.Store(true) })
 		assert.Equal(t, installed, got)
 		assert.True(t, nextPublished.Load() && nextWritten.Load(), "the next server did not install")
 	})
@@ -293,7 +296,7 @@ func TestSlot_ClaimerThatIsCanceledGivesTheInstallationBack(t *testing.T) {
 		claimerResult := make(chan installResult, 1)
 		var claimerPublished atomic.Bool
 		go func() {
-			claimerResult <- s.ensureInstalled(claimer, func() { claimerPublished.Store(true) }, func() {})
+			claimerResult <- s.ensureInstalled(claimer, func() bool { claimerPublished.Store(true); return true }, func() {})
 		}()
 		require.Eventually(t, func() bool { return s.install.Load().claimed.Load() }, 5*time.Second, time.Millisecond)
 
@@ -301,7 +304,7 @@ func TestSlot_ClaimerThatIsCanceledGivesTheInstallationBack(t *testing.T) {
 		waiterResult := make(chan installResult, 1)
 		go func() {
 			waiterResult <- s.ensureInstalled(context.Background(),
-				func() { waiterPublished.Store(true) }, func() { waiterWrote.Store(true) })
+				func() bool { waiterPublished.Store(true); return true }, func() { waiterWrote.Store(true) })
 		}()
 		time.Sleep(100 * time.Millisecond) // it waits for the claimer
 		close(claimer.gate)
@@ -795,5 +798,83 @@ func receive[T any](t *testing.T, ch <-chan T) T {
 	case <-time.After(5 * time.Second):
 		t.Fatal("nothing arrived")
 		panic("unreachable")
+	}
+}
+
+// A server that is canceled after it claimed the installation, while it waits for the
+// lock of the publications, publishes nothing, and so writes nothing: the claim is
+// given back and the next server installs. A write that followed its publication
+// regardless would bind what OpenTelemetry hands over to a provider about to stop.
+func TestService_CanceledWhileWaitingForThePublicationLockWritesNothing(t *testing.T) {
+	setGlobals(t)
+	var written atomic.Int32
+	original := setTracerProvider
+	setTracerProvider = func(tp trace.TracerProvider) { written.Add(1); original(tp) }
+	t.Cleanup(func() { setTracerProvider = original })
+
+	canceled := publisher(tracenoop.NewTracerProvider(), sdkmetric.NewMeterProvider())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	globalsMu.Lock() // the claimer is held where it would publish
+	held := true
+	defer func() {
+		if held {
+			globalsMu.Unlock()
+		}
+	}()
+	done := make(chan struct{})
+	go func() { defer close(done); canceled.Publish(ctx) }()
+	require.Eventually(t, func() bool { return process.tracer.install.Load().claimed.Load() },
+		5*time.Second, time.Millisecond, "the server did not claim the installation")
+	time.Sleep(50 * time.Millisecond) // it is at the lock
+	cancel()
+	globalsMu.Unlock()
+	held = false
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Publish did not return")
+	}
+
+	assert.Zero(t, written.Load(), "a global was written for a server that had gone")
+	assert.False(t, process.tracer.install.Load().claimed.Load(), "the installation stayed claimed")
+	require.NoError(t, canceled.Shutdown(context.Background()))
+
+	next := publisher(tracenoop.NewTracerProvider(), sdkmetric.NewMeterProvider())
+	next.Publish(context.Background())
+	assert.EqualValues(t, 1, written.Load(), "the next server did not install the tracer provider")
+	assert.Same(t, process.tracer, otel.GetTracerProvider())
+	require.NoError(t, next.Shutdown(context.Background()))
+}
+
+// An observable instrument the SDK returns with an error, as it does for a name it does
+// not accept, is a working one: it is wrapped like any other, and a callback of the
+// meter that made it is registered.
+func TestProcessMeter_ObservableThatComesWithAnErrorStillRegistersACallback(t *testing.T) {
+	setGlobals(t)
+	s := publisher(tracenoop.NewTracerProvider(), sdkmetric.NewMeterProvider())
+	s.Publish(context.Background())
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+	meter := process.meter.Meter("invalid_names")
+
+	i64c, err1 := meter.Int64ObservableCounter("_")
+	i64u, err2 := meter.Int64ObservableUpDownCounter("_")
+	i64g, err3 := meter.Int64ObservableGauge("_")
+	f64c, err4 := meter.Float64ObservableCounter("_")
+	f64u, err5 := meter.Float64ObservableUpDownCounter("_")
+	f64g, err6 := meter.Float64ObservableGauge("_")
+	for _, err := range []error{err1, err2, err3, err4, err5, err6} {
+		require.Error(t, err, "the SDK accepted a name it should not; this test needs one it rejects")
+	}
+	callback := func(context.Context, metric.Observer) error { return nil }
+	for name, instrument := range map[string]metric.Observable{
+		"int64 counter": i64c, "int64 up-down counter": i64u, "int64 gauge": i64g,
+		"float64 counter": f64c, "float64 up-down counter": f64u, "float64 gauge": f64g,
+	} {
+		require.NotNil(t, instrument, name)
+		reg, err := meter.RegisterCallback(callback, instrument)
+		require.NoError(t, err, "%s: the callback of the meter that made the instrument was refused", name)
+		require.NoError(t, reg.Unregister(), name)
 	}
 }

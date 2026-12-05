@@ -169,7 +169,7 @@ func (s *Service) Publish(ctx context.Context) {
 		if !s.has(k) {
 			continue
 		}
-		if process.install(ctx, k, func() { s.publishKind(k, abandoned) }) == installAbandoned {
+		if process.install(ctx, k, func() bool { return s.publishKind(k, abandoned) }) == installAbandoned {
 			s.unpublish()
 			return
 		}
@@ -179,7 +179,7 @@ func (s *Service) Publish(ctx context.Context) {
 		return
 	}
 	if s.defaultLogger != nil {
-		slog.SetDefault(s.defaultLogger)
+		setDefaultLogger(s.defaultLogger)
 		s.logger.Info("setting logger as global default")
 	}
 }
@@ -198,8 +198,8 @@ func (s *Service) has(k kind) bool {
 
 // publishKind publishes the changes of kind k while it holds the locks, unless ctx
 // has ended: it is checked again here, with the lock held, as it may have been
-// waited for.
-func (s *Service) publishKind(k kind, abandoned func() bool) {
+// waited for. It reports whether it published, that is, reached the change.
+func (s *Service) publishKind(k kind, abandoned func() bool) (published bool) {
 	globalsMu.Lock()
 	defer globalsMu.Unlock()
 	s.mu.Lock()
@@ -212,9 +212,11 @@ func (s *Service) publishKind(k kind, abandoned func() bool) {
 			rest = append(rest, c)
 		case !abandoned():
 			s.retire = append(s.retire, c.set())
+			published = true
 		}
 	}
 	s.publish = rest
+	return published
 }
 
 // unpublish retires what Publish made, newest first: the providers it set hand out

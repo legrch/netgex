@@ -327,3 +327,25 @@ func TestServer_ServingIsClosedOnceTheServerRuns(t *testing.T) {
 	_, err = grpc_health_v1.NewHealthClient(conn).Check(ctx, &grpc_health_v1.HealthCheckRequest{})
 	require.NoError(t, err)
 }
+
+// A stop that has completed is not a timeout, also when the timer has fired by the time
+// it is looked at: both are ready, and the stop wins, every time.
+func TestCompletedBefore_PrefersTheCompletedStop(t *testing.T) {
+	done := make(chan struct{})
+	close(done)
+	fired := make(chan time.Time, 1)
+	for range 200 {
+		fired <- time.Now() // the timer has fired too
+		assert.True(t, completedBefore(done, fired))
+		select {
+		case <-fired:
+		default:
+		}
+	}
+
+	running := make(chan struct{})
+	fired <- time.Now()
+	assert.False(t, completedBefore(running, fired), "a stop that has not completed was reported as one")
+	assert.True(t, isClosed(done))
+	assert.False(t, isClosed(running))
+}
