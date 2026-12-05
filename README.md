@@ -305,11 +305,13 @@ after the gRPC server has signaled that it serves (immediately before `Serve`), 
 a registrar may call it: with a dial and a readiness check or a call with a
 deadline, for one. If a registrar fails, `Run` returns its error, and the
 OpenTelemetry providers and the default logger, which become process-wide only
-after the registration, are left as they were. They are put back when the server
-stops, before its providers do. `LOG_LEVEL` is applied to the default logger at
-the start of `Run`.
+after the registration, are left as they were. When the server stops, before its
+providers do, the tracer provider, meter provider and propagator it published
+become ones that do nothing, wherever they are still the ones it set; what
+the application set itself is left alone. The default logger is never touched on
+the way out. `LOG_LEVEL` is applied to the default logger at the start of `Run`.
 
-Three limits of this chain are accepted, and not bugs:
+Four limits of this chain are accepted, and not bugs:
 
 - Interceptors you pass as `grpc.ChainUnaryInterceptor` or
   `grpc.ChainStreamInterceptor` through `WithGRPCServerOptions` run before
@@ -318,6 +320,11 @@ Three limits of this chain are accepted, and not bugs:
   interceptor that extracts the trace context from the request: to take effect
   before the server span starts, it has to be passed as a server option, or the
   span becomes a root span.
+- A single `grpc.UnaryInterceptor` or `grpc.StreamInterceptor` passed as a server
+  option stands outside the whole chain, the recovery included: a panic in it is
+  not recovered. It sees the error of a call as the recovery returns it, with the
+  status the caller gets, wrapping the original, so `errors.Is` and `errors.As`
+  still find your errors in it.
 - The refusal of calls during a forced stop is a tap handler, and gRPC arms the
   deadline timer of a call before the tap handler runs. The timer of a refused
   call stays armed until the deadline the client set. This is how grpc-go works

@@ -504,3 +504,58 @@ func TestServer_ApplicationInterceptorsSeeTheErrorTheHandlerReturned(t *testing.
 	assert.Equal(t, "mapped", status.Convert(err).Message())
 	require.NoError(t, r.stop(t))
 }
+
+// The interceptors that stand outside the chain, the single grpc.UnaryInterceptor
+// and grpc.StreamInterceptor server options, and the stats handlers, still find
+// the errors of the application in what a call returns: gRPC takes the status of
+// it by type, from the error the outer recovery returns, which also wraps the
+// original.
+func TestServer_SingleServerOptionInterceptorsSeeTheErrorTheHandlerReturned(t *testing.T) {
+	errNoSuchThing := errors.New("no such thing")
+	mapping := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		resp, err := next(ctx, req)
+		if errors.Is(err, errNoSuchThing) {
+			return nil, status.Error(codes.NotFound, "mapped")
+		}
+		return resp, err
+	}
+	mappingStream := func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, next grpc.StreamHandler) error {
+		err := next(srv, ss)
+		if errors.Is(err, errNoSuchThing) {
+			return status.Error(codes.NotFound, "mapped")
+		}
+		return err
+	}
+	r := start(t, WithServices(calls{func() error { return fmt.Errorf("lookup: %w", errNoSuchThing) }}),
+		WithGRPCServerOptions(grpc.UnaryInterceptor(mapping), grpc.StreamInterceptor(mappingStream)))
+	conn := dial(t, r.grpcAddress)
+
+	for name, call := range map[string]func(*testing.T, *grpc.ClientConn) error{"unary": callUnary, "stream": callStream} {
+		err := call(t, conn)
+		assert.Equal(t, codes.NotFound, status.Code(err), name)
+		assert.Equal(t, "mapped", status.Convert(err).Message(), name)
+	}
+	require.NoError(t, r.stop(t))
+}
+
+// An error whose status is the one the caller gets, wrapped around the original:
+// what the application's interceptors outside the chain read is both.
+func TestServer_AnsweredErrorCarriesTheStatusAndTheOriginal(t *testing.T) {
+	original := fmt.Errorf("lookup: %w", context.Canceled)
+	seen := make(chan error, 1)
+	outside := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		resp, err := next(ctx, req)
+		seen <- err
+		return resp, err
+	}
+	r := start(t, WithServices(calls{func() error { return original }}), WithGRPCServerOptions(grpc.UnaryInterceptor(outside)))
+
+	err := callUnary(t, dial(t, r.grpcAddress))
+	got := receive(t, seen)
+
+	assert.Equal(t, codes.Canceled, status.Code(err))
+	assert.Equal(t, codes.Canceled, status.Code(got), "the status of the answered error")
+	require.ErrorIs(t, got, original, "the original is behind it")
+	assert.Equal(t, status.Convert(err).Err().Error(), got.Error(), "the text is that of the status")
+	require.NoError(t, r.stop(t))
+}

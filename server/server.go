@@ -159,8 +159,8 @@ func (s *Server) Run(ctx context.Context) error {
 
 	// Run PreRun for all processes. When one fails, those prepared before it are
 	// stopped again: preparing may have started providers, listeners or workers.
-	for i, p := range processes {
-		if err := p.PreRun(ctx); err != nil {
+	for i := range processes {
+		if err := s.preRun(ctx, processes, i); err != nil {
 			s.logger.Error("pre-run error", "error", err)
 			errs := append([]error{fmt.Errorf("pre-run error: %w", err)}, s.shutdown(ctx, processes[:i])...)
 			return joinErrors(errs)
@@ -176,6 +176,12 @@ func (s *Server) Run(ctx context.Context) error {
 	runCtx, cancelRun := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelRun()
 
+	// stopping is set when this server begins to stop, before the processes are
+	// told to. A process that ends with the error of a stop has not failed once
+	// it is set, and not before: a context.Canceled that comes while the server is
+	// running is the process's own.
+	var stopping atomic.Bool
+
 	// Start all processes
 	var running sync.WaitGroup
 	finished := make([]atomic.Bool, len(processes))
@@ -189,7 +195,7 @@ func (s *Server) Run(ctx context.Context) error {
 			defer finished[index].Store(true)
 			s.logger.Info("starting process", "index", index)
 			if err := process.Run(runCtx); err != nil {
-				if endedByStop(ctx, runCtx, err) {
+				if endedByStop(stopping.Load(), err) {
 					s.logDropped(index, err)
 					return
 				}
@@ -205,6 +211,7 @@ func (s *Server) Run(ctx context.Context) error {
 	s.displaySplash()
 
 	errs := s.waitForStop(ctx, errCh, built.registered, built.publish)
+	stopping.Store(true)
 
 	// Report NOT_SERVING before anything drains, so that no new work is sent
 	// here in the meantime
@@ -222,6 +229,21 @@ func (s *Server) Run(ctx context.Context) error {
 
 	s.logger.Info("application stopped")
 	return joinErrors(errs)
+}
+
+// preRun prepares processes[i]. A panic in it, in the RegisterGRPC of a service
+// for one, is not what ends a start without a trace: the processes prepared before
+// it have bound their addresses, and are stopped again, which releases them, as for
+// an error, before the panic goes on.
+func (s *Server) preRun(ctx context.Context, processes []Process, i int) error {
+	defer func() {
+		if p := recover(); p != nil {
+			s.logger.Error("panic in pre-run", "process", i, "panic", fmt.Sprint(p))
+			s.shutdown(ctx, processes[:i])
+			panic(p)
+		}
+	}()
+	return processes[i].PreRun(ctx)
 }
 
 // waitForStop waits for the context to end or for a process to fail, and returns
@@ -263,15 +285,17 @@ var ErrProcessStillRunning = errors.New("process still running after it was stop
 var ErrShutdownTimeout = errors.New("shutdown did not return in time")
 
 // endedByStop reports whether a Run that returned err did so because the server
-// stopped it, which is so once the context of the caller or that of the processes
-// has ended. A worker that returns ctx.Err() when its context ends, an HTTP
-// server that returns http.ErrServerClosed once it is shut down, and a gRPC
-// server whose Serve began after its Stop (grpc.ErrServerStopped) have done what
-// they were asked to, and 1.2.0 did not count that as a failure. Any other error
-// after the stop, net.ErrClosed included, is one, and so is a joined error: it
-// carries more than the stop, and the rest must not be dropped with it.
-func endedByStop(ctx, runCtx context.Context, err error) bool {
-	return (ctx.Err() != nil || runCtx.Err() != nil) && onlyAStop(err)
+// stopped it, which is so once the server has begun to stop, whether its caller
+// asked for that or a process failed: stopping says so, and is set before the
+// processes are told to stop. A worker that returns ctx.Err() when its context ends,
+// an HTTP server that returns http.ErrServerClosed once it is shut down, and a
+// gRPC server whose Serve began after its Stop (grpc.ErrServerStopped) have done
+// what they were asked to, and 1.2.0 did not count that as a failure. Any other
+// error after the stop, net.ErrClosed included, is one, and so is a joined error:
+// it carries more than the stop, and the rest must not be dropped with it. The
+// same errors before the stop are failures.
+func endedByStop(stopping bool, err error) bool {
+	return stopping && onlyAStop(err)
 }
 
 // maxStopChain bounds the walk of onlyAStop: a chain of wrappers that long, or
@@ -287,10 +311,12 @@ const maxStopChain = 64
 // A chain is a stop when every node is either a wrapper of one error or one of
 // the errors of a stop, and the last node is one of those. A joined error, that is
 // a node with Unwrap() []error, a leaf that is none of them, a chain that ends in
-// an error of its own, and one that is too long or leads back to itself are not.
-// Unwrap and GRPCStatus are code of the application, and they run under one
-// recover: a panic in any of them makes the answer false, wherever in the chain
-// it is, and whatever the nodes before it said.
+// an error of its own, a node that carries a gRPC status other than Canceled,
+// wherever it stands (a DataLoss wrapper of a cancellation is a failure), and a
+// chain that is too long or leads back to itself are not. Unwrap and GRPCStatus
+// are code of the application, and they run under one recover: a panic in any of
+// them makes the answer false, wherever in the chain it is, and whatever the nodes
+// before it said.
 func onlyAStop(err error) (stop bool) {
 	defer func() {
 		if recover() != nil {
@@ -305,7 +331,11 @@ func onlyAStop(err error) (stop bool) {
 		if _, joined := err.(interface{ Unwrap() []error }); joined {
 			return false // it carries more than a stop
 		}
-		last = isStop(err)
+		var explicit bool
+		last, explicit = isStop(err)
+		if explicit && !last {
+			return false // it says it is something other than a cancellation
+		}
 		wrapper, ok := err.(interface{ Unwrap() error })
 		if !ok {
 			return last // a leaf
@@ -318,19 +348,72 @@ func onlyAStop(err error) (stop bool) {
 // isStop reports whether err itself, not what it wraps, is an error of a stop:
 // context.Canceled, http.ErrServerClosed and grpc.ErrServerStopped, or a status
 // error with codes.Canceled, which is what a gRPC client call, or a handler that
-// passes on the error of one, returns when its context ends. GRPCStatus is code of
-// the application, and its panic is that of the caller to recover.
-func isStop(err error) bool {
+// passes on the error of one, returns when its context ends. It also reports
+// whether err carries a status of its own, whatever its code. GRPCStatus is code
+// of the application, and its panic is that of the caller to recover.
+func isStop(err error) (stop, explicit bool) {
 	switch err { //nolint:errorlint // the sentinels are compared by identity on purpose
 	case context.Canceled, http.ErrServerClosed, grpc.ErrServerStopped:
-		return true
+		return true, false
 	}
 	withStatus, ok := err.(interface{ GRPCStatus() *status.Status })
 	if !ok {
-		return false
+		return false, false
 	}
 	st := withStatus.GRPCStatus()
-	return st != nil && st.Code() == codes.Canceled
+	return st != nil && st.Code() == codes.Canceled, true
+}
+
+// maxChainNodes bounds what chainHas looks at.
+const maxChainNodes = 256
+
+// chainHas reports whether target is err or anything err wraps, joined errors
+// included, as errors.Is does, but on the terms of the server: the walk looks at
+// no more than maxChainNodes errors, so a chain that wraps itself ends, and it
+// runs under a recover, so an Unwrap that panics ends it as well, with the answer
+// false. The errors of a process, those it returns from Run and from Shutdown, are
+// code of the application, and errors.Is would loop on the first and panic on the
+// second. The Is and As methods of the application's errors are not asked.
+func chainHas(err, target error) (found bool) {
+	defer func() {
+		if recover() != nil {
+			found = false
+		}
+	}()
+	budget := maxChainNodes
+	var walk func(error) bool
+	walk = func(e error) bool {
+		if e == nil || budget == 0 {
+			return false
+		}
+		budget--
+		if same(e, target) {
+			return true
+		}
+		switch wrapper := e.(type) {
+		case interface{ Unwrap() error }:
+			return walk(wrapper.Unwrap())
+		case interface{ Unwrap() []error }:
+			for _, inner := range wrapper.Unwrap() {
+				if walk(inner) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(err)
+}
+
+// same reports whether two errors are the same one; errors of a type that cannot
+// be compared are never the same.
+func same(a, b error) (equal bool) {
+	defer func() {
+		if recover() != nil {
+			equal = false
+		}
+	}()
+	return a == b //nolint:errorlint // identity is what is asked
 }
 
 // logDropped notes an error of a stopped process that is not a failure. A bare
@@ -354,7 +437,7 @@ const forcedStopRunWait = time.Second
 // a stop that did not complete.
 func (s *Server) runWait(shutdownErrs []error) time.Duration {
 	for _, err := range shutdownErrs {
-		if errors.Is(err, ErrForcedStopIncomplete) {
+		if chainHas(err, ErrForcedStopIncomplete) {
 			return min(forcedStopRunWait, s.cfg.CloseTimeout)
 		}
 	}

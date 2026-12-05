@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -18,7 +20,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/trace"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -335,9 +339,10 @@ func (f failingAfterPublish) Run(ctx context.Context) error {
 }
 
 // A server that fails the moment its providers have been published does not
-// leave the process with providers that have been stopped, nor with its logger:
-// once Run returns, the process-wide state is what it was.
-func TestServer_ProcessFailingAfterThePublicationGivesTheGlobalsBack(t *testing.T) {
+// leave the process with providers that have been stopped: they are retired
+// before they stop, and what is global once Run returns does nothing. The
+// default logger is the configured one to the end, as it always was.
+func TestServer_ProcessFailingAfterThePublicationRetiresTheGlobals(t *testing.T) {
 	previous, previousLogger := otel.GetTracerProvider(), slog.Default()
 	t.Cleanup(func() {
 		otel.SetTracerProvider(previous)
@@ -348,6 +353,7 @@ func TestServer_ProcessFailingAfterThePublicationGivesTheGlobalsBack(t *testing.
 	t.Cleanup(endpoint.Close)
 
 	failure := errors.New("worker failed")
+	var publishedLogger atomic.Pointer[slog.Logger]
 	srv := NewServer(
 		WithLogger(quietLogger()),
 		WithGRPCAddress(freeAddress(t)),
@@ -357,8 +363,14 @@ func TestServer_ProcessFailingAfterThePublicationGivesTheGlobalsBack(t *testing.
 		WithCloseTimeout(2*time.Second),
 		WithTelemetry(), WithOTEL(strings.TrimPrefix(endpoint.URL, "http://"), true),
 		WithProcesses(failingAfterPublish{
-			published: func() bool { return otel.GetTracerProvider() != previous && slog.Default() != previousLogger },
-			err:       failure,
+			published: func() bool {
+				if otel.GetTracerProvider() == previous || slog.Default() == previousLogger {
+					return false
+				}
+				publishedLogger.Store(slog.Default())
+				return true
+			},
+			err: failure,
 		}),
 	)
 	srv.cfg.Telemetry.Logging.Enabled = true
@@ -367,8 +379,11 @@ func TestServer_ProcessFailingAfterThePublicationGivesTheGlobalsBack(t *testing.
 	err := srv.Run(context.Background())
 
 	require.ErrorIs(t, err, failure)
-	assert.Same(t, previous, otel.GetTracerProvider(), "the process was left with the tracer provider of a stopped server")
-	assert.Same(t, previousLogger, slog.Default(), "the process was left with the logger of a stopped server")
+	_, isNoop := otel.GetTracerProvider().(tracenoop.TracerProvider)
+	assert.True(t, isNoop, "the process was left with the tracer provider of a stopped server")
+	_, isNoop = otel.GetMeterProvider().(metricnoop.MeterProvider)
+	assert.True(t, isNoop, "the process was left with the meter provider of a stopped server")
+	assert.Same(t, publishedLogger.Load(), slog.Default(), "the shutdown changed the default logger")
 }
 
 // The level of the default logger is the application's own setting, applied at
@@ -504,4 +519,42 @@ func TestServer_GatewayWaitsForTheGRPCServerToServe(t *testing.T) {
 
 	go func() { _ = grpcServer.Run(ctx) }()
 	receive(t, registrar.registered)
+}
+
+// The metrics record the code the caller gets: a context error returned by a
+// handler, or by an interceptor of the application, is Canceled or
+// DeadlineExceeded on the wire, and in the metric too, not Unknown.
+func TestServer_MetricsRecordTheCodeOfTheWire(t *testing.T) {
+	canceled := func() error { return fmt.Errorf("lookup: %w", context.Canceled) }
+	deadline := func(context.Context, any, *grpc.UnaryServerInfo, grpc.UnaryHandler) (any, error) {
+		return nil, context.DeadlineExceeded
+	}
+	deadlineStream := func(any, grpc.ServerStream, *grpc.StreamServerInfo, grpc.StreamHandler) error {
+		return context.DeadlineExceeded
+	}
+
+	t.Run("handler", func(t *testing.T) {
+		r := start(t, WithMetricsBackend("prometheus", ""), WithServices(calls{canceled}))
+		conn := dial(t, r.grpcAddress)
+		require.Equal(t, codes.Canceled, status.Code(callUnary(t, conn)))
+		require.Equal(t, codes.Canceled, status.Code(callStream(t, conn)))
+
+		_, body := get(t, r.metricsURL+"/metrics")
+		assert.Contains(t, body, `netgex_grpc_requests_total{method="`+unaryMethod+`",status="Canceled"} 1`)
+		assert.Contains(t, body, `netgex_grpc_stream_requests_total{method="`+streamMethod+`",status="Canceled"} 1`)
+		require.NoError(t, r.stop(t))
+	})
+
+	t.Run("interceptor", func(t *testing.T) {
+		r := start(t, WithMetricsBackend("prometheus", ""), WithServices(calls{func() error { return nil }}),
+			WithGRPCUnaryInterceptors(deadline), WithGRPCStreamInterceptors(deadlineStream))
+		conn := dial(t, r.grpcAddress)
+		require.Equal(t, codes.DeadlineExceeded, status.Code(callUnary(t, conn)))
+		require.Equal(t, codes.DeadlineExceeded, status.Code(callStream(t, conn)))
+
+		_, body := get(t, r.metricsURL+"/metrics")
+		assert.Contains(t, body, `netgex_grpc_requests_total{method="`+unaryMethod+`",status="DeadlineExceeded"} 1`)
+		assert.Contains(t, body, `netgex_grpc_stream_requests_total{method="`+streamMethod+`",status="DeadlineExceeded"} 1`)
+		require.NoError(t, r.stop(t))
+	})
 }

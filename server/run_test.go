@@ -577,37 +577,34 @@ func TestServer_CanceledBeforeTheStopIsAFailure(t *testing.T) {
 }
 
 func TestEndedByStop(t *testing.T) {
-	ended, live := func() context.Context {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		return ctx
-	}(), context.Background()
+	const stopping, running = true, false
 
-	assert.True(t, endedByStop(ended, live, context.Canceled), "the caller's context ended")
-	assert.True(t, endedByStop(live, ended, http.ErrServerClosed), "the context of the processes ended")
-	assert.True(t, endedByStop(ended, ended, fmt.Errorf("server error: %w", grpc.ErrServerStopped)))
-	assert.False(t, endedByStop(live, live, context.Canceled), "nothing has stopped yet")
-	assert.False(t, endedByStop(ended, ended, net.ErrClosed), "net.ErrClosed is a failure")
-	assert.False(t, endedByStop(ended, ended, errors.New("other")))
-	assert.True(t, endedByStop(ended, ended, fmt.Errorf("a: %w", fmt.Errorf("b: %w", context.Canceled))))
+	assert.True(t, endedByStop(stopping, context.Canceled), "the server has begun to stop")
+	assert.True(t, endedByStop(stopping, http.ErrServerClosed))
+	assert.True(t, endedByStop(stopping, fmt.Errorf("server error: %w", grpc.ErrServerStopped)))
+	assert.False(t, endedByStop(running, context.Canceled), "nothing has stopped yet")
+	assert.False(t, endedByStop(running, http.ErrServerClosed), "nothing has stopped yet")
+	assert.False(t, endedByStop(stopping, net.ErrClosed), "net.ErrClosed is a failure")
+	assert.False(t, endedByStop(stopping, errors.New("other")))
+	assert.True(t, endedByStop(stopping, fmt.Errorf("a: %w", fmt.Errorf("b: %w", context.Canceled))))
 
 	// What a client call returns when its context ends is a status with Canceled
 	canceled := status.Error(codes.Canceled, "context canceled")
-	assert.True(t, endedByStop(ended, ended, canceled), "a Canceled status after the stop")
-	assert.True(t, endedByStop(ended, ended, fmt.Errorf("call: %w", canceled)))
-	assert.False(t, endedByStop(live, live, canceled), "nothing has stopped yet")
-	assert.False(t, endedByStop(ended, ended, status.Error(codes.Unavailable, "down")), "another code is a failure")
-	assert.False(t, endedByStop(ended, ended, errors.Join(canceled, errors.New("flush failed"))),
+	assert.True(t, endedByStop(stopping, canceled), "a Canceled status after the stop")
+	assert.True(t, endedByStop(stopping, fmt.Errorf("call: %w", canceled)))
+	assert.False(t, endedByStop(running, canceled), "nothing has stopped yet")
+	assert.False(t, endedByStop(stopping, status.Error(codes.Unavailable, "down")), "another code is a failure")
+	assert.False(t, endedByStop(stopping, errors.Join(canceled, errors.New("flush failed"))),
 		"a Canceled status joined to a failure is a failure")
-	assert.False(t, endedByStop(ended, ended, (*poisoned)(nil)), "a status that panics when read is not a stop")
+	assert.False(t, endedByStop(stopping, (*poisoned)(nil)), "a status that panics when read is not a stop")
 
 	// The shape first: an error that says Canceled and joins others hides them
-	assert.False(t, endedByStop(ended, ended, canceledJoin{errs: []error{errors.New("flush failed")}}),
+	assert.False(t, endedByStop(stopping, canceledJoin{errs: []error{errors.New("flush failed")}}),
 		"a Canceled status on a join is a failure")
-	assert.False(t, endedByStop(ended, ended, fmt.Errorf("x: %w", canceledJoin{})), "wrapped, too")
+	assert.False(t, endedByStop(stopping, fmt.Errorf("x: %w", canceledJoin{})), "wrapped, too")
 	// Unwrap is code of the application as well
-	assert.False(t, endedByStop(ended, ended, (*brokenWrapper)(nil)), "an Unwrap that panics is not a stop")
-	assert.False(t, endedByStop(ended, ended, fmt.Errorf("x: %w", (*brokenWrapper)(nil))))
+	assert.False(t, endedByStop(stopping, (*brokenWrapper)(nil)), "an Unwrap that panics is not a stop")
+	assert.False(t, endedByStop(stopping, fmt.Errorf("x: %w", (*brokenWrapper)(nil))))
 }
 
 // panickingWrapper panics in Unwrap, whatever the receiver.
@@ -628,6 +625,16 @@ type wrapperOf struct{ inner error }
 
 func (wrapperOf) Error() string   { return "wrapper" }
 func (w wrapperOf) Unwrap() error { return w.inner }
+
+// statusWrapper wraps one error and carries a status of its own.
+type statusWrapper struct {
+	st    *status.Status
+	inner error
+}
+
+func (statusWrapper) Error() string                { return "status wrapper" }
+func (w statusWrapper) GRPCStatus() *status.Status { return w.st }
+func (w statusWrapper) Unwrap() error              { return w.inner }
 
 // loop is a wrapper of itself.
 type loop struct{}
@@ -685,6 +692,17 @@ func TestOnlyAStop(t *testing.T) {
 		"a loop":                            {loop{}, false},
 		"a chain that is too long":          {deep, false},
 		"nil":                               {nil, false},
+
+		// A status that says what the error is outranks a cancellation under it
+		"data loss over a cancellation":    {statusWrapper{status.New(codes.DataLoss, "lost"), context.Canceled}, false},
+		"data loss over a canceled status": {statusWrapper{status.New(codes.DataLoss, "lost"), canceled}, false},
+		"wrapped data loss over a cancellation": {
+			fmt.Errorf("x: %w", statusWrapper{status.New(codes.DataLoss, "lost"), context.Canceled}), false,
+		},
+		"canceled status over a cancellation":  {statusWrapper{status.New(codes.Canceled, "gone"), context.Canceled}, true},
+		"OK status over a cancellation":        {statusWrapper{status.New(codes.OK, ""), context.Canceled}, false},
+		"no status over a cancellation":        {statusWrapper{nil, context.Canceled}, false},
+		"wrapper over a data loss over a stop": {wrapperOf{statusWrapper{status.New(codes.DataLoss, "lost"), http.ErrServerClosed}}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, tc.stop, onlyAStop(tc.err))
@@ -708,8 +726,6 @@ func (b *brokenWrapper) Unwrap() error { return b.inner }
 // A stop joined to a failure is a failure: the flush error must not be lost
 // because the error it travels with is an ordinary stop.
 func TestEndedByStop_JoinedFailuresAreKept(t *testing.T) {
-	ended, cancel := context.WithCancel(context.Background())
-	cancel()
 	flushErr := errors.New("flush failed")
 
 	for name, stop := range map[string]error{
@@ -724,9 +740,9 @@ func TestEndedByStop_JoinedFailuresAreKept(t *testing.T) {
 			if stop == nil {
 				joined = errors.Join(flushErr, context.Canceled)
 			}
-			assert.False(t, endedByStop(ended, ended, joined))
-			assert.False(t, endedByStop(ended, ended, fmt.Errorf("wrapping: %w", joined)))
-			assert.False(t, endedByStop(ended, ended, fmt.Errorf("both: %w, %w", stop, flushErr)))
+			assert.False(t, endedByStop(true, joined))
+			assert.False(t, endedByStop(true, fmt.Errorf("wrapping: %w", joined)))
+			assert.False(t, endedByStop(true, fmt.Errorf("both: %w, %w", stop, flushErr)))
 		})
 	}
 }
@@ -845,4 +861,123 @@ func TestServer_StopOrder(t *testing.T) {
 	assert.Equal(t, []string{
 		"*gateway.Server", "*grpc.Server", "*telemetry.Service", "server.worker", "*pprof.Server", "*metrics.Server",
 	}, names)
+}
+
+// selfWrapping wraps itself: errors.Is on it never returns.
+type selfWrapping struct{}
+
+func (selfWrapping) Error() string   { return "self wrapping" }
+func (s selfWrapping) Unwrap() error { return s }
+
+// panickingIsError panics when it is asked whether it is another error.
+type panickingIsError struct{}
+
+func (panickingIsError) Error() string { return "panicking Is" }
+func (panickingIsError) Is(error) bool { panic("Is") }
+
+// wide is a join of many errors, each one a join again: a tree no walk can
+// finish.
+func wide(depth int) error {
+	if depth == 0 {
+		return errors.New("leaf")
+	}
+	return errors.Join(wide(depth-1), wide(depth-1))
+}
+
+func TestChainHas(t *testing.T) {
+	target := errors.New("target")
+
+	assert.True(t, chainHas(target, target))
+	assert.True(t, chainHas(fmt.Errorf("a: %w", fmt.Errorf("b: %w", target)), target))
+	assert.True(t, chainHas(errors.Join(errors.New("other"), fmt.Errorf("a: %w", target)), target))
+	assert.False(t, chainHas(errors.New("other"), target))
+	assert.False(t, chainHas(nil, target))
+	assert.False(t, chainHas(selfWrapping{}, target), "a chain that wraps itself does not end")
+	assert.False(t, chainHas(panickingIsError{}, target), "the Is method of the application is not asked")
+	assert.False(t, chainHas(fmt.Errorf("a: %w", (*brokenWrapper)(nil)), target), "an Unwrap that panics ends the walk")
+	assert.False(t, chainHas(wide(20), target), "a tree of a million errors is not walked")
+}
+
+// stoppedBadly is a process whose Shutdown returns what the test says, and that
+// stops running when it is shut down.
+type stoppedBadly struct {
+	err  error
+	done chan struct{}
+	once sync.Once
+}
+
+func (*stoppedBadly) PreRun(context.Context) error { return nil }
+func (s *stoppedBadly) Run(context.Context) error {
+	<-s.done
+	return nil
+}
+func (s *stoppedBadly) Shutdown(context.Context) error {
+	s.once.Do(func() { close(s.done) })
+	return s.err
+}
+
+// What Run does with the error a process returns from Shutdown is bounded and
+// cannot panic: one that wraps itself does not hang it, and one whose Is panics
+// does not end the process. Both come back in the error of Run.
+func TestServer_ShutdownErrorsOfTheApplicationAreInspectedSafely(t *testing.T) {
+	for name, failure := range map[string]error{
+		"self wrapping":    selfWrapping{},
+		"panicking Is":     panickingIsError{},
+		"panicking Unwrap": panickingWrapper{},
+		"a tree":           wide(20),
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newRunServer(t, &stoppedBadly{err: failure, done: make(chan struct{})})
+			ctx, cancel := context.WithCancel(context.Background())
+			result := make(chan error, 1)
+			go func() { result <- srv.Run(ctx) }()
+			time.Sleep(300 * time.Millisecond)
+			cancel()
+
+			select {
+			case err := <-result:
+				require.Error(t, err, "the error of the shutdown was lost")
+			case <-time.After(15 * time.Second):
+				t.Fatal("Run did not return")
+			}
+		})
+	}
+}
+
+// panickingService panics when it is registered: the gRPC server prepares after
+// the diagnostic servers have bound their addresses, and binds its own.
+type panickingService struct{ calls }
+
+func (panickingService) RegisterGRPC(*grpc.Server) { panic("cannot register") }
+
+// A panic in the preparation of a start does not leave the addresses that were
+// bound: the processes prepared before it are stopped, and the gRPC server
+// releases its own, before the panic goes on.
+func TestServer_PanicInPreRunReleasesTheAddresses(t *testing.T) {
+	addresses := map[string]string{
+		"grpc": freeAddress(t), "metrics": freeAddress(t), "pprof": freeAddress(t), "http": freeAddress(t),
+	}
+	srv := NewServer(
+		WithLogger(quietLogger()),
+		WithGRPCAddress(addresses["grpc"]),
+		WithHTTPAddress(addresses["http"]),
+		WithMetricsAddress(addresses["metrics"]),
+		WithPprofAddress(addresses["pprof"]), WithPprof(true),
+		WithCloseTimeout(time.Second),
+		WithServices(panickingService{calls{func() error { return nil }}}),
+	)
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_ = srv.Run(context.Background())
+	}()
+
+	require.Equal(t, "cannot register", recovered, "the panic did not go on")
+	for name, address := range addresses {
+		listener, err := net.Listen("tcp", address)
+		if assert.NoError(t, err, "the address of the %s server is still bound", name) {
+			_ = listener.Close()
+		}
+	}
 }
