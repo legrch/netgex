@@ -32,8 +32,11 @@ func (s *Service) setupLogging(_ context.Context) error {
 
 		// Set as default logger if requested
 		if cfg.Backend == "global" {
-			slog.SetDefault(s.logger)
-			s.logger.Info("setting logger as global default")
+			logger := s.logger
+			s.afterPreRun(func() {
+				slog.SetDefault(logger)
+				logger.Info("setting logger as global default")
+			})
 		}
 
 		s.logger.Info("using existing logger provided via WithLogger")
@@ -90,7 +93,7 @@ func (s *Service) setupLogging(_ context.Context) error {
 
 	// Set as global default logger if requested
 	if cfg.Backend == "global" {
-		slog.SetDefault(logger)
+		s.afterPreRun(func() { slog.SetDefault(logger) })
 	}
 
 	// If we're using a backend like OTLP, we'd configure it here

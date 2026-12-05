@@ -326,3 +326,22 @@ func TestService_ShutdownKeepsTheIdentityOfItsErrors(t *testing.T) {
 
 	require.NoError(t, newService().Shutdown(context.Background()))
 }
+
+// With the global logging backend the service's logger becomes slog's default
+// in Publish, with the providers, and not before: a start that fails after
+// PreRun leaves the default logger of the program as it was.
+func TestService_GlobalLoggerIsPublishedNotPrepared(t *testing.T) {
+	previous := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	cfg := config.NewConfig()
+	cfg.Telemetry.Logging.Enabled = true
+	cfg.Telemetry.Logging.Backend = "global"
+	s := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), cfg, prometheus.NewRegistry())
+	require.NoError(t, s.PreRun(context.Background()))
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+	assert.Same(t, previous, slog.Default(), "PreRun replaced the default logger")
+
+	s.Publish()
+	assert.NotSame(t, previous, slog.Default(), "Publish did not replace it")
+}
