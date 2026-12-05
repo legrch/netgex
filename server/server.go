@@ -63,6 +63,12 @@ var ErrForcedStopIncomplete = grpcserver.ErrForcedStopIncomplete
 // PreRun is called first. If a later process fails to prepare, Run is never
 // called, and Shutdown is called without it on every process that has been
 // prepared: Shutdown must cope with a process that was prepared and never run.
+//
+// Shutdown runs on a goroutine of netgex, not on that of the caller of Run, so a
+// panic in it is not one the caller can recover: it ends the program. It is held
+// to a budget of CLOSE_TIMEOUT plus a short allowance. A Shutdown that overruns it
+// is abandoned, not interrupted: it goes on running while Run stops the next
+// process and then reports it, wrapping ErrShutdownTimeout.
 type Process interface {
 	PreRun(ctx context.Context) error
 	Run(ctx context.Context) error

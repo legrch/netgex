@@ -651,7 +651,7 @@ func TestServer_DroppedErrorsAreLoggedByTheirKind(t *testing.T) {
 // Run holds to the short wait after a stop that did not complete: with a close
 // timeout well above it, the wait for the processes does not take that long.
 func TestServer_RunDoesNotWaitAFullCloseTimeoutAfterAnIncompleteStop(t *testing.T) {
-	const closeTimeout = 3 * time.Second
+	const closeTimeout = 5 * time.Second
 	svc := newStuck(t)
 	r := startStuck(t, svc, closeTimeout)
 
@@ -661,7 +661,73 @@ func TestServer_RunDoesNotWaitAFullCloseTimeoutAfterAnIncompleteStop(t *testing.
 
 	require.ErrorIs(t, err, ErrForcedStopIncomplete)
 	require.ErrorIs(t, err, ErrProcessStillRunning)
-	// The drain, the forced stop and the short wait: 3 s + 1 s + 1 s. Waiting a
-	// whole close timeout for the processes would take 7 s.
-	assert.Less(t, elapsed, 6*time.Second, "Run waited a full close timeout for processes after an incomplete stop")
+	// The drain, the forced stop and the short wait: 5 s + 1 s + 1 s = 7 s. Waiting
+	// a whole close timeout for the processes would take 11 s. The bound is
+	// between the two, with two seconds to spare on a slow machine.
+	assert.Less(t, elapsed, 9*time.Second, "Run waited a full close timeout for processes after an incomplete stop")
+}
+
+// probing looks at the diagnostic servers while it is stopped.
+type probing struct {
+	urls  []string
+	codes chan int
+}
+
+func (probing) PreRun(context.Context) error { return nil }
+func (probing) Run(ctx context.Context) error {
+	<-ctx.Done()
+	return nil
+}
+
+func (p probing) Shutdown(context.Context) error {
+	for _, url := range p.urls {
+		code := -1
+		if resp, err := noKeepAlive.Get(url); err == nil { //nolint:noctx // bounded by the client timeout
+			code = resp.StatusCode
+			_ = resp.Body.Close()
+		}
+		p.codes <- code
+	}
+	return nil
+}
+
+// The diagnostic servers stop last: while the application drains, and while its
+// own processes stop, the metrics can be scraped and a profile taken.
+func TestServer_DiagnosticServersStopLast(t *testing.T) {
+	metricsAddress, pprofAddress := freeAddress(t), freeAddress(t)
+	probe := probing{
+		urls:  []string{"http://" + metricsAddress + "/metrics", "http://" + pprofAddress + "/debug/pprof/"},
+		codes: make(chan int, 2),
+	}
+	srv := NewServer(
+		WithLogger(quietLogger()),
+		WithGRPCAddress(freeAddress(t)),
+		WithHTTPAddress(freeAddress(t)),
+		WithMetricsAddress(metricsAddress),
+		WithPprofAddress(pprofAddress),
+		WithPprof(true),
+		WithCloseTimeout(2*time.Second),
+		WithProcesses(probe),
+	)
+
+	require.NoError(t, runUntilCanceled(t, srv))
+
+	assert.Equal(t, http.StatusOK, receive(t, probe.codes), "metrics were gone when the application stopped")
+	assert.Equal(t, http.StatusOK, receive(t, probe.codes), "pprof was gone when the application stopped")
+}
+
+// Processes stop in reverse order of their start: the HTTP gateway first, then
+// gRPC, telemetry and the application's own, and the diagnostic servers last.
+func TestServer_StopOrder(t *testing.T) {
+	srv := NewServer(WithLogger(quietLogger()), WithTelemetry(), WithPprof(true), WithProcesses(worker{}))
+
+	processes, _, _ := srv.buildProcesses()
+
+	names := make([]string, len(processes))
+	for i := len(processes) - 1; i >= 0; i-- { // the order of stopping
+		names[len(processes)-1-i] = fmt.Sprintf("%T", processes[i])
+	}
+	assert.Equal(t, []string{
+		"*gateway.Server", "*grpc.Server", "*telemetry.Service", "server.worker", "*pprof.Server", "*metrics.Server",
+	}, names)
 }
