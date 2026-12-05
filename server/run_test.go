@@ -16,10 +16,12 @@ import (
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
 )
 
 // worker runs until its context ends, and its Shutdown waits for that.
@@ -588,6 +590,16 @@ func TestEndedByStop(t *testing.T) {
 	assert.False(t, endedByStop(ended, ended, net.ErrClosed), "net.ErrClosed is a failure")
 	assert.False(t, endedByStop(ended, ended, errors.New("other")))
 	assert.True(t, endedByStop(ended, ended, fmt.Errorf("a: %w", fmt.Errorf("b: %w", context.Canceled))))
+
+	// What a client call returns when its context ends is a status with Canceled
+	canceled := status.Error(codes.Canceled, "context canceled")
+	assert.True(t, endedByStop(ended, ended, canceled), "a Canceled status after the stop")
+	assert.True(t, endedByStop(ended, ended, fmt.Errorf("call: %w", canceled)))
+	assert.False(t, endedByStop(live, live, canceled), "nothing has stopped yet")
+	assert.False(t, endedByStop(ended, ended, status.Error(codes.Unavailable, "down")), "another code is a failure")
+	assert.False(t, endedByStop(ended, ended, errors.Join(canceled, errors.New("flush failed"))),
+		"a Canceled status joined to a failure is a failure")
+	assert.False(t, endedByStop(ended, ended, (*poisoned)(nil)), "a status that panics when read is not a stop")
 }
 
 // A stop joined to a failure is a failure: the flush error must not be lost

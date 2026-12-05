@@ -20,7 +20,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/cors"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health"
+	"google.golang.org/grpc/status"
 
 	"github.com/legrch/netgex/internal/gateway"
 	"github.com/legrch/netgex/internal/interceptor"
@@ -267,6 +269,9 @@ func onlyAStop(err error) bool {
 		case context.Canceled, http.ErrServerClosed, grpc.ErrServerStopped:
 			return true
 		}
+		if canceledStatus(err) {
+			return true
+		}
 		wrapper, ok := err.(interface{ Unwrap() error })
 		if !ok {
 			return false // a leaf, or a joined error (Unwrap() []error)
@@ -274,6 +279,25 @@ func onlyAStop(err error) bool {
 		err = wrapper.Unwrap()
 	}
 	return false
+}
+
+// canceledStatus reports whether err is a status error with codes.Canceled, which
+// is what a gRPC client call, or a handler that passes on the error of one, returns
+// when its context ends. Only err itself is asked, not what it wraps: a status
+// that comes with other errors is read by the walk of onlyAStop. GRPCStatus is
+// code of the application, and a panic in it makes the answer false.
+func canceledStatus(err error) (canceled bool) {
+	defer func() {
+		if recover() != nil {
+			canceled = false
+		}
+	}()
+	withStatus, ok := err.(interface{ GRPCStatus() *status.Status }) //nolint:errorlint // this error only
+	if !ok {
+		return false
+	}
+	st := withStatus.GRPCStatus()
+	return st != nil && st.Code() == codes.Canceled
 }
 
 // logDropped notes an error of a stopped process that is not a failure. A bare
