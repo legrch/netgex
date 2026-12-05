@@ -416,11 +416,9 @@ func (panickingError) Error() string  { panic("Error") }
 func TestServer_ErrorsThatPanicWhenReadAreAnsweredWithInternal(t *testing.T) {
 	for name, failure := range map[string]error{
 		"typed nil with GRPCStatus": noPoison(),
-		"Is":                        panickingIs{},
-		"As":                        panickingAs{},
 		"Unwrap":                    panickingUnwrap{},
 		"Error":                     panickingError{},
-		"wrapping Is":               fmt.Errorf("call: %w", panickingIs{}),
+		"wrapping Unwrap":           fmt.Errorf("call: %w", panickingUnwrap{}),
 		"typed nil in a chain":      fmt.Errorf("call: %w", noPoison()),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -627,7 +625,7 @@ func TestServer_ErrorWithAChainWithoutAnEndIsAnswered(t *testing.T) {
 // or off: logging reports the call as Internal and passes the error on as it is,
 // so that the recovery at the outer end sees it.
 func TestServer_PanicWhenReadIsCountedOnceWithRequestLoggingOnAndOff(t *testing.T) {
-	for name, failure := range map[string]error{"Is": panickingIs{}, "Unwrap": panickingUnwrap{}} {
+	for name, failure := range map[string]error{"Error": panickingError{}, "Unwrap": panickingUnwrap{}} {
 		for logging, enabled := range map[string]bool{"logging on": true, "logging off": false} {
 			t.Run(name+" "+logging, func(t *testing.T) {
 				logs, p := &logBuffer{}, &panics{}
@@ -645,5 +643,23 @@ func TestServer_PanicWhenReadIsCountedOnceWithRequestLoggingOnAndOff(t *testing.
 				require.NoError(t, r.stop(t))
 			})
 		}
+	}
+}
+
+// The Is and As methods of an error are not asked by the server, which reads the
+// chain itself: an error that panics in them is answered as any other.
+func TestServer_IsAndAsMethodsOfAnErrorAreNotAsked(t *testing.T) {
+	for name, failure := range map[string]error{
+		"Is": panickingIs{}, "As": panickingAs{}, "wrapped Is": fmt.Errorf("call: %w", panickingIs{}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := start(t, WithServices(calls{func() error { return failure }}))
+			conn := dial(t, r.grpcAddress)
+
+			for call, invoke := range map[string]func(*testing.T, *grpc.ClientConn) error{"unary": callUnary, "stream": callStream} {
+				assert.Equal(t, codes.Unknown, status.Code(invoke(t, conn)), call)
+			}
+			require.NoError(t, r.stop(t))
+		})
 	}
 }

@@ -28,6 +28,7 @@ import (
 	"github.com/legrch/netgex/internal/interceptor"
 	"github.com/legrch/netgex/internal/metrics"
 	"github.com/legrch/netgex/internal/pprof"
+	"github.com/legrch/netgex/internal/safelog"
 
 	"github.com/legrch/netgex/internal/errjoin"
 	grpcserver "github.com/legrch/netgex/internal/grpc"
@@ -151,6 +152,11 @@ func (s *Server) Run(ctx context.Context) error {
 		s.logger = slog.Default()
 		slog.SetLogLoggerLevel(parseLogLevel(s.cfg.LogLevel))
 	}
+
+	// The handler of the logger is code of the application: every line the server
+	// writes, at the start, in a rollback and in the goroutines of a shutdown, goes
+	// through one that cannot panic, and the components are given that logger.
+	s.logger = safelog.New(s.logger)
 
 	s.logger.Info("starting application")
 

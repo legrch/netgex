@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -89,7 +90,7 @@ func TestOf_ChainsThatDoNotEndAreNotWalked(t *testing.T) {
 type panicking struct{}
 
 func (panicking) Error() string { return "panics" }
-func (panicking) Is(error) bool { panic("Is") }
+func (panicking) Unwrap() error { panic("Unwrap") }
 
 func TestSafe(t *testing.T) {
 	st, ok := Safe(panicking{})
@@ -103,4 +104,78 @@ func TestSafe(t *testing.T) {
 	st, ok = Safe(nil)
 	assert.True(t, ok)
 	assert.Nil(t, st)
+}
+
+// statefulUnwrap ends its chain at the first look and wraps itself at every other
+// one: whoever asks it twice is not told the same.
+type statefulUnwrap struct{ asked *atomic.Int32 }
+
+func (statefulUnwrap) Error() string { return "stateful" }
+func (e statefulUnwrap) Unwrap() error {
+	if e.asked.Add(1) == 1 {
+		return nil
+	}
+	return e
+}
+
+// An error that answers its Unwrap differently each time is looked at once by
+// the walk: it is read as the chain that ended, and does not hang a later look.
+func TestOf_ErrorWithAnUnwrapThatChangesItsAnswerIsWalkedOnce(t *testing.T) {
+	asked := new(atomic.Int32)
+	done := make(chan *status.Status, 1)
+	go func() { done <- Of(statefulUnwrap{asked}) }()
+	select {
+	case st := <-done:
+		assert.Equal(t, codes.Unknown, st.Code())
+		assert.Equal(t, int32(1), asked.Load(), "Unwrap was asked more than once")
+	case <-time.After(5 * time.Second):
+		t.Fatal("Of asked an Unwrap that changes its answer more than once")
+	}
+}
+
+// layers wraps err in n errors of one wrapper each.
+func layers(err error, n int) error {
+	for range n {
+		err = fmt.Errorf("layer: %w", err)
+	}
+	return err
+}
+
+// countingNode is an error that counts the times it is asked what it wraps.
+type countingNode struct {
+	asked *atomic.Int64
+	next  func() []error
+}
+
+func (countingNode) Error() string { return "counting" }
+func (n countingNode) Unwrap() []error {
+	n.asked.Add(1)
+	return n.next()
+}
+
+// The budget is one for the whole tree: a status at a depth of 300, beyond it, is
+// not found, and a tree of a million errors is asked no more than the budget of
+// them.
+func TestOf_BudgetIsOneForTheWholeWalk(t *testing.T) {
+	deep := layers(status.Error(codes.NotFound, "deep"), 300)
+	assert.Equal(t, codes.Unknown, Of(deep).Code(), "a status beyond the budget was found")
+	shallow := layers(status.Error(codes.NotFound, "shallow"), 100)
+	assert.Equal(t, codes.NotFound, Of(shallow).Code(), "a status within the budget was not")
+
+	asked := new(atomic.Int64)
+	var tree func() []error
+	tree = func() []error { return []error{countingNode{asked, tree}, countingNode{asked, tree}} }
+	assert.Equal(t, codes.Unknown, Of(countingNode{asked, tree}).Code())
+	assert.LessOrEqual(t, asked.Load(), int64(maxNodes), "the tree was walked beyond the budget")
+}
+
+// An error that is a status itself is read as it is, and one that wraps a status
+// is given the code and details of it under the text of the whole error.
+func TestOf_StatusOfTheErrorItselfAndOfWhatItWraps(t *testing.T) {
+	inner := status.Error(codes.NotFound, "gone")
+	assert.Equal(t, "gone", Of(inner).Message())
+	wrapped := Of(fmt.Errorf("call: %w", inner))
+	assert.Equal(t, codes.NotFound, wrapped.Code())
+	assert.Equal(t, "call: rpc error: code = NotFound desc = gone", wrapped.Message())
+	assert.Equal(t, codes.DeadlineExceeded, Of(errors.Join(errors.New("a"), fmt.Errorf("b: %w", context.DeadlineExceeded))).Code())
 }

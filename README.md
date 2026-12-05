@@ -308,16 +308,18 @@ after the gRPC server has signaled that it serves (immediately before `Serve`), 
 a registrar may call it: with a dial and a readiness check or a call with a
 deadline, for one. If a registrar fails, `Run` returns its error, and the
 OpenTelemetry providers and the default logger, which become process-wide only
-after the registration, are left as they were. When the server stops, before its
-providers do, the tracer provider, meter provider and propagator it published
-become ones that do nothing, wherever they are still the ones it set; what
-the application set itself is left alone. The default logger is never touched on
-the way out. `LOG_LEVEL` is applied to the default logger at the start of `Run`.
-With two servers in one process, if the one that published last stops first, the
-globals become providers that do nothing while the other still runs, and a tracer taken at
+after the registration, are left as they were. The server makes providers of its own that delegate to its tracer and meter
+providers the process-wide ones. When it stops, before its providers do, it
+retires them, and a retired provider hands out tracers, meters and a propagator
+that do nothing, also to what was handed out before. A stop writes no global:
+what the application, or another server, set after the server published stays as
+it is. The default logger is never touched on the way out. `LOG_LEVEL` is applied to the default logger at the start of `Run`.
+With two servers in one process, the one that published last owns the globals:
+if it stops first they record nothing while the other still runs. A tracer taken at
 package level with `otel.Tracer` before the first publication stays bound to the
-first provider the process ever set, which records nothing once that server has
-stopped. The calls of each server are recorded with its own provider.
+provider of the first server the process ever published, which records nothing
+once that server has stopped. The calls of each server are recorded with its own
+provider.
 
 Four limits of this chain are accepted, and not bugs:
 

@@ -2,12 +2,14 @@ package server
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,12 +44,12 @@ func (h panicOnLog) Handle(ctx context.Context, record slog.Record) error {
 
 // preRunServer is a server whose gRPC service leaves the preparation by how, and
 // the addresses it binds.
-func preRunServer(t *testing.T, logger *slog.Logger, how func()) (srv *Server, addresses map[string]string) {
+func preRunServer(t *testing.T, logger *slog.Logger, how func(), extra ...Option) (srv *Server, addresses map[string]string) {
 	t.Helper()
 	addresses = map[string]string{
 		"grpc": freeAddress(t), "metrics": freeAddress(t), "pprof": freeAddress(t), "http": freeAddress(t),
 	}
-	return NewServer(
+	return NewServer(append([]Option{
 		WithLogger(logger),
 		WithGRPCAddress(addresses["grpc"]),
 		WithHTTPAddress(addresses["http"]),
@@ -55,7 +57,7 @@ func preRunServer(t *testing.T, logger *slog.Logger, how func()) (srv *Server, a
 		WithPprofAddress(addresses["pprof"]), WithPprof(true),
 		WithCloseTimeout(time.Second),
 		WithServices(leavingService{calls{func() error { return nil }}, how}),
-	), addresses
+	}, extra...)...), addresses
 }
 
 func assertAddressesReleased(t *testing.T, addresses map[string]string) {
@@ -190,4 +192,84 @@ func TestServer_ProcessReturningTheCallersErrorBeforeTheServerNoticesHasNotFaile
 	cancel()
 
 	require.NoError(t, receive(t, result), "a process that returned the error of the caller's context failed")
+}
+
+// panicEverywhere is a log handler that panics on everything it is asked, as one
+// that is broken, or closed, does.
+type panicEverywhere struct{}
+
+func (panicEverywhere) Enabled(context.Context, slog.Level) bool { return true }
+
+func (panicEverywhere) Handle(context.Context, slog.Record) error { panic("the log handler is broken") }
+func (panicEverywhere) WithAttrs([]slog.Attr) slog.Handler        { panic("the log handler is broken") }
+func (panicEverywhere) WithGroup(string) slog.Handler             { panic("the log handler is broken") }
+
+// failingPreRun is a process that cannot be prepared.
+type failingPreRun struct{ err error }
+
+func (f failingPreRun) PreRun(context.Context) error { return f.err }
+func (failingPreRun) Run(context.Context) error      { return nil }
+func (failingPreRun) Shutdown(context.Context) error { return nil }
+
+// A log handler that panics on every record costs the lifecycle of the server
+// nothing: a panic in the registration of a service, and an error returned by a
+// PreRun, each release every address that was bound, the panic of the registration
+// goes on and the error is returned, and a start and a stop that went well end
+// without a word of the log, in the goroutines of the shutdown too.
+func TestServer_LogHandlerThatPanicsDoesNotBreakTheLifecycle(t *testing.T) {
+	broken := slog.New(panicEverywhere{})
+
+	t.Run("registration panic", func(t *testing.T) {
+		srv, addresses := preRunServer(t, broken, func() { panic("cannot register") })
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_ = srv.Run(context.Background())
+		}()
+		require.Equal(t, "cannot register", recovered, "the panic of the registration was lost")
+		assertAddressesReleased(t, addresses)
+	})
+
+	t.Run("pre-run error", func(t *testing.T) {
+		failure := errors.New("cannot prepare")
+		srv, addresses := preRunServer(t, broken, func() {}, WithProcesses(failingPreRun{failure}))
+		err := srv.Run(context.Background())
+		require.ErrorIs(t, err, failure)
+		assertAddressesReleased(t, addresses)
+	})
+
+	t.Run("start and stop", func(t *testing.T) {
+		srv, addresses := preRunServer(t, broken, func() {})
+		ctx, cancel := context.WithCancel(context.Background())
+		result := make(chan error, 1)
+		go func() { result <- srv.Run(ctx) }()
+		time.Sleep(3 * StartupDelay)
+		cancel()
+		require.NoError(t, receive(t, result))
+		assertAddressesReleased(t, addresses)
+	})
+}
+
+// streamWorkers counts the goroutines of the gRPC stream workers of the process.
+func streamWorkers() int {
+	stacks := make([]byte, 1<<20)
+	stacks = stacks[:runtime.Stack(stacks, true)]
+	return strings.Count(string(stacks), "grpc.(*Server).serverWorker")
+}
+
+// A registration that panics leaves no stream worker behind: the gRPC server was
+// made, and had started them, before it was stored, and the rollback stops it.
+func TestServer_PanicInRegistrationLeavesNoStreamWorkers(t *testing.T) {
+	before := streamWorkers()
+	srv, addresses := preRunServer(t, quietLogger(), func() { panic("cannot register") },
+		WithGRPCServerOptions(grpc.NumStreamWorkers(8)))
+
+	func() {
+		defer func() { _ = recover() }()
+		_ = srv.Run(context.Background())
+	}()
+
+	assertAddressesReleased(t, addresses)
+	assert.Eventually(t, func() bool { return streamWorkers() <= before }, 5*time.Second, 10*time.Millisecond,
+		"stream workers are left after the registration panicked: %d, were %d", streamWorkers(), before)
 }

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -309,5 +310,41 @@ func TestServer_ShutdownReturnsTheDrainErrorAlone(t *testing.T) {
 	for chain := err; chain != nil; chain = errors.Unwrap(chain) {
 		_, joined := chain.(interface{ Unwrap() []error })
 		require.False(t, joined, "the drain error comes joined to nil: %v", chain)
+	}
+}
+
+// A server-wide OPTIONS request, whose target is *, is answered by net/http itself
+// with 200 unless it is told not to: it is refused as every method but GET is.
+func TestServer_RefusesServerWideOptions(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := l.Addr().String()
+	require.NoError(t, l.Close())
+
+	server := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), address)
+	go func() { _ = server.Run(context.Background()) }()
+	t.Cleanup(func() { _ = server.Shutdown(context.Background()) })
+
+	for _, target := range []string{"*", "/debug/pprof/", "/debug/pprof/heap"} {
+		var status string
+		require.Eventually(t, func() bool {
+			conn, err := net.DialTimeout("tcp", address, time.Second)
+			if err != nil {
+				return false
+			}
+			defer func() { _ = conn.Close() }()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			_, err = io.WriteString(conn, "OPTIONS "+target+" HTTP/1.1\r\nHost: pprof\r\nConnection: close\r\n\r\n")
+			if err != nil {
+				return false
+			}
+			reply, err := io.ReadAll(conn)
+			if err != nil && len(reply) == 0 {
+				return false
+			}
+			status, _, _ = strings.Cut(string(reply), "\r\n")
+			return status != ""
+		}, 5*time.Second, 20*time.Millisecond, target)
+		assert.Equal(t, "HTTP/1.1 405 Method Not Allowed", status, "OPTIONS "+target)
 	}
 }

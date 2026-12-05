@@ -169,9 +169,16 @@ func (s *Server) PreRun(_ context.Context) error {
 	// registered by code of the application, which may panic, and nothing would
 	// stop a server that is not there yet
 	prepared := false
+	var srv *grpc.Server
 	defer func() {
-		if !prepared {
-			s.closeListener()
+		if prepared {
+			return
+		}
+		s.closeListener()
+		// A server that was made and not stored yet has started its stream workers
+		// (grpc.NumStreamWorkers): nothing else would stop them
+		if srv != nil {
+			srv.Stop()
 		}
 	}()
 

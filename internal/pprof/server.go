@@ -33,6 +33,9 @@ func NewServer(logger *slog.Logger, address string) *Server {
 			Addr:              address,
 			Handler:           handler(),
 			ReadHeaderTimeout: 5 * time.Second, // Prevent Slowloris attacks
+			// Without this, a server-wide OPTIONS * is answered by net/http itself, with
+			// 200, before the handler that serves GET only is asked
+			DisableGeneralOptionsHandler: true,
 		},
 	}
 }

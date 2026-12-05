@@ -67,7 +67,7 @@ defaults behave differently.
   versions answered every origin with `Access-Control-Allow-Origin: *`. To keep
   that, pass `WithGatewayCORS(cors.Options{})`.
 - **The pprof port serves the pprof handlers only,** on a mux of its own, GET only
-  (HEAD and other methods get 405, a redirect of the mux included: a POST to
+  (HEAD, OPTIONS, also the server-wide `OPTIONS *`, and other methods get 405, a redirect of the mux included: a POST to
   `/debug/pprof` is refused, not redirected), and no longer `http.DefaultServeMux`. What the application
   registered there is not reachable on it: a `/metrics` handler, and also
   expvar's `/debug/vars`, fgprof and statsviz, which register on the default mux
@@ -120,10 +120,13 @@ defaults behave differently.
   `runtime.Goexit` or panics with `panic(nil)` under `GODEBUG=panicnil=1`, which
   `recover` cannot tell from no panic: the preparation is taken for one that did
   not finish because it did not return, whatever its value. The rollback does not
-  depend on the logger, and the panic goes on, so the addresses
-  that were bound are free again (the process that panicked is not stopped: it
-  has not finished preparing, and the gRPC server releases its own address
-  itself): `Shutdown` is called on a
+  depend on the logger: every line the server and its components write, at the
+  start, in a rollback and in the goroutines of a shutdown, goes through a handler
+  that drops a panic of the application's one, with the record. The panic goes on,
+  so the addresses that were bound are free again (the process that panicked is
+  not stopped: it has not finished preparing, and the gRPC server releases its own
+  address, and stops the server it had made but not stored yet, with its stream
+  workers, itself): `Shutdown` is called on a
   process that was prepared and never ran, so a `Process` must cope with that.
   The telemetry service stops the providers it had started, also after a panic or
   a `runtime.Goexit` in its preparation, and registers each for that as soon as it
@@ -134,36 +137,40 @@ defaults behave differently.
   providers, as they were. That holds for
   `slog.SetDefault` too, with the `global` logging backend: it is called with the
   providers, no longer in `PreRun`. Everything that can fail in starting a server
-  now fails before that point. When the telemetry service stops, before its
-  providers are stopped, it retires what it published: each of the tracer
-  provider, meter provider and propagator that is still the one this server set
-  is replaced by one that does nothing (a no-op provider, a propagator with no
-  fields), so a process that fails a moment after the publication, or an
-  application that goes on after `Run` returns, is never left with a stopped
-  provider, or with a propagator that carries the baggage and the trace of a call
-  into every request it makes. What was there before is not put back: the SDK
-  binds its default providers to the first provider ever set, for good, and they
-  would go on delegating to one that has stopped. A global that the application, or
-  another server, set since is left alone, whatever order two servers stop in. The
-  default logger is never touched on the way out: the configured logger, and the
-  `log` package that follows it, stay to the end, as in 1.2.0. Publishing
-  and retiring run under one lock for the whole process, so a server that stops
-  cannot overwrite what another server published between its check and its
-  replacement. A start that is abandoned in the middle of its publication, the
-  context having ended, publishes no more and retires what it had published; one
-  that ends between the check and the call publishes, and the shutdown that
-  follows retires it. A propagator that was taken before the server published its
-  own, the default one of the SDK for one, which is bound to the first propagator
-  ever set, injects and extracts nothing once the server has stopped.
-  Two limits of the SDK remain. With two servers in one process, if the one that
-  published last stops first, the globals become providers that do nothing while the
-  other still runs: what the first one's stop took is not given back, and the
+  now fails before that point. What it makes global are providers of its own that delegate to the
+  server's providers (a tracer provider and a meter provider; the propagator is
+  one of its own as well), and when the telemetry service stops, before its
+  providers are stopped, it retires them: from then on they hand out tracers that
+  start no span that records, meters that do nothing and a propagator that injects
+  and extracts nothing, and the tracers and the propagator that were handed out
+  before stop recording and carrying too, without reaching the provider that stops.
+  The instruments of the meter provider stop with it: the SDK's shut down provider
+  has no reader left to export them. A process that fails a moment after the
+  publication, or an application that goes on after `Run` returns, is never left
+  with a provider that records into one that has stopped, or with a propagator
+  that carries the baggage and the trace of a call into every request it makes.
+  **Stopping writes no global.** OpenTelemetry has no compare-and-swap for them,
+  so a write on the way out, even one that first looks at what is there, can
+  overwrite a provider the application installed in the meantime; what is not
+  written cannot be overwritten. What the application, or another server, set
+  after this server published is left as it is, whatever order the stops come in.
+  The default logger is never touched on the way out either: the configured
+  logger, and the `log` package that follows it, stay to the end, as in 1.2.0.
+  Publications are serialized across the servers of a process. A start that is
+  abandoned in the middle of its publication, the context having ended, publishes
+  no more and retires what it had published; one that ends between the check and
+  the call publishes, and the shutdown that follows retires it. The line that says
+  the logger became the default is written after the publication, with no lock
+  held. Two limits of the SDK remain. With two servers in one process, the one
+  that published last owns the globals: if it stops first they are its retired
+  providers, which record nothing, while the other server still runs, and the
   spans that application code starts with `otel.Tracer` are not recorded until it
-  sets a provider of its own; the calls of each server keep their own provider. And a
-  `trace.Tracer` that was taken at package level before the first publication, which
-  the SDK binds to the first provider ever set, stays bound to it: after that
-  server has stopped it records nothing, also in a later `Run` of the same or of
-  another server in the process.
+  sets a provider of its own; the calls of each server keep their own provider. If
+  the one that published first stops first, the later one stays global and live.
+  And a `trace.Tracer` taken at package level before the first publication, which
+  the SDK binds to the first provider ever set, stays bound to the provider of that
+  server: after it has stopped it records nothing, also in a later `Run` of the same
+  or of another server in the process, since the binding is permanent.
 - **The gRPC, gateway, metrics and pprof servers bind their addresses in
   `PreRun`, before they serve, not in `Run`.** An address that is taken now fails
   the start before any process runs, and before the telemetry providers are made
@@ -283,9 +290,15 @@ defaults behave differently.
   copy of it, so one that maps the errors of your domain to codes still finds them.
   A panic that only the outer recovery catches (one in an interceptor passed as a
   server option) gets the panic log line but no `rpc` completion line, as the
-  logging does not see that call. An error whose chain has more than 256 errors in
-  all, or has no end, is not walked for its code: the status it carries itself is
-  used, and `Unknown` otherwise. Accepted limits: a single
+  logging does not see that call. The chain of an error is
+  walked once, by netgex, not by gRPC's `errors.As` and `errors.Is`: the `Is` and
+  `As` methods of your errors are not asked, and a `Unwrap` that does not answer the
+  same twice is asked once. An error whose chain has more than 256 errors in all,
+  or has no end, is not walked further: the status it carries itself is used, and
+  `Unknown` otherwise. These bounds, and the `Internal` answer to an error that
+  panics when it is read, hold with recovery on, which is the default: with
+  `WithRecovery(false)` gRPC reads the error of a call itself, and an error that
+  wraps itself, or panics when it is read, is its problem again. Accepted limits: a single
   `grpc.UnaryInterceptor` or `grpc.StreamInterceptor` server option stands outside
   the recovery, so a panic in it is not recovered; interceptors you pass as
   `grpc.ChainUnaryInterceptor` or `grpc.ChainStreamInterceptor` server options
