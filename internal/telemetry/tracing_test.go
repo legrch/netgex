@@ -10,9 +10,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
@@ -344,4 +346,48 @@ func TestService_GlobalLoggerIsPublishedNotPrepared(t *testing.T) {
 
 	s.Publish()
 	assert.NotSame(t, previous, slog.Default(), "Publish did not replace it")
+}
+
+// batchWorkers counts the goroutines of the SDK's batch span processors.
+func batchWorkers() int {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+	count := 0
+	for _, stack := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(stack, "(*batchSpanProcessor).processQueue") {
+			count++
+		}
+	}
+	return count
+}
+
+// The SDK's providers give up before they stop their workers when the context
+// they are given has ended: the worker then runs for good. A shutdown with an
+// expired context stops it all the same.
+func TestService_ShutdownWithAnExpiredContextStopsTheWorkers(t *testing.T) {
+	before := batchWorkers()
+	s, _ := startTracing(t, false)
+	require.Greater(t, batchWorkers(), before, "the test does not see the worker of the provider")
+
+	expired, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = s.Shutdown(expired)
+
+	require.Eventually(t, func() bool { return batchWorkers() == before }, 5*time.Second, 20*time.Millisecond,
+		"the worker of the provider is still running")
+}
+
+// A failed start rolls back what it had started, and does not leak a worker each
+// time, even when the close timeout is so short that its context has ended.
+func TestService_FailedPreRunStopsItsWorkersWhateverTheCloseTimeout(t *testing.T) {
+	before := batchWorkers()
+	for range 3 {
+		cfg := failingConfig(failingSetups["legacy tracing"])
+		cfg.CloseTimeout = time.Nanosecond
+		s := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), cfg, prometheus.NewRegistry())
+		require.Error(t, s.PreRun(context.Background()))
+	}
+
+	require.Eventually(t, func() bool { return batchWorkers() == before }, 5*time.Second, 20*time.Millisecond,
+		"failed starts leaked the worker of their providers")
 }

@@ -369,7 +369,9 @@ func TestServer_ErrorThatPanicsWhenReadIsAnsweredWithInternal(t *testing.T) {
 // The same for an interceptor of the application, which sits below the middle
 // recovery, and for one passed as a server option, which only the outer one covers.
 func TestServer_InterceptorsErrorsThatPanicWhenReadAreAnsweredWithInternal(t *testing.T) {
-	poison := func(context.Context, any, *grpc.UnaryServerInfo, grpc.UnaryHandler) (any, error) { return nil, noPoison() }
+	poison := func(context.Context, any, *grpc.UnaryServerInfo, grpc.UnaryHandler) (any, error) {
+		return nil, noPoison()
+	}
 	ok := calls{func() error { return nil }}
 
 	for name, option := range map[string]Option{

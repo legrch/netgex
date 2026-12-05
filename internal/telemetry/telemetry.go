@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/trace"
@@ -21,6 +22,10 @@ const (
 	backendOTLP       = "otlp"
 	backendGlobal     = "global"
 )
+
+// expiredShutdownGrace is how long the providers get to stop when the context
+// they were given has ended already.
+const expiredShutdownGrace = 2 * time.Second
 
 // Service represents the telemetry service which handles tracing, metrics, logging, and profiling
 type Service struct {
@@ -149,6 +154,16 @@ func (*Service) Run(ctx context.Context) error {
 // Shutdown gracefully terminates telemetry components
 func (s *Service) Shutdown(ctx context.Context) error {
 	s.logger.Info("shutting down telemetry services")
+
+	// The SDK's providers look at the context before they stop their workers: one
+	// that has ended already makes Shutdown mark the provider as shut down and
+	// return, and the batch processor goes on running for good, with nothing left
+	// that could stop it. They get a short time of their own instead.
+	if ctx.Err() != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), expiredShutdownGrace)
+		defer cancel()
+	}
 
 	var errs []error
 
