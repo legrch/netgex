@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +20,8 @@ import (
 	"go.opentelemetry.io/otel"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc"
 
@@ -166,49 +170,117 @@ func TestService_CallSpansCanBeSwitchedOff(t *testing.T) {
 	assert.Len(t, s.GetUnaryInterceptors(), 1)
 }
 
-// A failed preparation puts the process-wide providers back as it found them, so
-// that nothing keeps calling providers that were just shut down.
-func TestService_FailedPreRunRestoresTheGlobalProviders(t *testing.T) {
-	for name, tune := range map[string]func(*config.Config){
-		"legacy tracing": func(cfg *config.Config) {
-			cfg.Telemetry.Tracing.Enabled = true
-			cfg.Telemetry.Tracing.Backend = "otlp"
-			cfg.Telemetry.Tracing.Endpoint = "127.0.0.1:1"
-		},
-		"legacy metrics": func(cfg *config.Config) {
-			cfg.Telemetry.Metrics.Enabled = true
-			cfg.Telemetry.Metrics.Backend = "otlp"
-			cfg.Telemetry.Metrics.Endpoint = "127.0.0.1:1"
-		},
-		"unified": func(cfg *config.Config) {
-			cfg.Telemetry.OTEL.Enabled = true
-			cfg.Telemetry.OTEL.TracesEnabled = true
-			cfg.Telemetry.OTEL.MetricsEnabled = true
-			cfg.Telemetry.OTEL.Endpoint = "127.0.0.1:1"
-		},
-	} {
+// A failed preparation touches nothing process-wide: it neither replaces a
+// provider that is already there nor leaves its own behind.
+func TestService_FailedPreRunLeavesTheGlobalProvidersAlone(t *testing.T) {
+	for name, tune := range failingSetups {
 		t.Run(name, func(t *testing.T) {
 			tracer, meter, propagators := tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider(), propagation.Baggage{}
-			previous := saveGlobals()
-			t.Cleanup(previous.restore)
 			otel.SetTracerProvider(tracer)
 			otel.SetMeterProvider(meter)
 			otel.SetTextMapPropagator(propagators)
 
-			cfg := config.NewConfig()
-			cfg.Telemetry.Logging.Enabled = false
-			cfg.Telemetry.Profiling.Enabled = true
-			cfg.Telemetry.Profiling.Backend = "no-such-backend"
-			tune(cfg)
-			s := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), cfg, prometheus.NewRegistry())
-
+			s := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), failingConfig(tune), prometheus.NewRegistry())
 			require.ErrorContains(t, s.PreRun(context.Background()), "unsupported profiling backend")
 
-			assert.Equal(t, tracer, otel.GetTracerProvider(), "the tracer provider was left behind")
-			assert.Equal(t, meter, otel.GetMeterProvider(), "the meter provider was left behind")
-			assert.Equal(t, propagators, otel.GetTextMapPropagator(), "the propagators were left behind")
+			assert.Equal(t, tracer, otel.GetTracerProvider(), "the tracer provider was replaced")
+			assert.Equal(t, meter, otel.GetMeterProvider(), "the meter provider was replaced")
+			assert.Equal(t, propagators, otel.GetTextMapPropagator(), "the propagators were replaced")
 		})
 	}
+}
+
+// onMessage is a log handler that runs a function when a message is logged.
+type onMessage struct {
+	slog.Handler
+	message string
+	run     func()
+}
+
+func (h onMessage) Handle(ctx context.Context, record slog.Record) error { //nolint:gocritic // slog.Handler takes the record by value
+	if record.Message == h.message {
+		h.run()
+	}
+	return h.Handler.Handle(ctx, record)
+}
+
+// A server that fails to start after another has installed its providers does
+// not undo them: the other server's providers are installed while this one is
+// still starting, as when two servers start in one process.
+func TestService_FailedPreRunDoesNotOverwriteAHealthyServer(t *testing.T) {
+	healthy := sdktrace.NewTracerProvider()
+	t.Cleanup(func() { _ = healthy.Shutdown(context.Background()) })
+
+	logger := slog.New(onMessage{
+		Handler: slog.NewTextHandler(io.Discard, nil),
+		message: "tracing initialized successfully",
+		run:     func() { otel.SetTracerProvider(healthy) },
+	})
+	s := NewService(logger, failingConfig(failingSetups["legacy tracing"]), prometheus.NewRegistry())
+
+	require.Error(t, s.PreRun(context.Background()))
+
+	assert.Same(t, healthy, otel.GetTracerProvider())
+}
+
+var failingSetups = map[string]func(*config.Config){
+	"legacy tracing": func(cfg *config.Config) {
+		cfg.Telemetry.Tracing.Enabled = true
+		cfg.Telemetry.Tracing.Backend = "otlp"
+		cfg.Telemetry.Tracing.Endpoint = "127.0.0.1:1"
+	},
+	"legacy metrics": func(cfg *config.Config) {
+		cfg.Telemetry.Metrics.Enabled = true
+		cfg.Telemetry.Metrics.Backend = "otlp"
+		cfg.Telemetry.Metrics.Endpoint = "127.0.0.1:1"
+	},
+	"unified": func(cfg *config.Config) {
+		cfg.Telemetry.OTEL.Enabled = true
+		cfg.Telemetry.OTEL.TracesEnabled = true
+		cfg.Telemetry.OTEL.MetricsEnabled = true
+		cfg.Telemetry.OTEL.Endpoint = "127.0.0.1:1"
+	},
+}
+
+// failingConfig is a configuration whose last step, profiling, fails.
+func failingConfig(tune func(*config.Config)) *config.Config {
+	cfg := config.NewConfig()
+	cfg.Telemetry.Logging.Enabled = false
+	cfg.Telemetry.Profiling.Enabled = true
+	cfg.Telemetry.Profiling.Backend = "no-such-backend"
+	tune(cfg)
+	return cfg
+}
+
+const bindingChild = "NETGEX_TELEMETRY_BINDING_CHILD"
+
+// The SDK binds the default providers to the first provider ever set, once. A
+// tracer taken before a failed setup must stay free to follow the one that is
+// set later, not be bound to the failed one. The binding happens once per
+// process, so this runs in a process of its own.
+func TestService_FailedPreRunDoesNotBindTheDefaultProviders(t *testing.T) {
+	if os.Getenv(bindingChild) == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestService_FailedPreRunDoesNotBindTheDefaultProviders$", "-test.count=1")
+		cmd.Env = append(os.Environ(), bindingChild+"=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		assert.Contains(t, string(out), "PASS")
+		return
+	}
+
+	early := otel.Tracer("early") // from the default provider, before anything is set
+
+	s := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)),
+		failingConfig(failingSetups["legacy tracing"]), prometheus.NewRegistry())
+	require.Error(t, s.PreRun(context.Background()))
+
+	recorder := tracetest.NewSpanRecorder()
+	later := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	otel.SetTracerProvider(later)
+
+	_, span := early.Start(context.Background(), "after the failure")
+	span.End()
+	assert.Len(t, recorder.Ended(), 1, "a tracer taken earlier is bound to the provider of the failed setup")
 }
 
 type failingStop struct{ err error }

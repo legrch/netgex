@@ -7,9 +7,6 @@ import (
 	"log/slog"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/metric"
-	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc"
@@ -41,6 +38,9 @@ type Service struct {
 	profiler interface{ Stop() error }
 	// otelProvider is the unified OpenTelemetry provider if enabled
 	otelProvider interface{ Shutdown(context.Context) error }
+	// publish are the changes to the process-wide OpenTelemetry state that PreRun
+	// makes once it has succeeded
+	publish []func()
 	// served is what call metrics may be labeled with; any other method is
 	// recorded as rpcmethod.Unknown
 	served rpcmethod.Set
@@ -68,14 +68,15 @@ func (s *Service) PreRun(ctx context.Context) (err error) {
 
 	// A failure part-way leaves the providers that did start running, with no
 	// one to stop them: the server returns without calling Shutdown on a process
-	// whose preparation failed. They are also the process-wide OpenTelemetry
-	// providers by then, which must not stay pointing at what is about to stop.
-	previous := saveGlobals()
+	// whose preparation failed. Nothing has been published to the process-wide
+	// OpenTelemetry state by then: that happens only once everything is up, so
+	// there is nothing to take back, and a failure cannot overwrite what another
+	// server installed in the meantime.
 	defer func() {
 		if err == nil {
 			return
 		}
-		previous.restore()
+		s.publish = nil
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.config.CloseTimeout)
 		defer cancel()
 		if shutdownErr := s.Shutdown(cleanup); shutdownErr != nil {
@@ -112,7 +113,23 @@ func (s *Service) PreRun(ctx context.Context) (err error) {
 		return fmt.Errorf("failed to set up profiling: %w", err)
 	}
 
+	// Everything is up: now the providers become the process-wide ones
+	for _, set := range s.publish {
+		set()
+	}
+	s.publish = nil
+
 	return nil
+}
+
+// afterPreRun queues a change to the process-wide OpenTelemetry state, which
+// PreRun makes only when everything it sets up has succeeded.
+//
+// It matters because the SDK binds its default providers to the first provider
+// ever set, once, and cannot unbind them: a provider published and then stopped
+// by a later failure would stay behind every tracer taken before it was set.
+func (s *Service) afterPreRun(set func()) {
+	s.publish = append(s.publish, set)
 }
 
 // Run is a no-op for telemetry service as it's passive
@@ -166,50 +183,4 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	default:
 		return errors.Join(errs...)
 	}
-}
-
-// globals are the process-wide OpenTelemetry settings that setting up telemetry
-// replaces.
-type globals struct {
-	tracer      trace.TracerProvider
-	meter       metric.MeterProvider
-	propagators propagation.TextMapPropagator
-}
-
-func saveGlobals() globals {
-	return globals{
-		tracer:      otel.GetTracerProvider(),
-		meter:       otel.GetMeterProvider(),
-		propagators: otel.GetTextMapPropagator(),
-	}
-}
-
-// restore puts the settings back. A provider that was never set is the SDK's
-// delegating default, which forwards to the first real provider ever set, so
-// after a failed setup it forwards to one that has been shut down: it records
-// nothing, as before.
-//
-// Only what has changed is set again: the SDK refuses, and complains about, the
-// default delegating provider being set to itself.
-func (g globals) restore() {
-	if !same(otel.GetTracerProvider(), g.tracer) {
-		otel.SetTracerProvider(g.tracer)
-	}
-	if !same(otel.GetMeterProvider(), g.meter) {
-		otel.SetMeterProvider(g.meter)
-	}
-	if !same(otel.GetTextMapPropagator(), g.propagators) {
-		otel.SetTextMapPropagator(g.propagators)
-	}
-}
-
-// same reports whether two values are equal, and false for a type that cannot
-// be compared, which only costs a harmless second set.
-func same(a, b any) (equal bool) {
-	defer func() {
-		if recover() != nil {
-			equal = false
-		}
-	}()
-	return a == b
 }

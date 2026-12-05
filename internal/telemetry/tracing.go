@@ -87,7 +87,7 @@ func (s *Service) setupTracing(ctx context.Context) error {
 
 	// The global provider serves spans started with otel.Tracer. The spans of
 	// this server's calls use tp itself, whatever the global one becomes.
-	otel.SetTracerProvider(tp)
+	s.afterPreRun(func() { otel.SetTracerProvider(tp) })
 	s.tracer = tp
 	s.traces = tp
 

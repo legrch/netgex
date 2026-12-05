@@ -110,12 +110,14 @@ func (s *Service) setupOTELTracing(
 		sdktrace.WithSampler(sdktrace.TraceIDRatioBased(cfg.SampleRate)),
 	)
 
-	// Set global TracerProvider and propagators
-	otel.SetTracerProvider(tp)
-	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
-		propagation.TraceContext{},
-		propagation.Baggage{},
-	))
+	// Made global by PreRun once everything has succeeded
+	s.afterPreRun(func() {
+		otel.SetTracerProvider(tp)
+		otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+			propagation.TraceContext{},
+			propagation.Baggage{},
+		))
+	})
 
 	s.logger.Info("OTLP tracing initialized",
 		"endpoint", cfg.Endpoint,
@@ -158,8 +160,8 @@ func (s *Service) setupOTELMetrics(
 		metric.WithResource(res),
 	)
 
-	// Set global MeterProvider
-	otel.SetMeterProvider(mp)
+	// Made global by PreRun once everything has succeeded
+	s.afterPreRun(func() { otel.SetMeterProvider(mp) })
 
 	s.logger.Info("OTLP metrics initialized",
 		"endpoint", cfg.Endpoint)

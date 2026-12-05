@@ -62,8 +62,8 @@ func (s *Service) setupMetrics(ctx context.Context) error {
 			metric.WithResource(res),
 		)
 
-		// Set global MeterProvider
-		otel.SetMeterProvider(mp)
+		// Made global by PreRun once everything has succeeded
+		s.afterPreRun(func() { otel.SetMeterProvider(mp) })
 		s.meter = mp
 		s.logger.Info("initialized OTLP metrics exporter", "endpoint", cfg.Endpoint)
 
