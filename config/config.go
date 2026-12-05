@@ -46,6 +46,20 @@ type Config struct {
 	ReflectionEnabled  bool `envconfig:"REFLECTION_ENABLED" default:"true"`
 	HealthCheckEnabled bool `envconfig:"HEALTH_CHECK_ENABLED" default:"true"`
 
+	// RecoveryDisabled lets a panic in a gRPC call end the process. By default
+	// it is recovered, logged, counted and answered with codes.Internal. The
+	// field is a negative so that a Config built by hand keeps the protection.
+	RecoveryDisabled bool `envconfig:"GRPC_RECOVERY_DISABLED" default:"false"`
+	// RequestLogging writes one log line per gRPC call
+	RequestLogging bool `envconfig:"GRPC_REQUEST_LOGGING" default:"false"`
+	// CallSpansDisabled stops the server from recording a span for every gRPC
+	// call, health checks included, while the tracing provider stays up for the
+	// spans the application starts itself. Use it when the application already
+	// records its calls, with otelgrpc for example.
+	CallSpansDisabled bool `envconfig:"GRPC_CALL_SPANS_DISABLED" default:"false"`
+	// SplashDisabled stops the banner printed to stdout at startup
+	SplashDisabled bool `envconfig:"SPLASH_DISABLED" default:"false"`
+
 	// Swagger configuration
 	SwaggerEnabled  bool   `envconfig:"SWAGGER_ENABLED" default:"true"`
 	SwaggerDir      string `envconfig:"SWAGGER_DIR" default:"./api"`

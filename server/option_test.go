@@ -9,26 +9,27 @@ import (
 	"time"
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
-	"github.com/legrch/netgex/config"
 	"github.com/rs/cors"
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/grpc"
+
+	"github.com/legrch/netgex/config"
 )
 
 // mockRegistrar implements service.Registrar
 type mockRegistrar struct{}
 
-func (m *mockRegistrar) RegisterGRPC(*grpc.Server) {}
-func (m *mockRegistrar) RegisterHTTP(ctx context.Context, mux *runtime.ServeMux, endpoint string, opts []grpc.DialOption) error {
+func (*mockRegistrar) RegisterGRPC(*grpc.Server) {}
+func (*mockRegistrar) RegisterHTTP(_ context.Context, _ *runtime.ServeMux, _ string, _ []grpc.DialOption) error {
 	return nil
 }
 
 // mockProcess implements Process
 type mockProcess struct{}
 
-func (m *mockProcess) PreRun(ctx context.Context) error   { return nil }
-func (m *mockProcess) Run(ctx context.Context) error      { return nil }
-func (m *mockProcess) Shutdown(ctx context.Context) error { return nil }
+func (*mockProcess) PreRun(_ context.Context) error   { return nil }
+func (*mockProcess) Run(_ context.Context) error      { return nil }
+func (*mockProcess) Shutdown(_ context.Context) error { return nil }
 
 func TestWithLogger(t *testing.T) {
 	// Arrange
@@ -108,10 +109,10 @@ func TestWithGRPCServerOptions(t *testing.T) {
 func TestWithGRPCUnaryInterceptors(t *testing.T) {
 	// Arrange
 	s := &Server{}
-	interceptor1 := func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+	interceptor1 := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		return handler(ctx, req)
 	}
-	interceptor2 := func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+	interceptor2 := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		return handler(ctx, req)
 	}
 
@@ -126,10 +127,10 @@ func TestWithGRPCUnaryInterceptors(t *testing.T) {
 func TestWithGRPCStreamInterceptors(t *testing.T) {
 	// Arrange
 	s := &Server{}
-	interceptor1 := func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	interceptor1 := func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		return handler(srv, ss)
 	}
-	interceptor2 := func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	interceptor2 := func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		return handler(srv, ss)
 	}
 
@@ -145,7 +146,9 @@ func TestWithGatewayMuxOptions(t *testing.T) {
 	// Arrange
 	s := &Server{}
 	opt1 := runtime.WithMarshalerOption("application/json", &runtime.JSONPb{})
-	opt2 := runtime.WithErrorHandler(func(ctx context.Context, mux *runtime.ServeMux, marshaler runtime.Marshaler, w http.ResponseWriter, r *http.Request, err error) {
+	opt2 := runtime.WithErrorHandler(func(
+		_ context.Context, _ *runtime.ServeMux, _ runtime.Marshaler, _ http.ResponseWriter, _ *http.Request, _ error,
+	) {
 	})
 
 	// Act
@@ -226,6 +229,20 @@ func TestConfigShortcuts(t *testing.T) {
 			option: WithHealthCheck(false),
 			validate: func(t *testing.T, s *Server) {
 				assert.False(t, s.cfg.HealthCheckEnabled)
+			},
+		},
+		{
+			name:   "WithRequestLogging on",
+			option: WithRequestLogging(true),
+			validate: func(t *testing.T, s *Server) {
+				assert.True(t, s.cfg.RequestLogging)
+			},
+		},
+		{
+			name:   "WithRequestLogging off",
+			option: func(s *Server) { s.cfg.RequestLogging = true; WithRequestLogging(false)(s) },
+			validate: func(t *testing.T, s *Server) {
+				assert.False(t, s.cfg.RequestLogging)
 			},
 		},
 		{

@@ -1,0 +1,72 @@
+package interceptor
+
+import (
+	"context"
+	"log/slog"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/legrch/netgex/internal/rpcstatus"
+)
+
+// UnaryLogging writes one line per unary call: method, code and duration.
+// Messages and metadata are never logged.
+func UnaryLogging(logger *slog.Logger) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		var resp any
+		err := logged(ctx, logger, info.FullMethod, func() (err error) {
+			resp, err = next(ctx, req)
+			return err
+		})
+		return resp, err
+	}
+}
+
+// StreamLogging writes one line per streaming call, when the stream ends.
+func StreamLogging(logger *slog.Logger) grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) error {
+		return logged(ss.Context(), logger, info.FullMethod, func() error { return next(srv, ss) })
+	}
+}
+
+// logged runs the call and writes its line. A panic that unwinds through here, from
+// an interceptor or a handler further in, still gets its line: the call ends as an
+// Internal error, which the recovery outside tells the observer once it has
+// recovered the panic, and the panic goes on to it.
+func logged(ctx context.Context, logger *slog.Logger, method string, call func() error) error {
+	start := time.Now()
+	returned := false
+	defer func() {
+		if !returned {
+			_ = logCall(ctx, logger, method, start, status.Error(codes.Internal, "internal error"))
+		}
+	}()
+	err := call()
+	returned = true
+	return logCall(ctx, logger, method, start, err)
+}
+
+// logCall writes the line of a call once the call has been answered, and returns
+// err as it is. The error is not read here: the recovery that stands outside reads
+// it, once, and tells what was made of it, so the code logged is the one on the
+// wire. Without that recovery the error is read here, once.
+func logCall(ctx context.Context, logger *slog.Logger, method string, start time.Time, err error) error {
+	duration := time.Since(start)
+	rpcstatus.Observe(ctx, err, func(rep rpcstatus.Report) {
+		code := rep.Status.Code()
+
+		// Codes that mean the server failed, as opposed to refusing a request
+		level := slog.LevelInfo
+		switch code {
+		case codes.Internal, codes.Unknown, codes.DataLoss, codes.Unavailable:
+			level = slog.LevelError
+		}
+		writeSafely(func() {
+			logger.Log(ctx, level, "rpc", "method", method, "code", code.String(), "duration", duration)
+		})
+	})
+	return err
+}

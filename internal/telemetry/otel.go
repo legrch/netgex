@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/legrch/netgex/config"
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
@@ -15,6 +13,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.21.0"
+
+	"github.com/legrch/netgex/config"
 )
 
 // setupOTEL configures the unified OpenTelemetry provider
@@ -50,20 +50,16 @@ func (s *Service) setupOTEL(ctx context.Context) error {
 
 	// Set up tracing if enabled
 	if cfg.TracesEnabled {
-		traceProvider, err := s.setupOTELTracing(ctx, cfg, res, headers)
-		if err != nil {
+		if _, err := s.setupOTELTracing(ctx, &cfg, res, headers); err != nil {
 			return fmt.Errorf("failed to set up OTEL tracing: %w", err)
 		}
-		s.tracer = traceProvider
 	}
 
 	// Set up metrics if enabled
 	if cfg.MetricsEnabled {
-		meterProvider, err := s.setupOTELMetrics(ctx, cfg, res, headers)
-		if err != nil {
+		if _, err := s.setupOTELMetrics(ctx, &cfg, res, headers); err != nil {
 			return fmt.Errorf("failed to set up OTEL metrics: %w", err)
 		}
-		s.meter = meterProvider
 	}
 
 	// TODO: Set up logging if enabled when OTLP logging is fully supported
@@ -75,7 +71,7 @@ func (s *Service) setupOTEL(ctx context.Context) error {
 // setupOTELTracing configures OpenTelemetry tracing
 func (s *Service) setupOTELTracing(
 	ctx context.Context,
-	cfg config.OTELConfig,
+	cfg *config.OTELConfig,
 	res *resource.Resource,
 	headers map[string]string,
 ) (*sdktrace.TracerProvider, error) {
@@ -108,12 +104,18 @@ func (s *Service) setupOTELTracing(
 		sdktrace.WithSampler(sdktrace.TraceIDRatioBased(cfg.SampleRate)),
 	)
 
-	// Set global TracerProvider and propagators
-	otel.SetTracerProvider(tp)
-	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
-		propagation.TraceContext{},
-		propagation.Baggage{},
-	))
+	// The service stops it, from the moment it exists, whatever happens next
+	s.tracer = tp
+	s.traces = tp
+
+	// Made global by PreRun once everything has succeeded
+	s.afterPreRun(kindTracer, func() func() { return publishTracerProvider(tp) })
+	s.afterPreRun(kindPropagator, func() func() {
+		return publishPropagator(propagation.NewCompositeTextMapPropagator(
+			propagation.TraceContext{},
+			propagation.Baggage{},
+		))
+	})
 
 	s.logger.Info("OTLP tracing initialized",
 		"endpoint", cfg.Endpoint,
@@ -125,7 +127,7 @@ func (s *Service) setupOTELTracing(
 // setupOTELMetrics configures OpenTelemetry metrics
 func (s *Service) setupOTELMetrics(
 	ctx context.Context,
-	cfg config.OTELConfig,
+	cfg *config.OTELConfig,
 	res *resource.Resource,
 	headers map[string]string,
 ) (*metric.MeterProvider, error) {
@@ -156,8 +158,11 @@ func (s *Service) setupOTELMetrics(
 		metric.WithResource(res),
 	)
 
-	// Set global MeterProvider
-	otel.SetMeterProvider(mp)
+	// The service stops it, from the moment it exists, whatever happens next
+	s.meter = mp
+
+	// Made global by PreRun once everything has succeeded
+	s.afterPreRun(kindMeter, func() func() { return publishMeterProvider(mp) })
 
 	s.logger.Info("OTLP metrics initialized",
 		"endpoint", cfg.Endpoint)

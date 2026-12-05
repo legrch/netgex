@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/sdk/resource"
@@ -37,7 +36,7 @@ func (s *Service) setupTracing(ctx context.Context) error {
 
 	// Configure based on backend type
 	switch cfg.Backend {
-	case "otlp":
+	case backendOTLP:
 		// Create OTLP exporter
 		opts := []otlptracehttp.Option{
 			otlptracehttp.WithEndpoint(cfg.Endpoint),
@@ -85,9 +84,13 @@ func (s *Service) setupTracing(ctx context.Context) error {
 		sdktrace.WithSampler(sdktrace.TraceIDRatioBased(cfg.SampleRate)),
 	)
 
-	// Set global TracerProvider
-	otel.SetTracerProvider(tp)
+	// The service stops it, from the moment it exists, whatever happens next
 	s.tracer = tp
+	s.traces = tp
+
+	// The global provider serves spans started with otel.Tracer. The spans of
+	// this server's calls use tp itself, whatever the global one becomes.
+	s.afterPreRun(kindTracer, func() func() { return publishTracerProvider(tp) })
 
 	s.logger.Info("tracing initialized successfully",
 		"backend", cfg.Backend,

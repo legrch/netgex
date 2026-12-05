@@ -14,7 +14,7 @@ tasks:
   tools:setup:
     desc: Set up tool dependencies in go.mod
     cmds:
-      - go get -tool github.com/golangci/golangci-lint/cmd/golangci-lint@v1.58.1
+      - go get -tool github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.8
       - go get -tool github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-grpc-gateway@v2.19.1
       - go get -tool google.golang.org/protobuf/cmd/protoc-gen-go@v1.32.0
       - go get -tool google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.3.0

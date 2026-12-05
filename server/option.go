@@ -1,14 +1,18 @@
 package server
 
 import (
+	"context"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/rs/cors"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
 
 	"github.com/legrch/netgex/config"
+	"github.com/legrch/netgex/internal/interceptor"
 	"github.com/legrch/netgex/service"
 )
 
@@ -22,17 +26,29 @@ func WithLogger(logger *slog.Logger) Option {
 	}
 }
 
-// WithConfig sets the configuration for the Server
+// WithConfig sets the configuration for the Server. It replaces the whole
+// configuration, including everything an option such as WithGRPCAddress or
+// WithRecovery has set before it, so pass it first, ahead of the switches.
 func WithConfig(config *config.Config) Option {
 	return func(s *Server) {
 		s.cfg = config
 	}
 }
 
-// WithServices sets the service implementations
+// WithServices sets the service implementations.
+// It replaces anything set by an earlier call; see WithAdditionalServices.
 func WithServices(services ...service.Registrar) Option {
 	return func(s *Server) {
 		s.services = services
+	}
+}
+
+// WithAdditionalServices adds service implementations to those already set,
+// in call order. A later WithServices discards them.
+func WithAdditionalServices(services ...service.Registrar) Option {
+	return func(s *Server) {
+		// Clip, so that appending never writes into a slice the caller owns
+		s.services = append(slices.Clip(s.services), services...)
 	}
 }
 
@@ -43,35 +59,89 @@ func WithProcesses(processes ...Process) Option {
 	}
 }
 
-// WithGRPCServerOptions sets additional options for the gRPC server
+// WithGRPCServerOptions sets additional options for the gRPC server.
+// It replaces anything set by an earlier call; see WithAdditionalGRPCServerOptions.
+//
+// A grpc.ChainUnaryInterceptor or grpc.ChainStreamInterceptor passed here runs
+// inside the request logging and the outer recovery, and what it returns is what
+// they report. A single grpc.UnaryInterceptor or grpc.StreamInterceptor stands
+// outside all of it: it sees the final status, and an error it changes afterwards
+// reaches the caller but not the log or the metrics. Remap errors in
+// WithGRPCUnaryInterceptors or in a chained interceptor.
 func WithGRPCServerOptions(options ...grpc.ServerOption) Option {
 	return func(s *Server) {
 		s.grpcServerOptions = options
 	}
 }
 
-// WithGRPCUnaryInterceptors sets the unary interceptors for the gRPC server
+// WithAdditionalGRPCServerOptions adds gRPC server options to those already set,
+// in call order. A later WithGRPCServerOptions discards them.
+func WithAdditionalGRPCServerOptions(options ...grpc.ServerOption) Option {
+	return func(s *Server) {
+		// Clip, so that appending never writes into a slice the caller owns
+		s.grpcServerOptions = append(slices.Clip(s.grpcServerOptions), options...)
+	}
+}
+
+// WithGRPCUnaryInterceptors sets the unary interceptors for the gRPC server.
+// It replaces anything set by an earlier call; see WithAdditionalGRPCUnaryInterceptors.
 func WithGRPCUnaryInterceptors(interceptors ...grpc.UnaryServerInterceptor) Option {
 	return func(s *Server) {
 		s.grpcUnaryServerInterceptors = interceptors
 	}
 }
 
-// WithGRPCStreamInterceptors sets the stream interceptors for the gRPC server
+// WithAdditionalGRPCUnaryInterceptors adds unary interceptors after those
+// already set,
+// in call order. A later WithGRPCUnaryInterceptors discards them.
+func WithAdditionalGRPCUnaryInterceptors(interceptors ...grpc.UnaryServerInterceptor) Option {
+	return func(s *Server) {
+		// Clip, so that appending never writes into a slice the caller owns
+		s.grpcUnaryServerInterceptors = append(slices.Clip(s.grpcUnaryServerInterceptors), interceptors...)
+	}
+}
+
+// WithGRPCStreamInterceptors sets the stream interceptors for the gRPC server.
+// It replaces anything set by an earlier call; see WithAdditionalGRPCStreamInterceptors.
 func WithGRPCStreamInterceptors(interceptors ...grpc.StreamServerInterceptor) Option {
 	return func(s *Server) {
 		s.grpcStreamServerInterceptors = interceptors
 	}
 }
 
-// WithGatewayMuxOptions sets the ServeMux options for the gateway server
+// WithAdditionalGRPCStreamInterceptors adds stream interceptors after those
+// already set,
+// in call order. A later WithGRPCStreamInterceptors discards them.
+func WithAdditionalGRPCStreamInterceptors(interceptors ...grpc.StreamServerInterceptor) Option {
+	return func(s *Server) {
+		// Clip, so that appending never writes into a slice the caller owns
+		s.grpcStreamServerInterceptors = append(slices.Clip(s.grpcStreamServerInterceptors), interceptors...)
+	}
+}
+
+// WithGatewayMuxOptions sets the ServeMux options for the gateway server.
+// It replaces anything set by an earlier call; see WithAdditionalGatewayMuxOptions.
 func WithGatewayMuxOptions(options ...runtime.ServeMuxOption) Option {
 	return func(s *Server) {
 		s.gwServerMuxOptions = options
 	}
 }
 
-// WithGatewayCORS enables CORS with the specified options for the gateway
+// WithAdditionalGatewayMuxOptions adds ServeMux options to those already set,
+// in call order. A later WithGatewayMuxOptions discards them.
+func WithAdditionalGatewayMuxOptions(options ...runtime.ServeMuxOption) Option {
+	return func(s *Server) {
+		// Clip, so that appending never writes into a slice the caller owns
+		s.gwServerMuxOptions = append(slices.Clip(s.gwServerMuxOptions), options...)
+	}
+}
+
+// WithGatewayCORS enables CORS with the specified options for the gateway.
+//
+// Without this option the gateway sends no CORS headers at all. With it, a zero
+// cors.Options{} allows every origin: set AllowedOrigins to restrict them.
+//
+//nolint:gocritic // part of the public API, which takes the options by value
 func WithGatewayCORS(options cors.Options) Option {
 	return func(s *Server) {
 		s.gwCORSEnabled = true
@@ -151,6 +221,106 @@ func WithHealthCheck(enabled bool) Option {
 	}
 }
 
+// WithRecovery enables or disables panic recovery for gRPC calls. It is on by
+// default and wraps the handlers and interceptors: a panic is logged with its
+// value and stack, counted in netgex_grpc_panics_total and answered with
+// codes.Internal. Alert on that counter, because the process no longer restarts
+// on such a bug, and keep secrets and personal data out of panic values. The one
+// exception is a grpc.UnaryInterceptor or grpc.StreamInterceptor passed as a
+// server option, which gRPC runs outside every chain. Goroutines a handler
+// starts, and the decoding of requests and encoding of responses, are outside
+// recovery too: a panic there still ends the process. Turn recovery off to let a
+// panic end the process.
+//
+// The recovery sits next to the handler, so an interceptor of your own, such as
+// a recovery or error-reporting one, sees the Internal error it returns and
+// never the panic. Use WithPanicHandler to report panics, or turn recovery off
+// to get the flow of earlier versions back.
+func WithRecovery(enabled bool) Option {
+	return func(s *Server) {
+		s.cfg.RecoveryDisabled = !enabled
+	}
+}
+
+// WithPanicHandler sets a function that the built-in recovery calls with every
+// panic it recovers, with the full method name and the panic value, after the
+// panic has been logged and counted and before the caller gets codes.Internal.
+// It is the place to report panics to an error tracker: an interceptor of your
+// own never sees them, because the recovery sits next to the handler.
+//
+// The function runs on the goroutine of the panicking call, from inside the
+// recovery, so it can capture debug.Stack() and the stack is that of the panic.
+// PanicStack(ctx) returns the stack of the panic from the context it is given: for
+// a panic that happened while the error of a call was read, in a method of the
+// error, debug.Stack() is the stack of the recovery, which is not where the
+// panic was. Keep it short. A panic in it is logged as a warning and dropped. It has no
+// effect with WithRecovery(false). The panic value may hold secrets or personal
+// data; do not pass it on unfiltered.
+func WithPanicHandler(handler func(ctx context.Context, method string, p any)) Option {
+	return func(s *Server) {
+		s.panicHandler = handler
+	}
+}
+
+// WithRequestLogging enables or disables logging one line per gRPC call through
+// the server's logger:
+// "rpc" with the method, code and duration, at error level for Internal,
+// Unknown, DataLoss and Unavailable. Messages and metadata are never logged. The
+// line reports what the handler chain returned: a call gRPC refuses before it,
+// such as an unknown method or an undecodable request, is not logged, and a
+// failure to send the response afterwards does not show. A
+// grpc.UnaryInterceptor or grpc.StreamInterceptor passed as a server option
+// runs outside it: a call that interceptor refuses is not logged.
+func WithRequestLogging(enabled bool) Option {
+	return func(s *Server) {
+		s.cfg.RequestLogging = enabled
+	}
+}
+
+// WithCallSpans enables or disables the span that the server records for every
+// gRPC call when tracing is on, health checks included. It is on by default.
+// Turn it off to keep the tracing provider, and the spans of your own code, while
+// something else records the calls, such as otelgrpc.
+func WithCallSpans(enabled bool) Option {
+	return func(s *Server) {
+		s.cfg.CallSpansDisabled = !enabled
+	}
+}
+
+// WithHealthServer enables health checks served by the given health service,
+// which netgex registers, so the application can set statuses on it. When the
+// server starts to stop, netgex calls its Shutdown method: every status turns
+// NOT_SERVING and stays so. Use a new one for every Run.
+func WithHealthServer(healthServer *health.Server) Option {
+	return func(s *Server) {
+		s.cfg.HealthCheckEnabled = true
+		s.healthServer = healthServer
+	}
+}
+
+// WithPprof enables or disables the pprof server. It is on by default.
+func WithPprof(enabled bool) Option {
+	return func(s *Server) {
+		s.cfg.PprofEnabled = enabled
+	}
+}
+
+// WithSwagger enables or disables the Swagger UI. It is on by default, and
+// WithSwaggerDir and WithSwaggerBasePath turn it back on.
+func WithSwagger(enabled bool) Option {
+	return func(s *Server) {
+		s.cfg.SwaggerEnabled = enabled
+	}
+}
+
+// WithSplash enables or disables the banner printed to stdout at startup. It is
+// on by default; turn it off where stdout carries structured logs.
+func WithSplash(enabled bool) Option {
+	return func(s *Server) {
+		s.cfg.SplashDisabled = !enabled
+	}
+}
+
 // WithSwaggerDir sets the directory containing swagger files
 func WithSwaggerDir(dir string) Option {
 	return func(s *Server) {
@@ -175,7 +345,7 @@ func WithTelemetry() Option {
 }
 
 // WithTracingBackend configures which tracing backend to use
-func WithTracingBackend(backend string, endpoint string) Option {
+func WithTracingBackend(backend, endpoint string) Option {
 	return func(s *Server) {
 		s.telemetryEnabled = true
 		s.cfg.Telemetry.Tracing.Enabled = true
@@ -185,7 +355,7 @@ func WithTracingBackend(backend string, endpoint string) Option {
 }
 
 // WithMetricsBackend configures which metrics backend to use
-func WithMetricsBackend(backend string, endpoint string) Option {
+func WithMetricsBackend(backend, endpoint string) Option {
 	return func(s *Server) {
 		s.telemetryEnabled = true
 		s.cfg.Telemetry.Metrics.Enabled = true
@@ -195,7 +365,7 @@ func WithMetricsBackend(backend string, endpoint string) Option {
 }
 
 // WithProfilingBackend configures which profiling backend to use
-func WithProfilingBackend(backend string, endpoint string) Option {
+func WithProfilingBackend(backend, endpoint string) Option {
 	return func(s *Server) {
 		s.telemetryEnabled = true
 		s.cfg.Telemetry.Profiling.Enabled = true
@@ -215,3 +385,10 @@ func WithOTEL(endpoint string, insecure bool) Option {
 		s.cfg.Telemetry.OTEL.MetricsEnabled = true
 	}
 }
+
+// PanicStack returns the stack of the panic that a function passed to
+// WithPanicHandler is being called for, taken from the context it is given, and nil
+// for any other context. Unlike debug.Stack(), it is the stack of the site of the
+// panic when the panic was in a method of an error that was read after the call
+// returned, which the recovery has to re-raise to handle it.
+func PanicStack(ctx context.Context) []byte { return interceptor.PanicStack(ctx) }

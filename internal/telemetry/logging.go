@@ -6,7 +6,12 @@ import (
 	"io"
 	"log/slog"
 	"os"
+
+	"github.com/legrch/netgex/internal/safelog"
 )
+
+// logFileMode is the permission a log file is created with
+const logFileMode = 0o666
 
 // setupLogging configures structured logging based on the provided configuration
 func (s *Service) setupLogging(_ context.Context) error {
@@ -28,9 +33,8 @@ func (s *Service) setupLogging(_ context.Context) error {
 		)
 
 		// Set as default logger if requested
-		if cfg.Backend == "global" {
-			slog.SetDefault(s.logger)
-			s.logger.Info("setting logger as global default")
+		if cfg.Backend == backendGlobal {
+			s.defaultLogger = safelog.Inner(s.logger)
 		}
 
 		s.logger.Info("using existing logger provided via WithLogger")
@@ -57,7 +61,7 @@ func (s *Service) setupLogging(_ context.Context) error {
 
 	// Configure file output if specified
 	if cfg.FilePath != "" {
-		file, err := os.OpenFile(cfg.FilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
+		file, err := os.OpenFile(cfg.FilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, logFileMode)
 		if err != nil {
 			return fmt.Errorf("failed to open log file: %w", err)
 		}
@@ -86,12 +90,12 @@ func (s *Service) setupLogging(_ context.Context) error {
 	s.logger = logger
 
 	// Set as global default logger if requested
-	if cfg.Backend == "global" {
-		slog.SetDefault(logger)
+	if cfg.Backend == backendGlobal {
+		s.defaultLogger = safelog.Inner(logger)
 	}
 
 	// If we're using a backend like OTLP, we'd configure it here
-	if cfg.Backend == "otlp" && cfg.Endpoint != "" {
+	if cfg.Backend == backendOTLP && cfg.Endpoint != "" {
 		// OTLP logging setup would go here when OpenTelemetry
 		// fully supports the log bridge for Go
 		s.logger.Info("OTLP logging is not fully supported yet in Go OTel SDK")

@@ -22,7 +22,30 @@ jobs:
       run: go build -v ./...
 
     - name: Test
-      run: go test -v ./...
+      run: go test -race -v ./...
+
+  # The same tests against the latest OpenTelemetry release, to show breakage that
+  # depends on its version. It reports and does not block: the supported floor is
+  # the version in go.mod.
+  otel-latest:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+    - uses: actions/checkout@v3
+
+    - name: Set up Go
+      uses: actions/setup-go@v4
+      with:
+        go-version: 'stable'
+        check-latest: true
+
+    - name: Use the latest OpenTelemetry
+      run: |
+        go get $(go list -m all | awk '{print $1}' | grep '^go.opentelemetry.io/otel' | sed 's/$/@latest/')
+        go mod tidy
+
+    - name: Test
+      run: go test -race -v ./...
 
   lint:
     runs-on: ubuntu-latest
@@ -39,9 +62,9 @@ jobs:
       run: go mod download
       
     - name: golangci-lint
-      uses: golangci/golangci-lint-action@v3
+      uses: golangci/golangci-lint-action@v6
       with:
-        version: v1.58.1
+        version: v1.64.8
         args: --config=.golangci-lint.yml
         install-mode: binary
         skip-cache: true 

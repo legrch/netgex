@@ -257,3 +257,84 @@ srv := server.New(
     server.WithProfilingBackend("pyroscope", "http://pyroscope:4040"),
 )
 ``` 
+## The `global` logging backend and package `log`
+
+With `LOGGING_BACKEND=global` the server makes its logger the default one with
+`slog.SetDefault` once it has started. `slog.SetDefault` also redirects package
+`log` into that logger, unless the logger's handler is slog's own default handler.
+The server publishes the handler of your logger, with the service attributes, and
+not the guarded wrapper it uses for its own lines.
+
+There is a trap in slog itself: a handler that writes **through package `log`**
+(for example one that calls `log.Print`, or the handler of a process that never
+configured one, while `log`'s output is redirected into the default logger)
+deadlocks inside slog once it is the default: `log.Print` holds the lock of package
+`log` while it calls the redirected output, which calls the handler, which calls
+`log.Print` again. Do not use the `global` backend with such a handler; give the
+server a handler that writes to a file or a descriptor of its own.
+
+The servers of a process call `slog.SetDefault` one at a time, under a lock that is
+held for nothing else and never together with the lock of the publications. One that
+is stuck there, behind a writer that holds the lock of package `log` for good, holds
+up only the servers that set the default logger after it; no server is kept from
+publishing its providers.
+
+## OpenTelemetry globals and the error handler
+
+The first server of a process installs three objects of netgex into the
+OpenTelemetry globals: a tracer provider, a meter provider and a propagator that
+delegate to the providers of the server that published last. Every later server,
+and every stop, only changes what they delegate to; the globals are written once
+per process, with no lock of netgex held. A server that needs a global that another
+is still writing waits for it, until its context ends, before its workers start. A
+provider the application set before the first server published is replaced for
+good, and one it sets afterwards makes the following servers non-global.
+
+There is a trap in OpenTelemetry itself (v1.35): when the first provider is set,
+it reports the invalid instruments it had buffered to the error handler while it
+holds its own delegate lock. An error handler that calls `otel.Meter` (to count
+the errors, say) then waits for that lock, and the setter never returns. Do not
+create instruments from the error handler: create them first, or count with an
+atomic. netgex confines the damage to OpenTelemetry: no lock of netgex is held, so every
+`Shutdown` goes on while one setter is stuck, and a server that waits for it gives
+up when its context ends.
+
+A second limit of OpenTelemetry: it hands the package-level meters and instruments
+taken before any provider was set over to the first provider, once, inside the setter,
+and reports every instrument the provider refuses to your error handler there (by
+default, a line through package `log`, so into your default logger). If that handler,
+or the log handler behind it, panics or ends the goroutine with `runtime.Goexit`
+during that first handover, it stops where it is and is not repeated: the instruments
+still waiting stay disconnected for good. netgex does not intercept this, and the fix
+belongs in your handlers: they must not panic or exit there.
+
+Each global is written once: a setter that does not return marks it failed for the
+rest of the process, and the servers that follow publish nothing for it and run with
+their own providers. The first server publishes its providers and then writes, so
+the handover above reaches its meter provider; a server that waits for it publishes
+after the write, and one that gives up while it waits was never current.
+
+Observable instruments (and `RegisterCallback`) stay with the meter provider that
+created them: register the callback on instruments of one provider and one meter
+scope (name, version, schema URL and attributes alike). A mix of providers or scopes,
+or an instrument of a meter without a provider, makes `RegisterCallback` return an
+error with a registration that is safe to `Unregister`, and registers nothing.
+
+### What netgex guards, and what it cannot
+
+netgex guards a panic in a log handler it calls (the record is dropped), in the
+`Error`, `Unwrap` or `GRPCStatus` method of an error it reads, and in `PreRun` (the
+processes prepared before it are stopped, the addresses released, and the panic goes
+on to the caller of `Run`).
+
+It does not guard, and these end the program as in 1.2.0: a panic in `Process.Run` or
+`Process.Shutdown`, in a `RegisterHTTP` registrar (it runs inside the gateway's `Run`),
+or in the OpenTelemetry error handler on a goroutine of the SDK, an exporter or a
+reader. Recovering them would hide a crash, so they end the program as a panic in any
+goroutine of the Go runtime does.
+
+Handlers must return: a log handler or an `Error` method that blocks for good holds up
+the step that called it, and netgex puts no time limit on a log call. And
+`runtime.Goexit` cannot be intercepted in Go: a log handler, an
+`Error`/`Unwrap`/`GRPCStatus` method or a process that ends a goroutine of netgex's
+with it is unsupported, and resources may then not be released.

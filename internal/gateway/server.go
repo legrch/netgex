@@ -2,12 +2,15 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
@@ -17,17 +20,13 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/encoding/protojson"
 
+	"github.com/legrch/netgex/internal/errjoin"
+	"github.com/legrch/netgex/internal/safelog"
 	"github.com/legrch/netgex/service"
 )
 
 // HeaderMatcherFunc is a function for matching headers in gRPC gateway
 type HeaderMatcherFunc = func(string) (string, bool)
-
-// HTTPServer exposes the listener this gateway will serve with, so a caller can
-// ASK what budget it ended up with instead of trusting that an option arrived.
-// Read-only by intent: the pointer is the live server, and callers configure it
-// through options.
-func (s *Server) HTTPServer() *http.Server { return s.server }
 
 // WithTimeouts sets the HTTP transport budgets on the gateway's own server.
 //
@@ -65,7 +64,27 @@ type Server struct {
 	swaggerDir            string
 	swaggerBasePath       string
 	jsonConfig            *JSONConfig
+	// drained is done once the HTTP drain is over. The backend gRPC connections
+	// end with it, not with the Run context, which is canceled when shutdown
+	// begins and would cut the requests still in flight.
+	drained     context.Context
+	markDrained context.CancelFunc
+	// serving, when set, is closed once the gRPC server serves: Run registers the
+	// handlers after that
+	serving <-chan struct{}
+	// registered is closed once the services are registered
+	registered     chan struct{}
+	registeredOnce sync.Once
+	// listener is bound in PreRun, so that an address that is taken fails the
+	// start before anything is published or started
+	listener net.Listener
 }
+
+// HTTPServer exposes the listener this gateway will serve with, so a caller can
+// ASK what budget it ended up with instead of trusting that an option arrived.
+// Read-only by intent: the pointer is the live server, and callers configure it
+// through options.
+func (s *Server) HTTPServer() *http.Server { return s.server }
 
 // NewServer creates a new gRPC-Gateway server
 func NewServer(
@@ -88,7 +107,9 @@ func NewServer(
 			ReadHeaderTimeout: 5 * time.Second,
 		},
 		jsonConfig: DefaultJSONConfig(),
+		registered: make(chan struct{}),
 	}
+	s.drained, s.markDrained = context.WithCancel(context.Background())
 
 	// Apply options
 	for _, opt := range opts {
@@ -96,6 +117,16 @@ func NewServer(
 	}
 
 	return s
+}
+
+// WithServing sets the signal that the gRPC server the gateway talks to is
+// serving, which is when the services are registered on the gateway: a registrar
+// may call that server, and a call made before it serves waits for a handshake
+// that does not begin until then. Without it the gateway registers at once.
+func WithServing(serving <-chan struct{}) Option {
+	return func(s *Server) {
+		s.serving = serving
+	}
 }
 
 // WithServices sets the service registrars for the gateway
@@ -157,13 +188,29 @@ func WithJSONConfig(config *JSONConfig) Option {
 	}
 }
 
-// PreRun prepares the gateway server
-func (*Server) PreRun(_ context.Context) error {
+// PreRun binds the address of the gateway server. The services are registered on
+// it in Run, once the gRPC server is up: a registrar may talk to that server, to
+// dial it and wait for its readiness for one, which it cannot while the server has
+// not begun to serve.
+func (s *Server) PreRun(_ context.Context) error {
+	lis, err := net.Listen("tcp", s.server.Addr)
+	if err != nil {
+		return fmt.Errorf("gateway server error: %w", err)
+	}
+	s.listener = lis
+
 	return nil
 }
 
-// Run starts the gRPC-Gateway server
-func (s *Server) Run(ctx context.Context) error {
+// Registered returns a channel that is closed once the services are registered on
+// the gateway, which Run does before it serves. It is never closed when the
+// registration fails: Run returns the error.
+func (s *Server) Registered() <-chan struct{} { return s.registered }
+
+// prepare creates the handler of the server and registers the services on it.
+func (s *Server) prepare(ctx context.Context) error {
+	s.logger.Info("registering the gateway handlers", "grpc_address", s.grpcAddress)
+
 	// Create JSON marshaling options
 	jsonOpts := runtime.WithMarshalerOption(runtime.MIMEWildcard, &runtime.JSONPb{
 		MarshalOptions: protojson.MarshalOptions{
@@ -187,12 +234,23 @@ func (s *Server) Run(ctx context.Context) error {
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 	}
 
+	// Generated handlers close their backend connection when this context is
+	// done, so it keeps the values of ctx and ends only after the drain.
+	backendCtx, closeBackends := context.WithCancel(context.WithoutCancel(ctx))
+	context.AfterFunc(s.drained, closeBackends)
+
+	// While the handlers are being registered, ctx still cancels the work
+	detach := context.AfterFunc(ctx, closeBackends)
+
 	// Register all service handlers
 	for _, registrar := range s.registrars {
-		if err := registrar.RegisterHTTP(ctx, gwmux, s.grpcAddress, opts); err != nil {
-			return fmt.Errorf("failed to register gateway: %w", err)
+		if err := registrar.RegisterHTTP(backendCtx, gwmux, s.grpcAddress, opts); err != nil {
+			detach()
+			closeBackends()
+			return errjoin.Wrap("failed to register gateway", err)
 		}
 	}
+	detach()
 
 	// Create root HTTP mux
 	mux := http.NewServeMux()
@@ -217,10 +275,32 @@ func (s *Server) Run(ctx context.Context) error {
 
 	// Set the handler
 	s.server.Handler = handler
+	s.registeredOnce.Do(func() { close(s.registered) })
+
+	return nil
+}
+
+// Run starts the gRPC-Gateway server
+func (s *Server) Run(ctx context.Context) error {
+	// The gRPC server accepts connections once it serves: a registrar that calls
+	// it, to wait for its readiness for one, would have to wait for the handshake
+	// otherwise, and a call with a deadline of its own would fail.
+	if s.serving != nil {
+		select {
+		case <-s.serving:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	if err := s.prepare(ctx); err != nil {
+		// Not logged here: the server logs the error of a process, after the stop
+		return err
+	}
 
 	// Start the HTTP server
-	s.logger.Info("starting gRPC-Gateway server", "address", s.server.Addr)
-	if err := s.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	safelog.Call(func() { s.logger.Info("starting gRPC-Gateway server", "address", s.server.Addr) })
+	if err := s.serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("gateway server error: %w", err)
 	}
 
@@ -229,16 +309,24 @@ func (s *Server) Run(ctx context.Context) error {
 
 // Shutdown gracefully stops the gRPC-Gateway server
 func (s *Server) Shutdown(ctx context.Context) error {
-	s.logger.Info("shutting down gRPC-Gateway server")
-
 	shutdownCtx, cancel := context.WithTimeout(ctx, s.closeTimeout)
 	defer cancel()
 
-	if err := s.server.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("gateway server shutdown error: %w", err)
-	}
+	defer s.markDrained()
+	// A server that never began to serve does not know of the listener
+	defer s.closeListener()
 
-	return nil
+	// Stopped first, logged after: see safelog.Call
+	err := s.server.Shutdown(shutdownCtx)
+	if err != nil {
+		// The drain ran out of time: cut the remaining connections rather
+		// than leave them to outlive the server.
+		err = fmt.Errorf("gateway server shutdown error: %w", errjoin.Join(err, s.server.Close()))
+	}
+	s.markDrained() // both before anything is logged
+	s.closeListener()
+	safelog.Stopped(s.logger, "gRPC-Gateway server", err)
+	return err
 }
 
 // registerSwaggerHandler registers the Swagger UI handler
@@ -308,4 +396,21 @@ func (s *Server) registerSwaggerHandler(mux *http.ServeMux) {
 	// Register swagger handler
 	mux.Handle("/swagger/", httpSwagger.Handler(swaggerOptions...))
 	s.logger.Info("swagger UI enabled", "basePath", s.swaggerBasePath)
+}
+
+// serve serves the address bound in PreRun, or binds it, for a Run that no
+// PreRun came before.
+func (s *Server) serve() error {
+	if s.listener == nil {
+		return s.server.ListenAndServe()
+	}
+	return s.server.Serve(s.listener)
+}
+
+// closeListener releases the address; closing it again after the server has
+// done so is harmless.
+func (s *Server) closeListener() {
+	if s.listener != nil {
+		_ = s.listener.Close()
+	}
 }

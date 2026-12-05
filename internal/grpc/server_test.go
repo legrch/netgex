@@ -2,19 +2,21 @@ package grpc
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"net"
 	"os"
 	"testing"
 	"time"
 
-	mocksvc "github.com/legrch/netgex/internal/mocks/service"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
+
+	mocksvc "github.com/legrch/netgex/internal/mocks/service"
 )
 
 func TestNewServer(t *testing.T) {
@@ -50,11 +52,11 @@ func TestNewServerWithOptions(t *testing.T) {
 
 	registrar := mocksvc.NewRegistrar(t)
 
-	unaryInterceptor := func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+	unaryInterceptor := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		return handler(ctx, req)
 	}
 
-	streamInterceptor := func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	streamInterceptor := func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		return handler(srv, ss)
 	}
 
@@ -86,7 +88,7 @@ func TestServer_PreRun(t *testing.T) {
 	// Arrange
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	closeTimeout := 5 * time.Second
-	address := ":50051"
+	address := "127.0.0.1:0"
 
 	registrar1 := mocksvc.NewRegistrar(t)
 	registrar1.EXPECT().RegisterGRPC(mock.Anything).Return()
@@ -104,7 +106,8 @@ func TestServer_PreRun(t *testing.T) {
 	err := srv.PreRun(context.Background())
 
 	// Assert
-	assert.NoError(t, err)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, srv.Shutdown(context.Background())) })
 	assert.NotNil(t, srv.server)
 }
 
@@ -160,50 +163,60 @@ func TestServer_RunAndShutdown(t *testing.T) {
 
 	healthClient := grpc_health_v1.NewHealthClient(conn)
 	healthResp, err := healthClient.Check(ctx, &grpc_health_v1.HealthCheckRequest{})
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, grpc_health_v1.HealthCheckResponse_SERVING, healthResp.Status)
 
 	// Shutdown server
 	err = srv.Shutdown(ctx)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	// Check server stopped
 	select {
 	case err := <-errCh:
-		assert.NoError(t, err)
+		require.NoError(t, err)
 	case <-time.After(1 * time.Second):
 		t.Fatal("server did not shut down in time")
 	}
 }
 
-func TestServer_Run_ListenError(t *testing.T) {
-	// Arrange
+// The address is bound in PreRun, so that an address that is taken fails the
+// start before anything is published or started, and a server that fails to bind
+// never gets as far as Run.
+func TestServer_PreRun_ListenError(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	closeTimeout := 5 * time.Second
 
 	// Use a port that's already in use to cause an error
 	listener, err := net.Listen("tcp", ":0")
 	require.NoError(t, err)
 	defer listener.Close()
-	address := listener.Addr().String()
 
-	// Create server
-	srv := NewServer(
-		logger,
-		closeTimeout,
-		address,
-	)
+	srv := NewServer(logger, 5*time.Second, listener.Addr().String())
 
-	// PreRun
 	err = srv.PreRun(context.Background())
-	require.NoError(t, err)
 
-	// Act
-	err = srv.Run(context.Background())
-
-	// Assert
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to listen")
+}
+
+// A server that was prepared and is stopped without ever running gives its
+// address back: gRPC does not know of a listener it was never given.
+func TestServer_ShutdownReleasesTheAddressOfAServerThatNeverRan(t *testing.T) {
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := probe.Addr().String()
+	require.NoError(t, probe.Close())
+
+	srv := NewServer(logger, time.Second, address)
+	require.NoError(t, srv.PreRun(context.Background()))
+	_, err = net.Listen("tcp", address)
+	require.Error(t, err, "PreRun did not bind the address")
+
+	require.NoError(t, srv.Shutdown(context.Background()))
+
+	again, err := net.Listen("tcp", address)
+	require.NoError(t, err, "Shutdown did not release the address")
+	require.NoError(t, again.Close())
 }
 
 func TestServer_Shutdown_GracefulStop(t *testing.T) {
@@ -260,11 +273,79 @@ func TestServer_Shutdown_Timeout(t *testing.T) {
 
 	// Act & Assert
 	err := srv.Shutdown(context.Background())
-	assert.NoError(t, err) // Should not error even with timeout
+	require.NoError(t, err) // Should not error even with timeout
 
 	// Wait for the hanging goroutine to finish
 	<-stopCh
 
 	// Clean up the original server
 	originalServer.Stop()
+}
+
+// A server that was not prepared has neither an address nor a gRPC server: Run
+// says so, rather than binding one itself.
+func TestServer_RunBeforePreRun(t *testing.T) {
+	srv := NewServer(slog.New(slog.NewJSONHandler(io.Discard, nil)), time.Second, "127.0.0.1:0")
+
+	require.ErrorIs(t, srv.Run(context.Background()), ErrRunBeforePreRun)
+	assert.False(t, closed(srv.Serving()), "a server that did not serve reports that it does")
+}
+
+func closed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// The server tells when it serves: not when it is prepared, with its address
+// bound but nobody accepting connections, but once it runs.
+func TestServer_ServingIsClosedOnceTheServerRuns(t *testing.T) {
+	registrar := mocksvc.NewRegistrar(t)
+	registrar.EXPECT().RegisterGRPC(mock.Anything).Return()
+	srv := NewServer(slog.New(slog.NewJSONHandler(io.Discard, nil)), time.Second, "127.0.0.1:0",
+		WithServices(registrar), WithHealthCheck(true))
+	require.NoError(t, srv.PreRun(context.Background()))
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+	address := srv.listener.Addr().String()
+	assert.False(t, closed(srv.Serving()), "a prepared server reports that it serves")
+
+	go func() { _ = srv.Run(context.Background()) }()
+
+	select {
+	case <-srv.Serving():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server never reported that it serves")
+	}
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = grpc_health_v1.NewHealthClient(conn).Check(ctx, &grpc_health_v1.HealthCheckRequest{})
+	require.NoError(t, err)
+}
+
+// A stop that has completed is not a timeout, also when the timer has fired by the time
+// it is looked at: both are ready, and the stop wins, every time.
+func TestCompletedBefore_PrefersTheCompletedStop(t *testing.T) {
+	done := make(chan struct{})
+	close(done)
+	fired := make(chan time.Time, 1)
+	for range 200 {
+		fired <- time.Now() // the timer has fired too
+		assert.True(t, completedBefore(done, fired))
+		select {
+		case <-fired:
+		default:
+		}
+	}
+
+	running := make(chan struct{})
+	fired <- time.Now()
+	assert.False(t, completedBefore(running, fired), "a stop that has not completed was reported as one")
+	assert.True(t, isClosed(done))
+	assert.False(t, isClosed(running))
 }
