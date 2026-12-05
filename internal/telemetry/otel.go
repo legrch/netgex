@@ -109,7 +109,7 @@ func (s *Service) setupOTELTracing(
 	s.traces = tp
 
 	// Made global by PreRun once everything has succeeded
-	s.afterPreRun(func() func() {
+	s.afterPreRun(kindTracer|kindPropagator, func() func() {
 		retireTracer := publishTracerProvider(tp)
 		retirePropagator := publishPropagator(propagation.NewCompositeTextMapPropagator(
 			propagation.TraceContext{},
@@ -166,7 +166,7 @@ func (s *Service) setupOTELMetrics(
 	s.meter = mp
 
 	// Made global by PreRun once everything has succeeded
-	s.afterPreRun(func() func() { return publishMeterProvider(mp) })
+	s.afterPreRun(kindMeter, func() func() { return publishMeterProvider(mp) })
 
 	s.logger.Info("OTLP metrics initialized",
 		"endpoint", cfg.Endpoint)

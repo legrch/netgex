@@ -51,7 +51,7 @@ type Service struct {
 	mu sync.Mutex
 	// publish are the changes to the process-wide OpenTelemetry state that
 	// PreRun prepares and Publish makes; each returns the function that retires it
-	publish []func() (retire func())
+	publish []change
 	// retire are those functions, once Publish has made the changes
 	retire []func()
 	// defaultLogger is the logger Publish makes the default one, with the global
@@ -161,36 +161,46 @@ func (s *Service) PreRun(ctx context.Context) (err error) {
 func (s *Service) Publish(ctx context.Context) {
 	abandoned := func() bool { return ctx.Err() != nil }
 
-	s.publishChanges(abandoned)
+	kinds := s.publishChanges(abandoned)
 	if abandoned() {
 		return
 	}
-	process.install()
+	// Only what this server published is installed, and it is installed when this
+	// returns, by this server or by the one that was first: a worker that starts next
+	// takes its tracers and instruments from globals that stay as they are
+	if !process.install(ctx, kinds) {
+		s.unpublish()
+		return
+	}
 	if s.defaultLogger != nil {
 		slog.SetDefault(s.defaultLogger)
 		s.logger.Info("setting logger as global default")
 	}
 }
 
-// publishChanges is Publish while it holds the locks.
-func (s *Service) publishChanges(abandoned func() bool) {
+// publishChanges is Publish while it holds the locks. It returns the kinds of
+// objects the server published.
+func (s *Service) publishChanges(abandoned func() bool) (published kind) {
 	globalsMu.Lock()
 	defer globalsMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	// Checked again here, with the lock held: it may have been waited for
-	for _, set := range s.publish {
+	for _, change := range s.publish {
 		if abandoned() {
 			break
 		}
-		s.retire = append(s.retire, set())
+		s.retire = append(s.retire, change.set())
+		published |= change.kinds
 	}
 	s.publish = nil
 
 	if abandoned() {
 		s.retireLocked()
+		return 0
 	}
+	return published
 }
 
 // unpublish retires what Publish made, newest first: the providers it set hand out
@@ -217,6 +227,13 @@ func (s *Service) retireLocked() {
 	s.retire = nil
 }
 
+// change is a change to the process-wide OpenTelemetry state, with the kinds of
+// objects it publishes.
+type change struct {
+	kinds kind
+	set   func() (retire func())
+}
+
 // afterPreRun queues a change to the process-wide OpenTelemetry state, which
 // Publish makes once everything PreRun sets up has succeeded. set returns the
 // function that retires the change.
@@ -224,11 +241,11 @@ func (s *Service) retireLocked() {
 // It matters because the SDK binds its default providers to the first provider
 // ever set, once, and cannot unbind them: a provider published and then stopped
 // by a later failure would stay behind every tracer taken before it was set.
-func (s *Service) afterPreRun(set func() (release func())) {
+func (s *Service) afterPreRun(kinds kind, set func() (release func())) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.publish = append(s.publish, set)
+	s.publish = append(s.publish, change{kinds, set})
 }
 
 // Run is a no-op for telemetry service as it's passive

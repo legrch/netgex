@@ -187,7 +187,14 @@ func (s *Server) Run(ctx context.Context) error {
 	// when it starts gets this server's, not the ones of an earlier server or the
 	// SDK's default. A start that fails from here on retires them, when the
 	// telemetry service stops.
-	built.publish(ctx)
+	s.publish(ctx, processes, built.publish)
+
+	// The same, when the caller gave up while the providers were being published,
+	// or while another server was installing them: nothing is started
+	if ctx.Err() != nil {
+		s.logger.Info("context canceled while publishing, shutting down")
+		return joinErrors(s.shutdown(ctx, processes))
+	}
 
 	// Create error channel, with room for every process: none blocks on it
 	errCh := make(chan error, len(processes))
@@ -273,6 +280,24 @@ func (s *Server) preRun(ctx context.Context, processes []Process, i int) error {
 	err := processes[i].PreRun(ctx)
 	returned = true
 	return err
+}
+
+// publish makes the telemetry providers the process-wide ones. Publish that does not
+// return, by a panic of the application's error handler in OpenTelemetry's setter, a
+// panic(nil) or runtime.Goexit, leaves every process prepared: they are stopped
+// again, which releases the addresses and retires what the server had published,
+// as for a PreRun, before the panic goes on.
+func (s *Server) publish(ctx context.Context, processes []Process, publish func(context.Context)) {
+	returned := false
+	defer func() {
+		if returned {
+			return
+		}
+		s.logSafely(func() { s.logger.Error("publishing the telemetry did not return") })
+		s.shutdown(ctx, processes)
+	}()
+	publish(ctx)
+	returned = true
 }
 
 // logSafely runs a log call, and drops the panic of a log handler: it is called

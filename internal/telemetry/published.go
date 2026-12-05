@@ -50,24 +50,34 @@ var delegatesMu sync.Mutex
 
 // delegate is what one server published to a slot. Retiring it gives the slot back to
 // the one that was there before, if that is still running, so a server that fails to
-// start does not take the providers of another that runs.
+// start does not take the providers of another that runs. The chain of delegates holds
+// the ones that run, and the no-op one at its end: a retired delegate is unlinked from
+// it, so that its providers can be collected.
 type delegate[T any] struct {
 	value T
-	prev  *delegate[T]
-	dead  bool // guarded by delegatesMu
+	prev  *delegate[T] // guarded by delegatesMu
 }
+
+// installation is the writing of a process-wide object into the OpenTelemetry
+// globals: whoever claims it writes, whoever finds it claimed waits for done.
+type installation struct {
+	claimed atomic.Bool
+	done    chan struct{}
+}
+
+func newInstallation() *installation { return &installation{done: make(chan struct{})} }
 
 // slot is where a process-wide object keeps what it delegates to.
 type slot[T any] struct {
-	current   atomic.Pointer[delegate[T]]
-	noop      *delegate[T]
-	wanted    atomic.Bool
-	installed atomic.Bool
+	current atomic.Pointer[delegate[T]]
+	noop    *delegate[T]
+	install atomic.Pointer[installation]
 }
 
 func newSlot[T any](noop T) *slot[T] {
 	s := &slot[T]{noop: &delegate[T]{value: noop}}
 	s.current.Store(s.noop)
+	s.install.Store(newInstallation())
 	return s
 }
 
@@ -78,20 +88,58 @@ func (s *slot[T]) publish(value T) (retire func()) {
 	defer delegatesMu.Unlock()
 	mine := &delegate[T]{value: value, prev: s.current.Load()}
 	s.current.Store(mine)
-	s.wanted.Store(true)
 	return func() {
 		delegatesMu.Lock()
 		defer delegatesMu.Unlock()
-		mine.dead = true
-		if s.current.Load() != mine {
-			return // another server published after this one, or took over since
+		if s.current.Load() == mine {
+			s.current.Store(mine.prev)
+		} else {
+			// Another server published after this one: it is unlinked from the
+			// chain below that one, which is left as it is
+			for n := s.current.Load(); n != nil; n = n.prev {
+				if n.prev == mine {
+					n.prev = mine.prev
+					break
+				}
+			}
 		}
-		next := mine.prev
-		for next.dead {
-			next = next.prev
-		}
-		s.current.Store(next)
+		mine.prev = nil
 	}
+}
+
+// ensureInstalled writes the object into the OpenTelemetry globals with set, once per
+// process: the first caller writes, outside every lock of netgex, and any other waits
+// until it has, or until ctx ends, in which case it reports false. A set that does not
+// return, by a panic of the error handler of the application, say, leaves the object
+// to be installed again by the next caller.
+func (s *slot[T]) ensureInstalled(ctx context.Context, set func()) bool {
+	for {
+		inst := s.install.Load()
+		if inst.claimed.CompareAndSwap(false, true) {
+			s.write(inst, set)
+			return true
+		}
+		select {
+		case <-inst.done:
+		case <-ctx.Done():
+			return false
+		}
+		if s.install.Load() == inst {
+			return true
+		}
+	}
+}
+
+func (s *slot[T]) write(inst *installation, set func()) {
+	returned := false
+	defer func() {
+		if !returned {
+			s.install.CompareAndSwap(inst, newInstallation())
+		}
+		close(inst.done)
+	}()
+	set()
+	returned = true
 }
 
 // processGlobals is the three process-wide objects.
@@ -109,21 +157,41 @@ func newProcessGlobals() *processGlobals {
 	}
 }
 
-// install puts the objects a server has published into the OpenTelemetry globals,
-// each at most once per process, by the first caller that finds it wanted. It must
-// be called with no lock held, and does not wait for another caller that is
-// installing: OpenTelemetry may be stuck in its own handler for an error of the
-// application.
-func (g *processGlobals) install() {
-	if g.tracer.wanted.Load() && g.tracer.installed.CompareAndSwap(false, true) {
-		otel.SetTracerProvider(g.tracer)
+// The setters of the OpenTelemetry globals, which the tests replace to hold or fail
+// an installation.
+var (
+	setTracerProvider    = otel.SetTracerProvider
+	setMeterProvider     = otel.SetMeterProvider
+	setTextMapPropagator = otel.SetTextMapPropagator
+)
+
+// kind names a process-wide object.
+type kind uint8
+
+const (
+	kindTracer kind = 1 << iota
+	kindMeter
+	kindPropagator
+)
+
+// install puts the objects of kinds, which a server has published, into the
+// OpenTelemetry globals, each at most once per process. It must be called with no
+// lock held. The first server to need one writes it; another that needs it waits
+// until it is written, or ctx ends, and then reports false: a server whose workers
+// start must find the globals as they are going to stay. OpenTelemetry may be stuck
+// in its own handler for an error of the application, and that stays between it and
+// the servers that wait for it: no lock of netgex is held meanwhile.
+func (g *processGlobals) install(ctx context.Context, kinds kind) bool {
+	if kinds&kindTracer != 0 && !g.tracer.ensureInstalled(ctx, func() { setTracerProvider(g.tracer) }) {
+		return false
 	}
-	if g.meter.wanted.Load() && g.meter.installed.CompareAndSwap(false, true) {
-		otel.SetMeterProvider(g.meter)
+	if kinds&kindMeter != 0 && !g.meter.ensureInstalled(ctx, func() { setMeterProvider(g.meter) }) {
+		return false
 	}
-	if g.propagator.wanted.Load() && g.propagator.installed.CompareAndSwap(false, true) {
-		otel.SetTextMapPropagator(g.propagator)
+	if kinds&kindPropagator != 0 && !g.propagator.ensureInstalled(ctx, func() { setTextMapPropagator(g.propagator) }) {
+		return false
 	}
+	return true
 }
 
 // processTracerProvider is the tracer provider of the process.
@@ -133,11 +201,9 @@ type processTracerProvider struct {
 }
 
 // Tracer returns a tracer that records into the provider that is current when a
-// span starts, and nothing while none is.
+// span starts, and nothing while none is. It is always the one that follows, also
+// while no server is running: a tracer kept from then records once one starts.
 func (p *processTracerProvider) Tracer(name string, opts ...trace.TracerOption) trace.Tracer {
-	if p.current.Load() == p.noop {
-		return tracenoop.NewTracerProvider().Tracer(name, opts...)
-	}
 	return &processTracer{provider: p, name: name, opts: opts}
 }
 
@@ -194,10 +260,13 @@ type processMeterProvider struct {
 	*slot[metric.MeterProvider]
 }
 
-// Meter returns a meter of the provider that is current, which does nothing while
-// none is.
+// Meter returns a meter that follows the provider that is current, and creates its
+// instruments with it: an instrument stays with the provider that was current when it
+// was created, and does nothing once that has stopped. While no server is running the
+// meter creates instruments that do nothing, and creates working ones again once a
+// server runs, also when it was kept from before.
 func (p *processMeterProvider) Meter(name string, opts ...metric.MeterOption) metric.Meter {
-	return p.current.Load().value.Meter(name, opts...)
+	return &processMeter{provider: p, name: name, opts: opts}
 }
 
 // ForceFlush flushes the provider that is current.
@@ -237,4 +306,100 @@ func (p *processPropagator) Fields() []string { return p.current.Load().value.Fi
 // returns the function that retires it.
 func publishPropagator(pr propagation.TextMapPropagator) (retire func()) {
 	return process.propagator.publish(pr)
+}
+
+// processMeter is a meter of the process-wide provider.
+type processMeter struct {
+	metricembedded.Meter
+	provider *processMeterProvider
+	name     string
+	opts     []metric.MeterOption
+	cache    atomic.Pointer[followedMeter]
+}
+
+// followedMeter is the meter of one delegate.
+type followedMeter struct {
+	delegate *delegate[metric.MeterProvider]
+	meter    metric.Meter
+}
+
+// current is the meter of the delegate that is current.
+func (m *processMeter) current() metric.Meter {
+	d := m.provider.current.Load()
+	cached := m.cache.Load()
+	if cached == nil || cached.delegate != d {
+		cached = &followedMeter{d, d.value.Meter(m.name, m.opts...)}
+		m.cache.Store(cached)
+	}
+	return cached.meter
+}
+
+func (m *processMeter) Int64Counter(name string, o ...metric.Int64CounterOption) (metric.Int64Counter, error) {
+	return m.current().Int64Counter(name, o...)
+}
+
+func (m *processMeter) Int64UpDownCounter(name string, o ...metric.Int64UpDownCounterOption) (metric.Int64UpDownCounter, error) {
+	return m.current().Int64UpDownCounter(name, o...)
+}
+
+func (m *processMeter) Int64Histogram(name string, o ...metric.Int64HistogramOption) (metric.Int64Histogram, error) {
+	return m.current().Int64Histogram(name, o...)
+}
+
+func (m *processMeter) Int64Gauge(name string, o ...metric.Int64GaugeOption) (metric.Int64Gauge, error) {
+	return m.current().Int64Gauge(name, o...)
+}
+
+func (m *processMeter) Int64ObservableCounter(
+	name string, o ...metric.Int64ObservableCounterOption,
+) (metric.Int64ObservableCounter, error) {
+	return m.current().Int64ObservableCounter(name, o...)
+}
+
+func (m *processMeter) Int64ObservableUpDownCounter(
+	name string, o ...metric.Int64ObservableUpDownCounterOption,
+) (metric.Int64ObservableUpDownCounter, error) {
+	return m.current().Int64ObservableUpDownCounter(name, o...)
+}
+
+func (m *processMeter) Int64ObservableGauge(name string, o ...metric.Int64ObservableGaugeOption) (metric.Int64ObservableGauge, error) {
+	return m.current().Int64ObservableGauge(name, o...)
+}
+
+func (m *processMeter) Float64Counter(name string, o ...metric.Float64CounterOption) (metric.Float64Counter, error) {
+	return m.current().Float64Counter(name, o...)
+}
+
+func (m *processMeter) Float64UpDownCounter(name string, o ...metric.Float64UpDownCounterOption) (metric.Float64UpDownCounter, error) {
+	return m.current().Float64UpDownCounter(name, o...)
+}
+
+func (m *processMeter) Float64Histogram(name string, o ...metric.Float64HistogramOption) (metric.Float64Histogram, error) {
+	return m.current().Float64Histogram(name, o...)
+}
+
+func (m *processMeter) Float64Gauge(name string, o ...metric.Float64GaugeOption) (metric.Float64Gauge, error) {
+	return m.current().Float64Gauge(name, o...)
+}
+
+func (m *processMeter) Float64ObservableCounter(
+	name string, o ...metric.Float64ObservableCounterOption,
+) (metric.Float64ObservableCounter, error) {
+	return m.current().Float64ObservableCounter(name, o...)
+}
+
+func (m *processMeter) Float64ObservableUpDownCounter(
+	name string, o ...metric.Float64ObservableUpDownCounterOption,
+) (metric.Float64ObservableUpDownCounter, error) {
+	return m.current().Float64ObservableUpDownCounter(name, o...)
+}
+
+func (m *processMeter) Float64ObservableGauge(
+	name string, o ...metric.Float64ObservableGaugeOption,
+) (metric.Float64ObservableGauge, error) {
+	return m.current().Float64ObservableGauge(name, o...)
+}
+
+func (m *processMeter) RegisterCallback(f metric.Callback, instruments ...metric.Observable) (metric.Registration, error) {
+	return m.current().RegisterCallback(f, instruments...)
 }

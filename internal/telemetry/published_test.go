@@ -52,12 +52,9 @@ func resetProcess() {
 	process.tracer.current.Store(process.tracer.noop)
 	process.meter.current.Store(process.meter.noop)
 	process.propagator.current.Store(process.propagator.noop)
-	for _, flag := range []*atomic.Bool{
-		&process.tracer.wanted, &process.tracer.installed, &process.meter.wanted, &process.meter.installed,
-		&process.propagator.wanted, &process.propagator.installed,
-	} {
-		flag.Store(false)
-	}
+	process.tracer.install.Store(newInstallation())
+	process.meter.install.Store(newInstallation())
+	process.propagator.install.Store(newInstallation())
 }
 
 // setGlobals puts known providers in place of the process-wide ones, and sees to
@@ -137,9 +134,7 @@ func injectedWith(t *testing.T, propagator propagation.TextMapPropagator) propag
 
 // isNoop reports whether the process-wide providers hand out nothing that records.
 func isNoop() (tracer, meter bool) {
-	_, tracer = otel.GetTracerProvider().Tracer("probe").(tracenoop.Tracer)
-	_, meter = otel.GetMeterProvider().Meter("probe").(metricnoop.Meter)
-	return tracer, meter
+	return process.tracer.current.Load() == process.tracer.noop, process.meter.current.Load() == process.meter.noop
 }
 
 // delegateOf is the tracer provider the process-wide one stands for.
@@ -196,11 +191,11 @@ func TestService_ShutdownWithoutPublishLeavesTheGlobalsAlone(t *testing.T) {
 // stopped, and stops the provider it stands for.
 type spyingStop struct {
 	provider interface{ Shutdown(context.Context) error }
-	global   trace.Tracer
+	global   bool // the process-wide tracer provider does nothing
 }
 
 func (s *spyingStop) Shutdown(ctx context.Context) error {
-	s.global = otel.GetTracerProvider().Tracer("probe")
+	s.global = process.tracer.current.Load() == process.tracer.noop
 	return s.provider.Shutdown(ctx)
 }
 
@@ -216,8 +211,7 @@ func TestService_GlobalsAreRetiredBeforeTheProvidersStop(t *testing.T) {
 	s.tracer = spy
 	require.NoError(t, s.Shutdown(context.Background()))
 
-	_, isNoop := spy.global.(tracenoop.Tracer)
-	assert.True(t, isNoop, "the tracer provider %v was still recording when it was stopped", published)
+	assert.True(t, spy.global, "the tracer provider %v was still recording when it was stopped", published)
 }
 
 // What the application set in the meantime is the application's.
@@ -415,13 +409,13 @@ func TestService_PublishAbandonedInTheMiddleRetiresWhatItPublished(t *testing.T)
 	s := quietService()
 	var retired, later atomic.Bool
 	blocking, release := make(chan struct{}), make(chan struct{})
-	s.afterPreRun(func() func() { return func() { retired.Store(true) } })
-	s.afterPreRun(func() func() {
+	s.afterPreRun(0, func() func() { return func() { retired.Store(true) } })
+	s.afterPreRun(0, func() func() {
 		close(blocking)
 		<-release
 		return func() { retired.Store(true) }
 	})
-	s.afterPreRun(func() func() { later.Store(true); return func() {} })
+	s.afterPreRun(0, func() func() { later.Store(true); return func() {} })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -532,9 +526,9 @@ func (f stopFunc) Shutdown(ctx context.Context) error { return f(ctx) }
 // fakeServer is a service that publishes the providers it is told to, cheaply.
 func fakeServer(tracer trace.TracerProvider) *Service {
 	s := quietService()
-	s.afterPreRun(func() func() { return publishTracerProvider(tracer) })
-	s.afterPreRun(func() func() { return publishMeterProvider(metricnoop.NewMeterProvider()) })
-	s.afterPreRun(func() func() { return publishPropagator(propagation.TraceContext{}) })
+	s.afterPreRun(kindTracer, func() func() { return publishTracerProvider(tracer) })
+	s.afterPreRun(kindMeter, func() func() { return publishMeterProvider(metricnoop.NewMeterProvider()) })
+	s.afterPreRun(kindPropagator, func() func() { return publishPropagator(propagation.TraceContext{}) })
 	return s
 }
 
@@ -700,7 +694,7 @@ func TestService_PublishedProvidersForwardForceFlush(t *testing.T) {
 	setGlobals(t)
 	tracer, meter := &flushing{}, &flushingMeter{}
 	retireTracer, retireMeter := publishTracerProvider(tracer), publishMeterProvider(meter)
-	process.install()
+	require.True(t, process.install(context.Background(), kindTracer|kindMeter))
 
 	flusher, ok := otel.GetTracerProvider().(interface{ ForceFlush(context.Context) error })
 	require.True(t, ok, "the global tracer provider cannot be flushed")
@@ -751,7 +745,7 @@ func TestService_StuckDefaultLoggerDoesNotBlockAnotherServersPublication(t *test
 	time.Sleep(200 * time.Millisecond) // it is in SetDefault by now
 
 	other, published := quietService(), new(atomic.Bool)
-	other.afterPreRun(func() func() { published.Store(true); return func() {} })
+	other.afterPreRun(0, func() func() { published.Store(true); return func() {} })
 	otherDone := make(chan struct{})
 	go func() { defer close(otherDone); other.Publish(context.Background()) }()
 
@@ -805,7 +799,7 @@ func TestService_ReentrantErrorHandlerDeadlocksOnlyOpenTelemetry(t *testing.T) {
 	stuck.mu.Unlock()
 
 	other, published := quietService(), new(atomic.Bool)
-	other.afterPreRun(func() func() { published.Store(true); return func() {} })
+	other.afterPreRun(0, func() func() { published.Store(true); return func() {} })
 	otherDone := make(chan struct{})
 	go func() { defer close(otherDone); other.Publish(context.Background()) }()
 	select {
