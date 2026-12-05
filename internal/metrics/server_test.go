@@ -161,7 +161,7 @@ func TestServer_ShutdownReturnsTheDrainErrorAlone(t *testing.T) {
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	for chain := err; chain != nil; chain = errors.Unwrap(chain) {
-		_, joined := chain.(interface{ Unwrap() []error }) //nolint:errorlint // looking for the join itself
+		_, joined := chain.(interface{ Unwrap() []error })
 		require.False(t, joined, "the drain error comes joined to nil: %v", chain)
 	}
 }

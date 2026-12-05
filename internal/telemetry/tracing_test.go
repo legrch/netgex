@@ -336,7 +336,7 @@ func TestService_GlobalLoggerIsPublishedNotPrepared(t *testing.T) {
 
 	cfg := config.NewConfig()
 	cfg.Telemetry.Logging.Enabled = true
-	cfg.Telemetry.Logging.Backend = "global"
+	cfg.Telemetry.Logging.Backend = backendGlobal
 	s := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), cfg, prometheus.NewRegistry())
 	require.NoError(t, s.PreRun(context.Background()))
 	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })

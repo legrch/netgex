@@ -292,7 +292,7 @@ func canceledStatus(err error) (canceled bool) {
 			canceled = false
 		}
 	}()
-	withStatus, ok := err.(interface{ GRPCStatus() *status.Status }) //nolint:errorlint // this error only
+	withStatus, ok := err.(interface{ GRPCStatus() *status.Status })
 	if !ok {
 		return false
 	}

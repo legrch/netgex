@@ -19,6 +19,7 @@ import (
 const (
 	backendPrometheus = "prometheus"
 	backendOTLP       = "otlp"
+	backendGlobal     = "global"
 )
 
 // Service represents the telemetry service which handles tracing, metrics, logging, and profiling

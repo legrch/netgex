@@ -151,7 +151,7 @@ func WithRegisteredHook(hook func(map[string]grpc.ServiceInfo)) Option {
 }
 
 // ErrRunBeforePreRun is returned by Run on a server that was not prepared.
-var ErrRunBeforePreRun = errors.New("Run before PreRun") //nolint:revive,staticcheck // names the call, as Go's own "Close before Open" do
+var ErrRunBeforePreRun = errors.New("Run before PreRun")
 
 // PreRun prepares the gRPC server and binds its address
 func (s *Server) PreRun(_ context.Context) error {

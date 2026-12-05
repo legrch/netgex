@@ -31,7 +31,7 @@ func (s *Service) setupLogging(_ context.Context) error {
 		)
 
 		// Set as default logger if requested
-		if cfg.Backend == "global" {
+		if cfg.Backend == backendGlobal {
 			logger := s.logger
 			s.afterPreRun(func() {
 				slog.SetDefault(logger)
@@ -92,7 +92,7 @@ func (s *Service) setupLogging(_ context.Context) error {
 	s.logger = logger
 
 	// Set as global default logger if requested
-	if cfg.Backend == "global" {
+	if cfg.Backend == backendGlobal {
 		s.afterPreRun(func() { slog.SetDefault(logger) })
 	}
 
