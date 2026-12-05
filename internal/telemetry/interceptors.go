@@ -94,7 +94,7 @@ func (s *Service) TracingUnaryInterceptor() grpc.UnaryServerInterceptor {
 
 		// Set status based on error
 		if err != nil {
-			st := rpcstatus.Of(err)
+			st, _ := rpcstatus.Safe(err)
 			span.SetStatus(codes.Error, st.Message())
 			span.SetAttributes(attribute.String("error.code", st.Code().String()))
 		} else {
@@ -136,7 +136,7 @@ func (s *Service) TracingStreamInterceptor() grpc.StreamServerInterceptor {
 
 		// Set status based on error
 		if err != nil {
-			st := rpcstatus.Of(err)
+			st, _ := rpcstatus.Safe(err)
 			span.SetStatus(codes.Error, st.Message())
 			span.SetAttributes(attribute.String("error.code", st.Code().String()))
 		} else {
@@ -183,7 +183,8 @@ func (s *Service) MetricsUnaryInterceptor() grpc.UnaryServerInterceptor {
 		// Record metrics
 		statusCode := "success"
 		if err != nil {
-			statusCode = rpcstatus.Of(err).Code().String()
+			st, _ := rpcstatus.Safe(err)
+			statusCode = st.Code().String()
 		}
 
 		method := s.served.Label(info.FullMethod)
@@ -230,7 +231,8 @@ func (s *Service) MetricsStreamInterceptor() grpc.StreamServerInterceptor {
 		// Record metrics
 		statusCode := "success"
 		if err != nil {
-			statusCode = rpcstatus.Of(err).Code().String()
+			st, _ := rpcstatus.Safe(err)
+			statusCode = st.Code().String()
 		}
 
 		method := s.served.Label(info.FullMethod)

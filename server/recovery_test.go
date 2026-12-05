@@ -559,3 +559,91 @@ func TestServer_AnsweredErrorCarriesTheStatusAndTheOriginal(t *testing.T) {
 	assert.Equal(t, status.Convert(err).Err().Error(), got.Error(), "the text is that of the status")
 	require.NoError(t, r.stop(t))
 }
+
+// domainError is an error of the application that wraps itself and counts the
+// times its chain is walked.
+type domainError struct{ walks *atomic.Int32 }
+
+func (domainError) Error() string { return "domain" }
+func (d domainError) Unwrap() error {
+	d.walks.Add(1)
+	return d
+}
+
+// The recoveries that stand before the interceptors of the application look at the
+// error itself, never at its chain: an interceptor that translates the errors of
+// its domain by a type assertion gets the error as the handler returned it, even
+// when the chain of it has no end, and nothing has walked it by then.
+func TestServer_InnerRecoveriesDoNotWalkTheChainOfAnError(t *testing.T) {
+	walks := new(atomic.Int32)
+	failure := domainError{walks}
+	var seen atomic.Int32
+	seen.Store(-1)
+	translate := func(err error) error {
+		seen.Store(walks.Load())
+		if _, ok := err.(domainError); ok {
+			return status.Error(codes.NotFound, "translated")
+		}
+		return err
+	}
+	unary := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		resp, err := next(ctx, req)
+		return resp, translate(err)
+	}
+	stream := func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, next grpc.StreamHandler) error {
+		return translate(next(srv, ss))
+	}
+	r := start(t, WithServices(calls{func() error { return failure }}),
+		WithGRPCUnaryInterceptors(unary), WithGRPCStreamInterceptors(stream))
+	conn := dial(t, r.grpcAddress)
+
+	for name, call := range map[string]func(*testing.T, *grpc.ClientConn) error{"unary": callUnary, "stream": callStream} {
+		walks.Store(0)
+		seen.Store(-1)
+
+		err := call(t, conn)
+
+		assert.Equal(t, codes.NotFound, status.Code(err), name)
+		assert.Equal(t, int32(0), seen.Load(), "%s: the chain was walked before the interceptor of the application", name)
+	}
+	require.NoError(t, r.stop(t))
+}
+
+// An error whose chain has no end is answered, not waited for.
+func TestServer_ErrorWithAChainWithoutAnEndIsAnswered(t *testing.T) {
+	r := start(t, WithServices(calls{func() error { return domainError{new(atomic.Int32)} }}))
+	conn := dial(t, r.grpcAddress)
+
+	for name, call := range map[string]func(*testing.T, *grpc.ClientConn) error{"unary": callUnary, "stream": callStream} {
+		err := call(t, conn)
+		assert.Equal(t, codes.Unknown, status.Code(err), name)
+		assert.Equal(t, "domain", status.Convert(err).Message(), name)
+	}
+	require.NoError(t, r.stop(t))
+}
+
+// An error that panics when its chain is read is one panic of the call, counted
+// once and given to the application's handler once, whether request logging is on
+// or off: logging reports the call as Internal and passes the error on as it is,
+// so that the recovery at the outer end sees it.
+func TestServer_PanicWhenReadIsCountedOnceWithRequestLoggingOnAndOff(t *testing.T) {
+	for name, failure := range map[string]error{"Is": panickingIs{}, "Unwrap": panickingUnwrap{}} {
+		for logging, enabled := range map[string]bool{"logging on": true, "logging off": false} {
+			t.Run(name+" "+logging, func(t *testing.T) {
+				logs, p := &logBuffer{}, &panics{}
+				r := start(t, WithLogger(logs.logger()), WithRequestLogging(enabled), WithPanicHandler(p.handle),
+					WithServices(calls{func() error { return failure }}))
+
+				assertRecovered(t, callUnary(t, dial(t, r.grpcAddress)))
+
+				_, metrics := get(t, r.metricsURL+"/metrics")
+				assert.Contains(t, metrics, `netgex_grpc_panics_total{method="`+unaryMethod+`"} 1`)
+				assert.Len(t, p.got(), 1, "the panic handler was not called once")
+				if enabled {
+					assert.Equal(t, 1, countLines(logs.String(), `msg=rpc`, "method="+unaryMethod, "code=Internal"))
+				}
+				require.NoError(t, r.stop(t))
+			})
+		}
+	}
+}

@@ -97,14 +97,26 @@ func (r *Recovery) stream(finish func(error) error) grpc.StreamServerInterceptor
 }
 
 // readable is what every recovery but the outermost does with the error of a
-// call: it reads it the way answer does, inside the guarded call, and returns it
-// unchanged. The error is code of the application: its Error, GRPCStatus, Unwrap,
-// Is and As methods can panic, a typed nil receiver makes them. A panic in them is
-// a panic of the call, here, below everything that would read the error again:
-// recovered, counted, logged and answered with codes.Internal, and not met by the
-// logging or the telemetry, or by gRPC, which would end the process.
+// call: it checks, inside the guarded call, the two methods gRPC and the
+// interceptors call first, GRPCStatus and Error, and returns the error unchanged.
+// They are code of the application, and a typed nil receiver makes them panic: a
+// panic in them is a panic of the call, here, recovered, counted, logged and
+// answered with codes.Internal, and not met by gRPC, which would end the process.
+//
+// It is one check of the error itself, never a walk of its chain: Unwrap, Is and
+// As are not called, so an error that wraps itself or whose tree has no end
+// reaches the interceptors of the application, which stand between these
+// recoveries, as it is. The chain is read where it must be, by the outermost
+// recovery, which answers the call, and by the logging and the telemetry, which
+// are guarded.
 func readable(err error) error {
-	_ = answer(err)
+	if err == nil {
+		return nil
+	}
+	if carrier, ok := err.(interface{ GRPCStatus() *status.Status }); ok {
+		_ = carrier.GRPCStatus()
+	}
+	_ = err.Error()
 	return err
 }
 
