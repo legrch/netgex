@@ -112,3 +112,18 @@ func (h handler) WithGroup(name string) (derived slog.Handler) {
 	completed = true
 	return derived
 }
+
+// Call runs write, a log call, on a goroutine of its own and waits for it, so that a
+// handler that panics, or that ends its goroutine with runtime.Goexit, which no
+// recover stops, ends only that goroutine: the caller, a rollback or a shutdown,
+// goes on. It does not return before the handler does. Use it where something is
+// left half done if the call does not come back.
+func Call(write func()) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = recover() }()
+		write()
+	}()
+	<-done
+}

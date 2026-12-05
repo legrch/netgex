@@ -308,14 +308,15 @@ func (s *Server) Run(ctx context.Context) error {
 
 // Shutdown gracefully stops the gRPC-Gateway server
 func (s *Server) Shutdown(ctx context.Context) error {
-	s.logger.Info("shutting down gRPC-Gateway server")
-
 	shutdownCtx, cancel := context.WithTimeout(ctx, s.closeTimeout)
 	defer cancel()
 
 	defer s.markDrained()
-	// A server that never began to serve does not know of the listener
+	// A server that never began to serve does not know of the listener. It is
+	// released before anything is logged
 	defer s.closeListener()
+
+	s.logger.Info("shutting down gRPC-Gateway server")
 
 	if err := s.server.Shutdown(shutdownCtx); err != nil {
 		// The drain ran out of time: cut the remaining connections rather

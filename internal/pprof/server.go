@@ -107,9 +107,11 @@ func (p *Server) serve() error {
 
 // Shutdown gracefully stops the pprof server
 func (p *Server) Shutdown(ctx context.Context) error {
-	p.logger.Info("shutting down pprof server")
-	// A server that never began to serve does not know of the listener
+	// A server that never began to serve does not know of the listener. It is
+	// released before anything is logged
 	defer p.closeListener()
+
+	p.logger.Info("shutting down pprof server")
 	if err := p.server.Shutdown(ctx); err != nil {
 		// A running CPU profile or trace outlives any deadline; close it.
 		return fmt.Errorf("pprof server shutdown error: %w", errjoin.Join(err, p.server.Close()))

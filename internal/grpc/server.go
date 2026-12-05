@@ -322,11 +322,12 @@ var ErrForcedStopIncomplete = errors.New("grpc: forced stop did not complete")
 // forces the stop and waits up to forceStopGrace; a handler that ignores its
 // context does not return in that time, and the error says so.
 func (s *Server) Shutdown(_ context.Context) error {
-	s.logger.Info("shutting down gRPC server")
-
 	// The address was bound in PreRun. A stop closes the listener of a server
-	// that is serving it; one that never began to is closed here.
+	// that is serving it; one that never began to is closed here. It is released
+	// before anything is logged: a handler that does not return does not keep it
 	defer s.closeListener()
+
+	s.logger.Info("shutting down gRPC server")
 
 	// A server whose preparation did not end has nothing to stop
 	if s.server == nil {

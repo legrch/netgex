@@ -145,6 +145,14 @@ func (s *Server) gatewayOptions() []gateway.Option {
 }
 
 // Run starts the Server and all its processes
+// stopUnstarted stops processes that were prepared and never ran, then says so:
+// released first, logged after, as the log handler is code of the application.
+func (s *Server) stopUnstarted(ctx context.Context, processes []Process, msg string) error {
+	errs := s.shutdown(ctx, processes)
+	s.logSafely(func() { s.logger.Info(msg) })
+	return joinErrors(errs)
+}
+
 func (s *Server) Run(ctx context.Context) error {
 	// The level of the default logger is the application's own setting, applied
 	// as it always was; what replaces a process-wide backend waits for Publish
@@ -167,8 +175,9 @@ func (s *Server) Run(ctx context.Context) error {
 	// stopped again: preparing may have started providers, listeners or workers.
 	for i := range processes {
 		if err := s.preRun(ctx, processes, i); err != nil {
-			s.logger.Error("pre-run error", "error", err)
+			// Released first, logged after: the log handler is code of the application
 			errs := append([]error{fmt.Errorf("pre-run error: %w", err)}, s.shutdown(ctx, processes[:i])...)
+			s.logSafely(func() { s.logger.Error("pre-run error", "error", err) })
 			return joinErrors(errs)
 		}
 	}
@@ -177,8 +186,7 @@ func (s *Server) Run(ctx context.Context) error {
 	// as they were, with nothing started: a Process.Run that begins now would only
 	// be told to stop
 	if ctx.Err() != nil {
-		s.logger.Info("context canceled before the start, shutting down")
-		return joinErrors(s.shutdown(ctx, processes))
+		return s.stopUnstarted(ctx, processes, "context canceled before the start, stopped")
 	}
 
 	// The telemetry providers become the process-wide ones now, once every process
@@ -192,8 +200,7 @@ func (s *Server) Run(ctx context.Context) error {
 	// The same, when the caller gave up while the providers were being published,
 	// or while another server was installing them: nothing is started
 	if ctx.Err() != nil {
-		s.logger.Info("context canceled while publishing, shutting down")
-		return joinErrors(s.shutdown(ctx, processes))
+		return s.stopUnstarted(ctx, processes, "context canceled while publishing, stopped")
 	}
 
 	// Create error channel, with room for every process: none blocks on it
@@ -274,8 +281,8 @@ func (s *Server) preRun(ctx context.Context, processes []Process, i int) error {
 		if returned {
 			return
 		}
-		s.logSafely(func() { s.logger.Error("pre-run did not return", "process", i) })
 		s.shutdown(ctx, processes[:i])
+		s.logSafely(func() { s.logger.Error("pre-run did not return", "process", i) })
 	}()
 	err := processes[i].PreRun(ctx)
 	returned = true
@@ -293,29 +300,27 @@ func (s *Server) publish(ctx context.Context, processes []Process, publish func(
 		if returned {
 			return
 		}
-		s.logSafely(func() { s.logger.Error("publishing the telemetry did not return") })
 		s.shutdown(ctx, processes)
+		s.logSafely(func() { s.logger.Error("publishing the telemetry did not return") })
 	}()
 	publish(ctx)
 	returned = true
 }
 
-// logSafely runs a log call, and drops the panic of a log handler: it is called
-// where a panic would end the rollback of a start or of a stop half way.
-func (*Server) logSafely(write func()) {
-	defer func() { _ = recover() }()
-	write()
-}
+// logSafely runs a log call, and survives a log handler that panics or ends its
+// goroutine with runtime.Goexit: it is called where either would end the rollback of
+// a start or of a stop half way. What is to be released is released before it.
+func (*Server) logSafely(write func()) { safelog.Call(write) }
 
 // waitForStop waits for the context to end or for a process to fail, and returns
 // that failure.
 func (s *Server) waitForStop(ctx context.Context, errCh <-chan error) []error {
 	select {
 	case <-ctx.Done():
-		s.logger.Info("context canceled, shutting down")
+		s.logSafely(func() { s.logger.Info("context canceled, shutting down") })
 		return nil
 	case err := <-errCh:
-		s.logger.Error("process error", "error", err)
+		s.logSafely(func() { s.logger.Error("process error", "error", err) })
 		return []error{err}
 	}
 }
@@ -691,15 +696,19 @@ type assembly struct {
 func (s *Server) shutdown(ctx context.Context, processes []Process) []error {
 	var errs []error
 
-	// Shutdown all processes in reverse order
+	// Shutdown all processes in reverse order, and log what failed once every one
+	// has been stopped: a log handler of the application is not a reason to leave
+	// a listener bound
 	for i := len(processes) - 1; i >= 0; i-- {
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.CloseTimeout)
 		err := s.shutdownWithin(shutdownCtx, i, processes[i])
 		cancel()
 		if err != nil {
-			s.logSafely(func() { s.logger.Error("shutdown error", "error", err) })
 			errs = append(errs, err)
 		}
+	}
+	for _, err := range errs {
+		s.logSafely(func() { s.logger.Error("shutdown error", "error", err) })
 	}
 
 	return errs
@@ -715,7 +724,12 @@ var shutdownSlack = 2 * time.Second
 // after it, from stopping. It is left running, and Run reports it.
 func (s *Server) shutdownWithin(ctx context.Context, index int, process Process) error {
 	result := make(chan error, 1)
-	go func() { result <- process.Shutdown(ctx) }()
+	go func() {
+		// A Shutdown that ends its goroutine, with runtime.Goexit, has not returned
+		err := fmt.Errorf("process %d: shutdown did not return", index)
+		defer func() { result <- err }()
+		err = process.Shutdown(ctx)
+	}()
 
 	budget := s.cfg.CloseTimeout + shutdownSlack
 	timer := time.NewTimer(budget)

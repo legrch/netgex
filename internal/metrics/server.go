@@ -109,9 +109,11 @@ func (m *Server) Run(_ context.Context) error {
 
 // Shutdown gracefully stops the metrics server
 func (m *Server) Shutdown(ctx context.Context) error {
-	m.logger.Info("shutting down metrics server")
-	// A server that never began to serve does not know of the listener
+	// A server that never began to serve does not know of the listener. It is
+	// released before anything is logged
 	defer m.closeListener()
+
+	m.logger.Info("shutting down metrics server")
 
 	shutdownCtx, cancel := context.WithTimeout(ctx, m.closeTimeout)
 	defer cancel()
