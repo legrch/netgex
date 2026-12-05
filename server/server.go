@@ -152,17 +152,6 @@ func (s *Server) stopUnstarted(ctx context.Context, processes []Process, msg str
 	return joinErrors(errs)
 }
 
-// wrapped is an error with a message in front of another's. The other's Error is
-// not called until somebody asks for the text: it is code of the application, and a
-// rollback must not wait for it, or be ended by it.
-type wrapped struct {
-	msg string
-	err error
-}
-
-func (w *wrapped) Error() string { return w.msg + ": " + w.err.Error() }
-func (w *wrapped) Unwrap() error { return w.err }
-
 // Run starts the Server and all its processes
 func (s *Server) Run(ctx context.Context) error {
 	// The level of the default logger is the application's own setting, applied
@@ -190,7 +179,7 @@ func (s *Server) Run(ctx context.Context) error {
 			// err, are code of the application
 			errs := s.shutdown(ctx, processes[:i])
 			s.logSafely(func() { s.logger.Error("pre-run error", "error", err) })
-			return joinErrors(append([]error{&wrapped{"pre-run error", err}}, errs...))
+			return joinErrors(append([]error{errjoin.Wrap("pre-run error", err)}, errs...))
 		}
 	}
 
@@ -253,7 +242,7 @@ func (s *Server) Run(ctx context.Context) error {
 	// Display splash screen after processes have started
 	s.displaySplash()
 
-	errs := s.waitForStop(ctx, errCh)
+	failure := s.waitForStop(ctx, errCh)
 	stopping.Store(true)
 
 	// Report NOT_SERVING before anything drains, so that no new work is sent
@@ -263,6 +252,15 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	cancelRun()
 	shutdownErrs := s.shutdown(ctx, processes)
+
+	// Said once the stop is under way: the log handler is code of the application
+	var errs []error
+	if failure != nil {
+		s.logSafely(func() { s.logger.Error("process error", "error", failure) })
+		errs = append(errs, failure)
+	} else {
+		s.logSafely(func() { s.logger.Info("context canceled, stopped") })
+	}
 
 	// A process that failed at the same moment, or while the others were
 	// stopping, has its error queued: it is as much a failure of the run as the
@@ -284,7 +282,7 @@ func (s *Server) runProcess(
 	returned := false
 	defer func() {
 		if !returned && !stopping.Load() && ctx.Err() == nil {
-			errCh <- &wrapped{fmt.Sprintf("process %d error", index), errRunDidNotReturn}
+			errCh <- errjoin.Wrap(fmt.Sprintf("process %d error", index), ErrRunDidNotReturn)
 		}
 	}()
 	s.logSafely(func() { s.logger.Info("starting process", "index", index) })
@@ -295,7 +293,7 @@ func (s *Server) runProcess(
 			s.logDropped(index, err)
 			return
 		}
-		errCh <- &wrapped{fmt.Sprintf("process %d error", index), err}
+		errCh <- errjoin.Wrap(fmt.Sprintf("process %d error", index), err)
 	}
 }
 
@@ -343,21 +341,20 @@ func (s *Server) publish(ctx context.Context, processes []Process, publish func(
 func (*Server) logSafely(write func()) { safelog.Call(write) }
 
 // waitForStop waits for the context to end or for a process to fail, and returns
-// that failure.
-func (s *Server) waitForStop(ctx context.Context, errCh <-chan error) []error {
+// that failure, nil for the context. It logs nothing: the stop begins first.
+func (*Server) waitForStop(ctx context.Context, errCh <-chan error) error {
 	select {
 	case <-ctx.Done():
-		s.logSafely(func() { s.logger.Info("context canceled, shutting down") })
 		return nil
 	case err := <-errCh:
-		s.logSafely(func() { s.logger.Error("process error", "error", err) })
-		return []error{err}
+		return err
 	}
 }
 
-// errRunDidNotReturn is the error of a process whose Run ended its goroutine with
-// runtime.Goexit, which is no return at all.
-var errRunDidNotReturn = errors.New("process Run did not return")
+// ErrRunDidNotReturn is wrapped by the error Run returns for a process whose Run
+// method ended its goroutine with runtime.Goexit, which is no return at all. Test
+// for it with errors.Is.
+var ErrRunDidNotReturn = errors.New("process Run did not return")
 
 // ErrProcessStillRunning is wrapped by the error Run returns for a process whose
 // Run method has not returned by the time the server gave up waiting for it after

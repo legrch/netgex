@@ -18,3 +18,19 @@ func TestJoin(t *testing.T) {
 	require.ErrorIs(t, joined, a)
 	require.ErrorIs(t, joined, b)
 }
+
+type loud struct{ asked *bool }
+
+func (l loud) Error() string { *l.asked = true; return "loud" }
+
+func TestWrap_DoesNotAskForTheTextUntilItIsAsked(t *testing.T) {
+	asked := false
+	cause := loud{&asked}
+
+	wrapped := Wrap("context", cause)
+
+	require.False(t, asked, "the error was asked for its text when it was wrapped")
+	require.ErrorIs(t, wrapped, cause)
+	require.Equal(t, "context: loud", wrapped.Error())
+	require.True(t, asked)
+}

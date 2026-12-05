@@ -328,7 +328,7 @@ var ErrForcedStopIncomplete = errors.New("grpc: forced stop did not complete")
 // does not make every handler safe: see the contract in the CHANGELOG.
 func (s *Server) Shutdown(_ context.Context) error {
 	// The address was bound in PreRun. A stop closes the listener of a server
-	// that is serving it; one that never began to is closed here
+	// that is serving it; one that never began to is closed here, on the way out
 	defer s.closeListener()
 
 	// A server whose preparation did not end has nothing to stop
@@ -344,6 +344,9 @@ func (s *Server) Shutdown(_ context.Context) error {
 		s.server.GracefulStop()
 		close(stopped)
 	}()
+	// The drain period runs from here, not from the end of a log line
+	drain := time.NewTimer(s.closeTimeout)
+	defer drain.Stop()
 	safelog.Call(func() { s.logger.Info("shutting down gRPC server") })
 
 	// Wait for shutdown or timeout
@@ -351,7 +354,7 @@ func (s *Server) Shutdown(_ context.Context) error {
 	case <-stopped:
 		safelog.Call(func() { s.logger.Info("gRPC server stopped gracefully") })
 		return nil
-	case <-time.After(s.closeTimeout):
+	case <-drain.C:
 	}
 
 	s.refuse()
@@ -360,10 +363,10 @@ func (s *Server) Shutdown(_ context.Context) error {
 		s.server.Stop()
 		close(forced)
 	}()
-	safelog.Call(func() { s.logger.Warn("gRPC server shutdown timed out, forcing stop") })
-
 	grace := time.NewTimer(forceStopGrace)
 	defer grace.Stop()
+	safelog.Call(func() { s.logger.Warn("gRPC server shutdown timed out, forcing stop") })
+
 	select {
 	case <-forced:
 		return nil

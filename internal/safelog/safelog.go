@@ -127,3 +127,16 @@ func Call(write func()) {
 	}()
 	<-done
 }
+
+// Stopped writes that what has stopped, through Call: at info when its stop
+// returned no error, at warn when it did. The error is not written: the server
+// reports it once, where it collects them.
+func Stopped(logger *slog.Logger, what string, err error) {
+	Call(func() {
+		if err != nil {
+			logger.Warn(what + " shut down with an error")
+			return
+		}
+		logger.Info(what + " shut down")
+	})
+}

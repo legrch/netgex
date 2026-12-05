@@ -99,14 +99,18 @@ func start(t *testing.T, opts ...Option) *running {
 	go func() { r.done <- srv.Run(ctx) }()
 	t.Cleanup(cancel)
 
-	for _, address := range []string{r.grpcAddress, httpAddress, metricsAddress} {
+	// The listeners are bound in PreRun, before anything serves: a dial that succeeds
+	// proves nothing. Wait for the HTTP servers to answer. The gateway registers its
+	// handlers only once the gRPC server has begun to serve, so it answering says
+	// that one does as well, without a call that the tests would then count.
+	for _, url := range []string{r.httpURL + "/health", r.metricsURL + "/metrics"} {
 		require.Eventually(t, func() bool {
-			conn, err := net.DialTimeout("tcp", address, 100*time.Millisecond)
+			resp, err := noKeepAlive.Get(url) //nolint:noctx // bounded by the client timeout
 			if err != nil {
 				return false
 			}
-			return conn.Close() == nil
-		}, 5*time.Second, 20*time.Millisecond, "listener %s did not come up", address)
+			return resp.Body.Close() == nil
+		}, 5*time.Second, 20*time.Millisecond, "%s did not answer", url)
 	}
 	return r
 }

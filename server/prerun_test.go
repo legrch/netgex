@@ -175,7 +175,7 @@ func TestServer_ProcessReturningTheCallersErrorBeforeTheServerNoticesHasNotFaile
 	defer cancel()
 	worker := callerWorker{caller: ctx, returned: make(chan struct{})}
 	logger := slog.New(gateOnLog{
-		Handler: slog.NewTextHandler(io.Discard, nil), msg: "context canceled, shutting down", gate: worker.returned,
+		Handler: slog.NewTextHandler(io.Discard, nil), msg: "context canceled, stopped", gate: worker.returned,
 	})
 	srv := NewServer(
 		WithLogger(logger),

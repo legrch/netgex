@@ -117,7 +117,8 @@ func (p *Server) Shutdown(ctx context.Context) error {
 		// A running CPU profile or trace outlives any deadline; close it.
 		err = fmt.Errorf("pprof server shutdown error: %w", errjoin.Join(err, p.server.Close()))
 	}
-	safelog.Call(func() { p.logger.Info("pprof server shut down") })
+	p.closeListener() // before anything is logged
+	safelog.Stopped(p.logger, "pprof server", err)
 	return err
 }
 

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	goruntime "runtime"
 	"sync"
 	"testing"
 	"time"
@@ -425,5 +426,30 @@ func TestServer_StopBeforeTheGRPCServerServesRegistersNothing(t *testing.T) {
 	case <-srv.Registered():
 		t.Fatal("the gateway reports it registered")
 	default:
+	}
+}
+
+// goexitingError is an error of the application whose Error method ends the goroutine
+// that asks for its text.
+type goexitingError struct{}
+
+func (goexitingError) Error() string { goruntime.Goexit(); return "" }
+
+// A registrar that fails with an error that cannot be asked for its text does not end
+// the goroutine of Run: the error is returned as it is, and its text is nobody's
+// business until the caller asks.
+func TestServer_Run_RegisterHTTPErrorIsNotAskedForItsText(t *testing.T) {
+	registrar := new(mockServiceRegistrar)
+	registrar.On("RegisterHTTP", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(goexitingError{})
+	srv := NewServer(slog.New(slog.NewJSONHandler(io.Discard, nil)), time.Second, ":50051", ":8081", WithServices(registrar))
+
+	result := make(chan error, 1)
+	go func() { result <- srv.Run(context.Background()) }() // not returned to, if Run's goroutine is ended
+
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, goexitingError{})
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run asked the error of the application for its text, and its goroutine ended")
 	}
 }

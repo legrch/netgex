@@ -23,3 +23,17 @@ func Join(errs ...error) error {
 		return errors.Join(present...)
 	}
 }
+
+// Wrap returns err with msg in front of it, and asks err for its text only when
+// somebody asks the result for its own: fmt.Errorf("%w") does it at once, and an
+// error of the application may do anything there, which a rollback must not wait for.
+// errors.Is and errors.As see err through it.
+func Wrap(msg string, err error) error { return &wrapped{msg, err} }
+
+type wrapped struct {
+	msg string
+	err error
+}
+
+func (w *wrapped) Error() string { return w.msg + ": " + w.err.Error() }
+func (w *wrapped) Unwrap() error { return w.err }

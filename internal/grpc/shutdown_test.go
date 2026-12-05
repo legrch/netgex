@@ -689,3 +689,56 @@ func TestBeginSignal_KeepsASignalNobodyWaitedFor(t *testing.T) {
 		t.Fatal("the signal was dropped")
 	}
 }
+
+// slowOnLog is a log handler that takes its time over one message.
+type slowOnLog struct {
+	slog.Handler
+	msg   string
+	delay time.Duration
+}
+
+//nolint:gocritic // the slog.Handler interface takes the record by value
+func (h slowOnLog) Handle(ctx context.Context, record slog.Record) error {
+	if record.Message == h.msg {
+		time.Sleep(h.delay)
+	}
+	return h.Handler.Handle(ctx, record)
+}
+
+// The drain period runs from the beginning of the stop, not from the end of the line
+// that says it began: a log handler that is slow over that line does not make the
+// drain, and so the forced stop, later.
+func TestServer_DrainPeriodDoesNotWaitForTheLogLine(t *testing.T) {
+	const period = time.Second
+	h := stubborn{
+		entered: make(chan struct{}), release: make(chan struct{}), exited: make(chan struct{}), once: new(sync.Once),
+	}
+	t.Cleanup(h.letGo)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := l.Addr().String()
+	require.NoError(t, l.Close())
+
+	logger := slog.New(slowOnLog{Handler: slog.NewTextHandler(io.Discard, nil), msg: "shutting down gRPC server", delay: period})
+	s := NewServer(logger, period, address)
+	require.NoError(t, s.PreRun(context.Background()))
+	h.register(s.server)
+	go func() { _ = s.Run(context.Background()) }()
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	_, err = conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, "/netgex.test.Stubborn/Hang", grpc.WaitForReady(true))
+	require.NoError(t, err)
+	receive(t, h.entered)
+
+	began := time.Now()
+	err = shutdownWithin(t, 10*time.Second, func() error { return s.Shutdown(context.Background()) })
+	elapsed := time.Since(began)
+
+	require.ErrorIs(t, err, ErrForcedStopIncomplete)
+	// The line, the drain and the grace run into each other: 1 s + 1 s. Counting the
+	// drain from the end of the line would be 3 s.
+	assert.Less(t, elapsed, 2600*time.Millisecond, "the drain period began after the log line")
+}

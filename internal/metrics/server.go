@@ -121,7 +121,8 @@ func (m *Server) Shutdown(ctx context.Context) error {
 	if err != nil {
 		err = fmt.Errorf("metrics server shutdown error: %w", errjoin.Join(err, m.server.Close()))
 	}
-	safelog.Call(func() { m.logger.Info("metrics server shut down") })
+	m.closeListener() // before anything is logged
+	safelog.Stopped(m.logger, "metrics server", err)
 	return err
 }
 

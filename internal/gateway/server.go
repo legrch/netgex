@@ -247,7 +247,7 @@ func (s *Server) prepare(ctx context.Context) error {
 		if err := registrar.RegisterHTTP(backendCtx, gwmux, s.grpcAddress, opts); err != nil {
 			detach()
 			closeBackends()
-			return fmt.Errorf("failed to register gateway: %w", err)
+			return errjoin.Wrap("failed to register gateway", err)
 		}
 	}
 	detach()
@@ -294,7 +294,8 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 
 	if err := s.prepare(ctx); err != nil {
-		s.logger.Error("the gateway handlers were not registered", "error", err)
+		// Not logged here: the server logs the error of a process, once its stop is
+		// under way
 		return err
 	}
 
@@ -323,7 +324,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		// than leave them to outlive the server.
 		err = fmt.Errorf("gateway server shutdown error: %w", errjoin.Join(err, s.server.Close()))
 	}
-	safelog.Call(func() { s.logger.Info("gRPC-Gateway server shut down") })
+	s.markDrained() // both before anything is logged
+	s.closeListener()
+	safelog.Stopped(s.logger, "gRPC-Gateway server", err)
 	return err
 }
 

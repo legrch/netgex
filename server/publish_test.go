@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,6 +13,7 @@ import (
 	goruntime "runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -314,5 +316,58 @@ func TestServer_ProcessThatEndsItsGoroutineInRunFailsTheServer(t *testing.T) {
 	err := receive(t, result)
 
 	require.Error(t, err)
-	assert.ErrorIs(t, err, errRunDidNotReturn)
+	assert.ErrorIs(t, err, ErrRunDidNotReturn)
+}
+
+// failingRun is a process whose Run fails at once, and which notes that it was stopped.
+type failingRun struct {
+	err     error
+	stopped chan struct{}
+	once    *sync.Once
+}
+
+func (failingRun) PreRun(context.Context) error { return nil }
+func (f failingRun) Run(context.Context) error  { return f.err }
+func (f failingRun) Shutdown(context.Context) error {
+	f.once.Do(func() { close(f.stopped) })
+	return nil
+}
+
+// seesStopOnLog is a log handler that notes whether a process had been stopped by the
+// time it was given one message.
+type seesStopOnLog struct {
+	slog.Handler
+	msg     string
+	stopped <-chan struct{}
+	saw     *atomic.Bool
+	first   *atomic.Bool
+}
+
+//nolint:gocritic // the slog.Handler interface takes the record by value
+func (h seesStopOnLog) Handle(ctx context.Context, record slog.Record) error {
+	if record.Message == h.msg && h.first.CompareAndSwap(false, true) { // the first one
+		select {
+		case <-h.stopped:
+			h.saw.Store(true)
+		case <-time.After(3 * time.Second):
+		}
+	}
+	return h.Handler.Handle(ctx, record)
+}
+
+// A process that fails starts the stop of the server before the failure is logged: the
+// log handler is code of the application, and the processes are stopped first.
+func TestServer_ProcessFailureBeginsTheStopBeforeItIsLogged(t *testing.T) {
+	failing := failingRun{err: errors.New("the process failed"), stopped: make(chan struct{}), once: new(sync.Once)}
+	var saw atomic.Bool
+	logger := slog.New(seesStopOnLog{
+		Handler: slog.NewTextHandler(io.Discard, nil), msg: "process error", stopped: failing.stopped, saw: &saw, first: new(atomic.Bool),
+	})
+	srv := newRunServer(t, failing)
+	srv.logger = logger
+
+	err := srv.Run(context.Background())
+
+	require.Error(t, err)
+	assert.True(t, saw.Load(), "the failure was logged before the processes were stopped")
 }
