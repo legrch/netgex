@@ -290,7 +290,10 @@ its forced stop. A `Shutdown` that is still running then is abandoned and report
 (`server.ErrShutdownTimeout`), so the budget does not depend on a process
 respecting its context. Finally `Run` waits up to one more `CLOSE_TIMEOUT` for the
 processes' `Run` functions to return (one second after a gRPC stop that did not
-complete), and returns `server.ErrProcessStillRunning` for each that has not.
+complete), and returns `server.ErrProcessStillRunning` for each that has not. A `Run`
+that ends its goroutine with `runtime.Goexit` while the server is running fails it with
+`server.ErrRunDidNotReturn`; once the server has begun to stop, or the context given
+to `Run` has ended, it counts as having returned and nothing is reported.
 Most shutdowns take a fraction of that.
 
 The interceptor chain, outermost first, is: recovery, request logging,

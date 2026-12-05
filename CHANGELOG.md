@@ -239,18 +239,17 @@ defaults behave differently.
   process. The errors that wrap the application's own (a failed `PreRun`, a failed
   `RegisterHTTP`, a failed `Run`) call its `Error` method when somebody reads the
   text of the wrapper, not when netgex wraps it. The start lines go through the
-  same guard. A process whose `Run` ends its
-  goroutine with `runtime.Goexit` fails the server with `server.ErrRunDidNotReturn`
-  (new), as it has not returned.
+  same guard. A process whose `Run` ends its goroutine with `runtime.Goexit` while
+  the server is running fails the server with `server.ErrRunDidNotReturn` (new), as
+  it has not returned. It is reported only then: once the server has begun to stop,
+  or the context given to `Run` has ended, a `Run` that ends its goroutine counts as
+  having returned, and nothing is reported.
 
-  Six log lines change against v1.2.0, for whoever matches on them:
+  Five log lines change against v1.2.0, for whoever matches on them:
   - `Run` says `context canceled, stopped`, after the stop, where it said `context
     canceled, shutting down`, before it.
   - The telemetry service says `telemetry services shut down`, after its providers
     have stopped, where it said `shutting down telemetry services`, before.
-  - The gateway no longer logs `the gateway handlers were not registered`: the error
-    of a failed `RegisterHTTP` is returned by `Run` and logged once, as `process
-    error`.
   - `shutting down metrics server`, `shutting down gRPC-Gateway server` and `shutting
     down pprof server` became `metrics server shut down`, `gRPC-Gateway server shut
     down` and `pprof server shut down`, written after the stop.

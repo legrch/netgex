@@ -306,17 +306,46 @@ type exitingRun struct{ lifecycle }
 
 func (*exitingRun) Run(context.Context) error { goruntime.Goexit(); return nil }
 
-// A process that ends its goroutine in Run has not returned, and a server must not
-// go on as if it were running: it fails, and stops the rest.
-func TestServer_ProcessThatEndsItsGoroutineInRunFailsTheServer(t *testing.T) {
-	srv := newRunServer(t, new(exitingRun))
-	result := make(chan error, 1)
-	go func() { result <- srv.Run(context.Background()) }()
+// exitingAfterStop is a process whose Run waits to be stopped, and then ends its
+// goroutine instead of returning.
+type exitingAfterStop struct {
+	lifecycle
+	started chan struct{}
+}
 
-	err := receive(t, result)
+func (p *exitingAfterStop) Run(ctx context.Context) error {
+	close(p.started)
+	<-ctx.Done()
+	goruntime.Goexit()
+	return nil
+}
 
-	require.Error(t, err)
-	assert.ErrorIs(t, err, ErrRunDidNotReturn)
+// A process that ends its goroutine in Run has not returned, and a server that is
+// running must not go on as if it were: it fails, and stops the rest. Once the server
+// has begun to stop, such a Run counts as having returned, and nothing is reported.
+func TestServer_ProcessThatEndsItsGoroutineInRun(t *testing.T) {
+	t.Run("while the server runs it fails the server", func(t *testing.T) {
+		srv := newRunServer(t, new(exitingRun))
+		result := make(chan error, 1)
+		go func() { result <- srv.Run(context.Background()) }()
+
+		err := receive(t, result)
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrRunDidNotReturn)
+	})
+
+	t.Run("during the stop it counts as having returned", func(t *testing.T) {
+		process := &exitingAfterStop{started: make(chan struct{})}
+		srv := newRunServer(t, process)
+		ctx, cancel := context.WithCancel(context.Background())
+		result := make(chan error, 1)
+		go func() { result <- srv.Run(ctx) }()
+		receive(t, process.started)
+		cancel()
+
+		require.NoError(t, receive(t, result), "a Run that ended its goroutine during the stop was reported")
+	})
 }
 
 // failingRun is a process whose Run fails at once, and which notes that it was stopped.
