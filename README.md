@@ -277,10 +277,11 @@ you, and an interceptor of your own sees the panic. Without one, the process end
 When the server starts to stop, the gRPC health service turns `NOT_SERVING`,
 then the context given to every process is canceled. The gateway drains first,
 then the gRPC server, each for up to `CLOSE_TIMEOUT`, and whatever is left is
-closed; the metrics and pprof servers stop last. Every other process, the
-telemetry service and those from `WithProcesses` included, is stopped with a
-context of its own that allows `CLOSE_TIMEOUT`, so a slow drain does not leave it
-an expired one. Give the platform's kill timeout room for the worst case, about
+closed. Then the telemetry service stops, then the processes from
+`WithProcesses`, in the reverse order they were given, and the metrics and pprof servers stop last,
+so that metrics can be scraped and a profile taken while the application drains.
+Every process is stopped with a context of its own that allows `CLOSE_TIMEOUT`,
+so a slow drain does not leave it an expired one. Give the platform's kill timeout room for the worst case, about
 (N + 1) x `CLOSE_TIMEOUT` plus two seconds for each process, where N is the number
 of processes (the gateway, the gRPC server, the metrics server, pprof, telemetry
 and your own): each is stopped with its own `CLOSE_TIMEOUT`, and `Run` holds every
@@ -293,9 +294,28 @@ complete), and returns `server.ErrProcessStillRunning` for each that has not.
 Most shutdowns take a fraction of that.
 
 The interceptor chain, outermost first, is: recovery and request logging,
-telemetry, your interceptors, recovery again next to the handler, the handler.
-Telemetry is ahead of your interceptors, so a call one of them rejects is still
-traced and counted.
+telemetry, recovery, your interceptors, recovery again next to the handler, the
+handler. Telemetry is ahead of your interceptors, so a call one of them rejects is
+still traced and counted, and so is one that panics: the recovery below telemetry
+turns that panic into `codes.Internal` there. A panic is counted and logged once,
+where it is first recovered.
+
+Three limits of this chain are accepted, and not bugs:
+
+- Interceptors you pass as `grpc.ChainUnaryInterceptor` or
+  `grpc.ChainStreamInterceptor` through `WithGRPCServerOptions` run before
+  telemetry, so what they reject is not measured. Use `WithGRPCUnaryInterceptors`
+  and `WithGRPCStreamInterceptors` for authentication. The same goes for an
+  interceptor that extracts the trace context from the request: to take effect
+  before the server span starts, it has to be passed as a server option, or the
+  span becomes a root span.
+- The refusal of calls during a forced stop is a tap handler, and gRPC arms the
+  deadline timer of a call before the tap handler runs. The timer of a refused
+  call stays armed until the deadline the client set. This is how grpc-go works
+  inside; it is bounded by that deadline and does no harm while the server stops.
+- The raw value of a panic goes to the server's logger, with the stack, and the
+  description of a status goes to the call's span. Do not put secrets in panic
+  values or in status messages.
 
 The gRPC server returns nil from its shutdown only once it has stopped and every
 handler has returned: it is created with `grpc.WaitForHandlers(true)`. After the
@@ -305,8 +325,10 @@ handshake, `Run` returns an error that wraps `server.ErrForcedStopIncomplete`
 (`stop still in progress after 1s; a handler may still be running`), and the
 process should end. With two or more failures `Run` returns them joined, so
 `errors.Is` finds each; one failure is returned as it is. A `Process` can have
-`Shutdown` called without `Run` when a later process fails to prepare. gRPC waits
-for pending handshakes before it closes anything, so a new connection gets
+`Shutdown` called without `Run` when a later process fails to prepare. A
+`Shutdown` runs on a goroutine of netgex, so a panic in it is not one the caller
+of `Run` can recover, and one that overruns its budget is abandoned, not
+interrupted. gRPC waits for pending handshakes before it closes anything, so a new connection gets
 `CLOSE_TIMEOUT`, and at least five seconds, to finish its handshake; gRPC's own
 default is two minutes. Pass `grpc.ConnectionTimeout` among the gRPC server
 options to change it.
