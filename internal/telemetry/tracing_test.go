@@ -354,7 +354,7 @@ func batchWorkers() int {
 	buf = buf[:runtime.Stack(buf, true)]
 	count := 0
 	for _, stack := range strings.Split(string(buf), "\n\n") {
-		if strings.Contains(stack, "(*batchSpanProcessor).processQueue") {
+		if strings.Contains(stack, "trace.NewBatchSpanProcessor") {
 			count++
 		}
 	}
