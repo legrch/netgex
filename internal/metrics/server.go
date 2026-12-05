@@ -14,6 +14,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/legrch/netgex/internal/errjoin"
+	"github.com/legrch/netgex/internal/safelog"
 )
 
 // Server represents a server for exposing Prometheus metrics
@@ -100,7 +101,7 @@ func (m *Server) PreRun(_ context.Context) error {
 
 // Run starts the metrics server
 func (m *Server) Run(_ context.Context) error {
-	m.logger.Info("starting metrics server", "address", m.server.Addr)
+	safelog.Call(func() { m.logger.Info("starting metrics server", "address", m.server.Addr) })
 	if err := m.serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("metrics server error: %w", err)
 	}
@@ -109,20 +110,19 @@ func (m *Server) Run(_ context.Context) error {
 
 // Shutdown gracefully stops the metrics server
 func (m *Server) Shutdown(ctx context.Context) error {
-	// A server that never began to serve does not know of the listener. It is
-	// released before anything is logged
+	// A server that never began to serve does not know of the listener
 	defer m.closeListener()
-
-	m.logger.Info("shutting down metrics server")
 
 	shutdownCtx, cancel := context.WithTimeout(ctx, m.closeTimeout)
 	defer cancel()
 
-	if err := m.server.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("metrics server shutdown error: %w", errjoin.Join(err, m.server.Close()))
+	// Stopped first, logged after: see safelog.Call
+	err := m.server.Shutdown(shutdownCtx)
+	if err != nil {
+		err = fmt.Errorf("metrics server shutdown error: %w", errjoin.Join(err, m.server.Close()))
 	}
-
-	return nil
+	safelog.Call(func() { m.logger.Info("metrics server shut down") })
+	return err
 }
 
 // serve serves the address bound in PreRun, or binds it, for a Run that no

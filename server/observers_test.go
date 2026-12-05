@@ -47,7 +47,7 @@ func TestServer_ContextCanceledBeforeTheStartStartsNoProcess(t *testing.T) {
 }
 
 // instrumentedWorker takes a tracer and an instrument from the OpenTelemetry globals
-// when it starts, as a worker of the application does, and uses them as it stops.
+// when it starts, as a worker of the application does, and uses them at once.
 type instrumentedWorker struct{ started chan struct{} }
 
 func (instrumentedWorker) PreRun(context.Context) error   { return nil }
@@ -58,11 +58,14 @@ func (w instrumentedWorker) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	close(w.started)
-	<-ctx.Done()
+	// Recorded before the test is told, and the server is stopped after that: what
+	// reaches the collector does not depend on how the stop is scheduled against
+	// the worker
 	_, span := tracer.Start(context.Background(), "worker-span")
 	span.End()
 	counter.Add(context.Background(), 1)
+	close(w.started)
+	<-ctx.Done()
 	return nil
 }
 

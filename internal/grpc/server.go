@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/tap"
 
+	"github.com/legrch/netgex/internal/safelog"
 	"github.com/legrch/netgex/service"
 )
 
@@ -283,7 +284,7 @@ func (s *Server) Run(_ context.Context) error {
 	}
 
 	// Start server
-	s.logger.Info("starting gRPC server", "address", s.address)
+	safelog.Call(func() { s.logger.Info("starting gRPC server", "address", s.address) })
 	s.servingOnce.Do(func() { close(s.serving) })
 	if err := s.server.Serve(lis); err != nil {
 		return fmt.Errorf("server error: %w", err)
@@ -321,16 +322,18 @@ var ErrForcedStopIncomplete = errors.New("grpc: forced stop did not complete")
 // returns nil exactly when the stop has returned. After the drain period it
 // forces the stop and waits up to forceStopGrace; a handler that ignores its
 // context does not return in that time, and the error says so.
+//
+// Each stop is begun before it is logged, and what is logged here goes through
+// safelog.Call. That narrows what a log handler of the application can hold up, it
+// does not make every handler safe: see the contract in the CHANGELOG.
 func (s *Server) Shutdown(_ context.Context) error {
 	// The address was bound in PreRun. A stop closes the listener of a server
-	// that is serving it; one that never began to is closed here. It is released
-	// before anything is logged: a handler that does not return does not keep it
+	// that is serving it; one that never began to is closed here
 	defer s.closeListener()
-
-	s.logger.Info("shutting down gRPC server")
 
 	// A server whose preparation did not end has nothing to stop
 	if s.server == nil {
+		safelog.Call(func() { s.logger.Info("shutting down gRPC server") })
 		return nil
 	}
 
@@ -341,22 +344,23 @@ func (s *Server) Shutdown(_ context.Context) error {
 		s.server.GracefulStop()
 		close(stopped)
 	}()
+	safelog.Call(func() { s.logger.Info("shutting down gRPC server") })
 
 	// Wait for shutdown or timeout
 	select {
 	case <-stopped:
-		s.logger.Info("gRPC server stopped gracefully")
+		safelog.Call(func() { s.logger.Info("gRPC server stopped gracefully") })
 		return nil
 	case <-time.After(s.closeTimeout):
 	}
 
-	s.logger.Warn("gRPC server shutdown timed out, forcing stop")
 	s.refuse()
 	forced := make(chan struct{})
 	go func() {
 		s.server.Stop()
 		close(forced)
 	}()
+	safelog.Call(func() { s.logger.Warn("gRPC server shutdown timed out, forcing stop") })
 
 	grace := time.NewTimer(forceStopGrace)
 	defer grace.Stop()
@@ -367,7 +371,7 @@ func (s *Server) Shutdown(_ context.Context) error {
 		// The graceful stop finished after all, which waits for handlers too
 		return nil
 	case <-grace.C:
-		s.logger.Error("the gRPC server has not finished stopping, not waiting for it")
+		safelog.Call(func() { s.logger.Error("the gRPC server has not finished stopping, not waiting for it") })
 		return fmt.Errorf("%w: stop still in progress after %s; a handler may still be running",
 			ErrForcedStopIncomplete, forceStopGrace)
 	}

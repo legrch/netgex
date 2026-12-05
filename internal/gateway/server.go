@@ -21,6 +21,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/legrch/netgex/internal/errjoin"
+	"github.com/legrch/netgex/internal/safelog"
 	"github.com/legrch/netgex/service"
 )
 
@@ -298,7 +299,7 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 
 	// Start the HTTP server
-	s.logger.Info("starting gRPC-Gateway server", "address", s.server.Addr)
+	safelog.Call(func() { s.logger.Info("starting gRPC-Gateway server", "address", s.server.Addr) })
 	if err := s.serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("gateway server error: %w", err)
 	}
@@ -312,19 +313,18 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	defer cancel()
 
 	defer s.markDrained()
-	// A server that never began to serve does not know of the listener. It is
-	// released before anything is logged
+	// A server that never began to serve does not know of the listener
 	defer s.closeListener()
 
-	s.logger.Info("shutting down gRPC-Gateway server")
-
-	if err := s.server.Shutdown(shutdownCtx); err != nil {
+	// Stopped first, logged after: see safelog.Call
+	err := s.server.Shutdown(shutdownCtx)
+	if err != nil {
 		// The drain ran out of time: cut the remaining connections rather
 		// than leave them to outlive the server.
-		return fmt.Errorf("gateway server shutdown error: %w", errjoin.Join(err, s.server.Close()))
+		err = fmt.Errorf("gateway server shutdown error: %w", errjoin.Join(err, s.server.Close()))
 	}
-
-	return nil
+	safelog.Call(func() { s.logger.Info("gRPC-Gateway server shut down") })
+	return err
 }
 
 // registerSwaggerHandler registers the Swagger UI handler

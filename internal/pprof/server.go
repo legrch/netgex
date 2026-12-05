@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/legrch/netgex/internal/errjoin"
+	"github.com/legrch/netgex/internal/safelog"
 )
 
 // Server represents a server for exposing pprof profiling endpoints
@@ -89,7 +90,7 @@ func (p *Server) PreRun(_ context.Context) error {
 
 // Run starts the pprof server
 func (p *Server) Run(_ context.Context) error {
-	p.logger.Info("starting pprof server", "address", p.server.Addr)
+	safelog.Call(func() { p.logger.Info("starting pprof server", "address", p.server.Addr) })
 	if err := p.serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("pprof server error: %w", err)
 	}
@@ -107,16 +108,17 @@ func (p *Server) serve() error {
 
 // Shutdown gracefully stops the pprof server
 func (p *Server) Shutdown(ctx context.Context) error {
-	// A server that never began to serve does not know of the listener. It is
-	// released before anything is logged
+	// A server that never began to serve does not know of the listener
 	defer p.closeListener()
 
-	p.logger.Info("shutting down pprof server")
-	if err := p.server.Shutdown(ctx); err != nil {
+	// Stopped first, logged after: see safelog.Call
+	err := p.server.Shutdown(ctx)
+	if err != nil {
 		// A running CPU profile or trace outlives any deadline; close it.
-		return fmt.Errorf("pprof server shutdown error: %w", errjoin.Join(err, p.server.Close()))
+		err = fmt.Errorf("pprof server shutdown error: %w", errjoin.Join(err, p.server.Close()))
 	}
-	return nil
+	safelog.Call(func() { p.logger.Info("pprof server shut down") })
+	return err
 }
 
 // closeListener releases the address; closing it again after the server has

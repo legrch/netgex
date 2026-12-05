@@ -1,20 +1,25 @@
 package server
 
 import (
+	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	goruntime "runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
 
 // A caller that gives up while the telemetry is being published, here in the line
@@ -179,20 +184,135 @@ func TestServer_PublishRollbackDoesNotDependOnTheLogHandlerReturning(t *testing.
 	assert.False(t, recordsSpans(), "the providers of the server that did not start are still published")
 }
 
-// A stop gives every address back whatever the log handler does as each server says
-// it is shutting down: it ends the goroutine of the shutdown with runtime.Goexit.
-// Each server releases its listener before it logs.
+// idleConnection makes one request on a connection to address and keeps the
+// connection, idle, as a client with keep-alive does.
+func idleConnection(t *testing.T, address, path string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	conn, err := net.Dial("tcp", address)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	_, err = fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\n\r\n", path, address)
+	require.NoError(t, err)
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, nil)
+	require.NoError(t, err)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	require.NoError(t, resp.Body.Close())
+	return conn, reader
+}
+
+// A stop gives every address back, and really stops each server, whatever the log
+// handler does as each says it is shutting down: it ends the goroutine with
+// runtime.Goexit. Each server stops, and releases its listener, before it logs.
+// Closing a listener is not stopping a server: the gRPC server stops taking calls
+// on a connection it has open, and the HTTP servers close their idle connections,
+// only if their stop was begun.
 func TestServer_StopDoesNotDependOnTheLogHandlerReturning(t *testing.T) {
 	logger := slog.New(goexiting{
 		Handler: slog.NewTextHandler(io.Discard, nil),
-		when:    func(r slog.Record) bool { return strings.HasPrefix(r.Message, "shutting down ") },
+		when: func(r slog.Record) bool {
+			return strings.HasPrefix(r.Message, "shutting down ") || strings.HasSuffix(r.Message, " shut down")
+		},
 	})
 	pprofAddress := freeAddress(t)
-	r := start(t, WithLogger(logger), WithPprof(true), WithPprofAddress(pprofAddress), WithServices(calls{func() error { return nil }}))
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	svc := calls{func() error { once.Do(func() { close(started) }); <-release; return nil }}
+	r := start(t, WithLogger(logger), WithPprof(true), WithPprofAddress(pprofAddress), WithServices(svc))
 	grpcAddress, httpAddress, metricsAddress := r.grpcAddress, strings.TrimPrefix(r.httpURL, "http://"),
 		strings.TrimPrefix(r.metricsURL, "http://")
 
+	// A stream that stays open keeps the gRPC stop from finishing, so that it can
+	// be looked at while it is under way
+	conn := dial(t, grpcAddress)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stream, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, streamMethod)
+	require.NoError(t, err)
+	require.NoError(t, stream.CloseSend())
+	receive(t, started)
+	idle := map[string]struct {
+		conn   net.Conn
+		reader *bufio.Reader
+	}{}
+	for name, target := range map[string][2]string{
+		"metrics": {metricsAddress, "/metrics"}, "gateway": {httpAddress, "/health"}, "pprof": {pprofAddress, "/debug/pprof/"},
+	} {
+		c, reader := idleConnection(t, target[0], target[1])
+		idle[name] = struct {
+			conn   net.Conn
+			reader *bufio.Reader
+		}{c, reader}
+	}
+
+	r.cancel()
+
+	// The gRPC server is draining: a new call on the connection it has open is
+	// refused, while the stream goes on. Without the stop, it would be answered
+	require.Eventually(t, func() bool { return healthOf(t, conn, "") == healthpb.HealthCheckResponse_UNKNOWN },
+		time.Second*3/2, 20*time.Millisecond, "the gRPC server did not begin to stop while its stream was open")
+
+	// The stream ends, so that the stop goes on to the servers after gRPC, which have
+	// closed the connections that were idle by the time it is over
+	close(release)
 	_ = r.stop(t)
+	for name, c := range idle {
+		require.NoError(t, c.conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+		_, err := c.reader.ReadByte()
+		require.ErrorIs(t, err, io.EOF, "%s: the idle connection was not closed by the stop", name)
+	}
 
 	assertPortsFree(t, grpcAddress, httpAddress, metricsAddress, pprofAddress)
+}
+
+// goexitingError is an error of the application whose Error method ends the goroutine
+// that asks for its text.
+type goexitingError struct{}
+
+func (goexitingError) Error() string { goruntime.Goexit(); return "" }
+
+// A PreRun that fails with an error whose Error method panics, or ends the goroutine,
+// does not keep the processes prepared before it bound: they are stopped first, and
+// the text of the error is asked for by nobody until the caller does. fmt.Errorf
+// would ask for it at once, and ends the goroutine of Run for the second kind.
+func TestServer_PreRunErrorWhoseErrorMethodMisbehavesStillRollsBack(t *testing.T) {
+	for name, cause := range map[string]error{"panics": panickingError{}, "ends the goroutine": goexitingError{}} {
+		t.Run(name, func(t *testing.T) {
+			worker := new(lifecycle)
+			srv := newRunServer(t, worker, failingPreRun{err: cause})
+
+			var err error
+			finished := make(chan any, 1)
+			go func() {
+				var panicked any
+				defer func() { finished <- panicked }() // also when the goroutine is ended by Goexit
+				defer func() { panicked = recover() }()
+				err = srv.Run(context.Background())
+			}()
+
+			assert.Nil(t, receive(t, finished), "Run asked for the text of the error of the application")
+			require.Error(t, err, "Run did not return, or returned no error")
+			require.ErrorIs(t, err, cause)
+			assert.True(t, worker.stopped.Load(), "the prepared process was not stopped")
+			assertPortsFree(t, srv.cfg.MetricsAddress)
+		})
+	}
+}
+
+// exitingRun is a process whose Run ends its goroutine instead of returning.
+type exitingRun struct{ lifecycle }
+
+func (*exitingRun) Run(context.Context) error { goruntime.Goexit(); return nil }
+
+// A process that ends its goroutine in Run has not returned, and a server must not
+// go on as if it were running: it fails, and stops the rest.
+func TestServer_ProcessThatEndsItsGoroutineInRunFailsTheServer(t *testing.T) {
+	srv := newRunServer(t, new(exitingRun))
+	result := make(chan error, 1)
+	go func() { result <- srv.Run(context.Background()) }()
+
+	err := receive(t, result)
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errRunDidNotReturn)
 }

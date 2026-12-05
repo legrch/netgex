@@ -144,7 +144,6 @@ func (s *Server) gatewayOptions() []gateway.Option {
 	return opts
 }
 
-// Run starts the Server and all its processes
 // stopUnstarted stops processes that were prepared and never ran, then says so:
 // released first, logged after, as the log handler is code of the application.
 func (s *Server) stopUnstarted(ctx context.Context, processes []Process, msg string) error {
@@ -153,6 +152,18 @@ func (s *Server) stopUnstarted(ctx context.Context, processes []Process, msg str
 	return joinErrors(errs)
 }
 
+// wrapped is an error with a message in front of another's. The other's Error is
+// not called until somebody asks for the text: it is code of the application, and a
+// rollback must not wait for it, or be ended by it.
+type wrapped struct {
+	msg string
+	err error
+}
+
+func (w *wrapped) Error() string { return w.msg + ": " + w.err.Error() }
+func (w *wrapped) Unwrap() error { return w.err }
+
+// Run starts the Server and all its processes
 func (s *Server) Run(ctx context.Context) error {
 	// The level of the default logger is the application's own setting, applied
 	// as it always was; what replaces a process-wide backend waits for Publish
@@ -175,10 +186,11 @@ func (s *Server) Run(ctx context.Context) error {
 	// stopped again: preparing may have started providers, listeners or workers.
 	for i := range processes {
 		if err := s.preRun(ctx, processes, i); err != nil {
-			// Released first, logged after: the log handler is code of the application
-			errs := append([]error{fmt.Errorf("pre-run error: %w", err)}, s.shutdown(ctx, processes[:i])...)
+			// Released first, logged after: the log handler, and the Error method of
+			// err, are code of the application
+			errs := s.shutdown(ctx, processes[:i])
 			s.logSafely(func() { s.logger.Error("pre-run error", "error", err) })
-			return joinErrors(errs)
+			return joinErrors(append([]error{&wrapped{"pre-run error", err}}, errs...))
 		}
 	}
 
@@ -231,14 +243,7 @@ func (s *Server) Run(ctx context.Context) error {
 		go func() {
 			defer running.Done()
 			defer finished[index].Store(true)
-			s.logger.Info("starting process", "index", index)
-			if err := process.Run(runCtx); err != nil {
-				if endedByStop(stopping.Load() || ctx.Err() != nil, err) {
-					s.logDropped(index, err)
-					return
-				}
-				errCh <- fmt.Errorf("process %d error: %w", index, err)
-			}
+			s.runProcess(ctx, runCtx, index, process, &stopping, errCh)
 		}()
 	}
 
@@ -267,6 +272,31 @@ func (s *Server) Run(ctx context.Context) error {
 
 	s.logger.Info("application stopped")
 	return joinErrors(errs)
+}
+
+// runProcess runs one process and reports how it ended: an error that is not the
+// error of a stop goes to errCh, and so does a Run that ended its goroutine, with
+// runtime.Goexit, without returning, as the server must not go on as if the process
+// were running.
+func (s *Server) runProcess(
+	ctx, runCtx context.Context, index int, process Process, stopping *atomic.Bool, errCh chan<- error,
+) {
+	returned := false
+	defer func() {
+		if !returned && !stopping.Load() && ctx.Err() == nil {
+			errCh <- &wrapped{fmt.Sprintf("process %d error", index), errRunDidNotReturn}
+		}
+	}()
+	s.logSafely(func() { s.logger.Info("starting process", "index", index) })
+	err := process.Run(runCtx)
+	returned = true
+	if err != nil {
+		if endedByStop(stopping.Load() || ctx.Err() != nil, err) {
+			s.logDropped(index, err)
+			return
+		}
+		errCh <- &wrapped{fmt.Sprintf("process %d error", index), err}
+	}
 }
 
 // preRun prepares processes[i]. A PreRun that does not return, by a panic, a
@@ -324,6 +354,10 @@ func (s *Server) waitForStop(ctx context.Context, errCh <-chan error) []error {
 		return []error{err}
 	}
 }
+
+// errRunDidNotReturn is the error of a process whose Run ended its goroutine with
+// runtime.Goexit, which is no return at all.
+var errRunDidNotReturn = errors.New("process Run did not return")
 
 // ErrProcessStillRunning is wrapped by the error Run returns for a process whose
 // Run method has not returned by the time the server gave up waiting for it after
