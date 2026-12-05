@@ -300,6 +300,13 @@ still traced and counted, and so is one that panics: the recovery below telemetr
 turns that panic into `codes.Internal` there. A panic is counted and logged once,
 where it is first recovered.
 
+The gateway registers its handlers (`RegisterHTTP` of each service) in `Run`,
+after the gRPC server has begun to serve, so a registrar may call it: with a
+blocking dial or a readiness check, for one. If a registrar fails, `Run` returns
+its error, and the OpenTelemetry providers and the log level of the default
+logger, which become process-wide only after the registration, are left as they
+were.
+
 Three limits of this chain are accepted, and not bugs:
 
 - Interceptors you pass as `grpc.ChainUnaryInterceptor` or

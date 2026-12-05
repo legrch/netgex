@@ -151,7 +151,7 @@ func WithRegisteredHook(hook func(map[string]grpc.ServiceInfo)) Option {
 }
 
 // ErrRunBeforePreRun is returned by Run on a server that was not prepared.
-var ErrRunBeforePreRun = errors.New("Run before PreRun")
+var ErrRunBeforePreRun = errors.New("netgex/grpc: Run before PreRun")
 
 // PreRun prepares the gRPC server and binds its address
 func (s *Server) PreRun(_ context.Context) error {

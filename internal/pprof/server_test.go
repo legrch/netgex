@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"sync"
 	"testing"
 	"time"
 
@@ -276,6 +277,15 @@ func TestServer_PreRunBindsTheAddress(t *testing.T) {
 // one failure and comes back as one: not as a join of the drain error and nil.
 func TestServer_ShutdownReturnsTheDrainErrorAlone(t *testing.T) {
 	srv := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), "127.0.0.1:0")
+	// The server tells when it has accepted the connection: until the headers have
+	// been read, which they are not, it counts as one that is not idle
+	active := make(chan struct{})
+	var once sync.Once
+	srv.server.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			once.Do(func() { close(active) })
+		}
+	}
 	require.NoError(t, srv.PreRun(context.Background()))
 	go func() { _ = srv.Run(context.Background()) }()
 
@@ -285,7 +295,11 @@ func TestServer_ShutdownReturnsTheDrainErrorAlone(t *testing.T) {
 	t.Cleanup(func() { _ = conn.Close() })
 	_, err = io.WriteString(conn, "GET /debug/pprof/ HTTP/1.1\r\nHost: test\r\n")
 	require.NoError(t, err)
-	time.Sleep(200 * time.Millisecond)
+	select {
+	case <-active:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server did not accept the connection")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()

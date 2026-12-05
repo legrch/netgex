@@ -211,29 +211,7 @@ func (s *Server) Run(ctx context.Context) error {
 	// Display splash screen after processes have started
 	s.displaySplash()
 
-	// Wait for context cancellation or error. The OpenTelemetry providers and the
-	// default logger become the process-wide ones once the gateway has registered
-	// its handlers, the last thing that can fail in a start, and only if the start
-	// has not been abandoned by then: one that failed leaves nothing behind that
-	// points at providers about to be stopped.
-	var errs []error
-	registered := built.registered
-	for waiting := true; waiting; {
-		select {
-		case <-registered:
-			registered = nil
-			if ctx.Err() == nil && len(errCh) == 0 {
-				publish()
-			}
-		case <-ctx.Done():
-			s.logger.Info("context canceled, shutting down")
-			waiting = false
-		case err := <-errCh:
-			s.logger.Error("process error", "error", err)
-			errs = append(errs, err)
-			waiting = false
-		}
-	}
+	errs := s.waitForStop(ctx, errCh, built.registered, publish)
 
 	// Report NOT_SERVING before anything drains, so that no new work is sent
 	// here in the meantime
@@ -251,6 +229,32 @@ func (s *Server) Run(ctx context.Context) error {
 
 	s.logger.Info("application stopped")
 	return joinErrors(errs)
+}
+
+// waitForStop waits for the context to end or for a process to fail, and returns
+// that failure. The OpenTelemetry providers and the default logger become the
+// process-wide ones once the gateway has registered its handlers, the last thing
+// that can fail in a start, and only if the start has not been abandoned by then:
+// one that failed leaves nothing behind that points at providers about to be
+// stopped.
+func (s *Server) waitForStop(
+	ctx context.Context, errCh <-chan error, registered <-chan struct{}, publish func(),
+) []error {
+	for {
+		select {
+		case <-registered:
+			registered = nil
+			if ctx.Err() == nil && len(errCh) == 0 {
+				publish()
+			}
+		case <-ctx.Done():
+			s.logger.Info("context canceled, shutting down")
+			return nil
+		case err := <-errCh:
+			s.logger.Error("process error", "error", err)
+			return []error{err}
+		}
+	}
 }
 
 // ErrProcessStillRunning is wrapped by the error Run returns for a process whose

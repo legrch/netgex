@@ -119,18 +119,26 @@ defaults behave differently.
   process that was prepared and never ran, so a `Process` must cope with that.
   The telemetry service stops the providers it had started, and makes its
   providers and propagators the global OpenTelemetry ones only once every process
-  of the server has been prepared, so a server that fails to prepare leaves the
-  globals, and another server's providers, as they were. That holds for
+  of the server has been prepared and the gateway has registered its handlers, so
+  a server that fails to start leaves the globals, and another server's
+  providers, as they were. That holds for
   `slog.SetDefault` too, with the `global` logging backend: it is called with the
   providers, no longer in `PreRun`. Everything that can fail in starting a server
   now fails before that point.
 - **The gRPC, gateway, metrics and pprof servers bind their addresses in
-  `PreRun`, before they serve, not in `Run`, and the gateway registers its
-  handlers there too.** An address that is taken, or a registrar that fails, now
-  fails the start before any process runs, and before the telemetry providers are
-  made global. The error names the address as before, and `Shutdown` releases an
+  `PreRun`, before they serve, not in `Run`.** An address that is taken now fails
+  the start before any process runs, and before the telemetry providers are made
+  global. The error names the address as before, and `Shutdown` releases an
   address that was bound and never served. Calling the gRPC server's `Run` before
-  its `PreRun` is an error (`Run before PreRun`).
+  its `PreRun` is an error (`netgex/grpc: Run before PreRun`).
+- **The gateway registers its handlers in `Run`, after the gRPC server serves, and
+  the telemetry providers, with the level of the default logger, become global once
+  that has succeeded.** `RegisterHTTP` of a registrar may therefore talk to the gRPC
+  server, with a blocking dial or a readiness call, as it could at 1.2.0, where the
+  processes started together. A registrar that fails ends the start with its error
+  and leaves the global providers and the default logger as they were; so does a
+  start that is abandoned, because the context of `Run` ended, before that point.
+  A line is logged before the registration starts.
 - A drain of the gateway, metrics or pprof server that ran out of time, when
   closing the connections then worked, is returned as that one error, not as a
   join of it with nil.
@@ -147,7 +155,8 @@ defaults behave differently.
   not dropped with it. Only a chain of single wrappers, `fmt.Errorf` with one
   `%w`, that ends in one of them counts as a stop. A status error with
   `codes.Canceled`, what a client call returns when its context ends, counts as
-  one too, under the same rule. A neighbor that ends with `context.Canceled`
+  one too, under the same rule. The shape of an error is checked before what it
+  says, and an `Unwrap` or `GRPCStatus` that panics makes the answer "failure". A neighbor that ends with `context.Canceled`
   because another process failed is not added to that failure.
 - **`Run` returns an error when a process is still running after it was stopped.**
   After stopping every process it waits up to `CLOSE_TIMEOUT` (one second after a
@@ -184,7 +193,11 @@ defaults behave differently.
   where it is first recovered. The outer recovery wraps the request
   logging too, and a call whose returned error panics when its code is read (a
   typed nil receiver in its `GRPCStatus` or `Error` method) is answered with
-  `codes.Internal` instead of ending the process. Accepted limits: interceptors you pass as
+  `codes.Internal` instead of ending the process. The recovery interceptors read
+  the returned error themselves, so this holds with request logging and telemetry
+  off, which is the default. A panic that only the outer recovery catches (one in
+  the telemetry, or in an interceptor passed as a server option) gets the panic
+  log line but no `rpc` completion line, as the logging does not see that call. Accepted limits: interceptors you pass as
   `grpc.ChainUnaryInterceptor` or `grpc.ChainStreamInterceptor` server options
   (`WithGRPCServerOptions`) run ahead of telemetry, and so are not measured; use
   `WithGRPCUnaryInterceptors` and `WithGRPCStreamInterceptors` for authentication.
