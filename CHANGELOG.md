@@ -221,8 +221,11 @@ defaults behave differently.
   so a callback of the meter that made it is accepted. The tracers and meters the globals hand out
   keep nothing per handle: every call resolves the delegate that is current, so an
   idle handle does not keep a retired provider alive (measured in
-  `BenchmarkProcessTracerStart`: 464 ns/op with the SDK tracer, 509 ns/op through
-  the process-wide one, the same 528 B and 2 allocations).
+  `BenchmarkProcessTracerStart`, median of five runs: 547 ns/op with the SDK tracer,
+  549 ns/op through the process-wide one, the same 528 B and 2 allocations; the
+  figures move by about ten percent from one run to the next. The version and the
+  schema URL of a tracer or meter are built into options once, and only instrumentation
+  attributes are copied on a call).
 
   **A stop stops first and logs after.** The gRPC, gateway, metrics and pprof
   servers begin to stop before they write a line about it (the graceful and the
@@ -240,7 +243,7 @@ defaults behave differently.
   goroutine with `runtime.Goexit` fails the server with `server.ErrRunDidNotReturn`
   (new), as it has not returned.
 
-  Three log lines change, for whoever matches on them:
+  Six log lines change against v1.2.0, for whoever matches on them:
   - `Run` says `context canceled, stopped`, after the stop, where it said `context
     canceled, shutting down`, before it.
   - The telemetry service says `telemetry services shut down`, after its providers
@@ -248,10 +251,13 @@ defaults behave differently.
   - The gateway no longer logs `the gateway handlers were not registered`: the error
     of a failed `RegisterHTTP` is returned by `Run` and logged once, as `process
     error`.
+  - `shutting down metrics server`, `shutting down gRPC-Gateway server` and `shutting
+    down pprof server` became `metrics server shut down`, `gRPC-Gateway server shut
+    down` and `pprof server shut down`, written after the stop.
 
-  The metrics, pprof, gateway and telemetry servers say `... shut down` as before,
-  now at warn, as `... shut down with an error`, when their stop returned an error;
-  the error itself is reported once, by `Run`.
+  Each of the `... shut down` lines is written after the stop, at warn as `... shut
+  down with an error` when the stop returned one; the error itself is reported once,
+  by `Run`.
 
   A process whose `Run` does not return after it was stopped fails the server with
   `server.ErrProcessStillRunning`, once `CLOSE_TIMEOUT` has passed (a
@@ -350,7 +356,11 @@ defaults behave differently.
   while the server runs is its own. A worker that holds the context given to `Run`
   and returns its error once it has ended has been stopped by it, whether that is
   `context.Canceled` or `context.DeadlineExceeded` (a deadline of that context, which
-  is a stop on no other occasion): a deadline of the worker's own is a failure.
+  is a stop on no other occasion): a deadline of the worker's own is a failure while
+  that context has not ended. The two cannot be told apart by the error alone: once
+  the context given to `Run` has ended by its deadline, any bare or singly wrapped
+  `context.DeadlineExceeded` that a worker returns is taken for that stop, also when
+  the worker's own timeout produced it.
   Any other error a `Run` returns after the stop is reported, which 1.2.0
   ignored, `net.ErrClosed` for one, and so is an error joined to one of those: it
   carries more than the stop (`errors.Join(ctx.Err(), flushErr)`), and the rest is
