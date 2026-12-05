@@ -9,7 +9,8 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/status"
+
+	"github.com/legrch/netgex/internal/rpcstatus"
 )
 
 // GetUnaryInterceptors returns the unary interceptors for telemetry
@@ -93,7 +94,7 @@ func (s *Service) TracingUnaryInterceptor() grpc.UnaryServerInterceptor {
 
 		// Set status based on error
 		if err != nil {
-			st, _ := status.FromError(err)
+			st := rpcstatus.Of(err)
 			span.SetStatus(codes.Error, st.Message())
 			span.SetAttributes(attribute.String("error.code", st.Code().String()))
 		} else {
@@ -135,7 +136,7 @@ func (s *Service) TracingStreamInterceptor() grpc.StreamServerInterceptor {
 
 		// Set status based on error
 		if err != nil {
-			st, _ := status.FromError(err)
+			st := rpcstatus.Of(err)
 			span.SetStatus(codes.Error, st.Message())
 			span.SetAttributes(attribute.String("error.code", st.Code().String()))
 		} else {
@@ -182,7 +183,7 @@ func (s *Service) MetricsUnaryInterceptor() grpc.UnaryServerInterceptor {
 		// Record metrics
 		statusCode := "success"
 		if err != nil {
-			statusCode = status.Code(err).String()
+			statusCode = rpcstatus.Of(err).Code().String()
 		}
 
 		method := s.served.Label(info.FullMethod)
@@ -229,7 +230,7 @@ func (s *Service) MetricsStreamInterceptor() grpc.StreamServerInterceptor {
 		// Record metrics
 		statusCode := "success"
 		if err != nil {
-			statusCode = status.Code(err).String()
+			statusCode = rpcstatus.Of(err).Code().String()
 		}
 
 		method := s.served.Label(info.FullMethod)

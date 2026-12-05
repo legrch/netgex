@@ -50,10 +50,10 @@ type Service struct {
 	// mu guards publish and released
 	mu sync.Mutex
 	// publish are the changes to the process-wide OpenTelemetry state that
-	// PreRun prepares and Publish makes; each returns the function that undoes it
-	publish []func() (release func())
-	// released are those functions, once Publish has made the changes
-	released []func()
+	// PreRun prepares and Publish makes; each returns the function that retires it
+	publish []func() (retire func())
+	// retire are those functions, once Publish has made the changes
+	retire []func()
 	// served is what call metrics may be labeled with; any other method is
 	// recorded as rpcmethod.Unknown
 	served rpcmethod.Set
@@ -129,39 +129,46 @@ func (s *Service) PreRun(ctx context.Context) (err error) {
 	return nil
 }
 
-// Publish makes the providers the process-wide OpenTelemetry ones, until
-// Shutdown gives the process back what it had. It is called once the whole
-// server has been prepared, not at the end of PreRun: a server that fails to start
-// after this service was prepared, over a port that is taken, would otherwise
-// leave the globals, which the SDK binds the first time they are set, pointing at
-// providers that are about to be stopped.
+// Publish makes the providers the process-wide OpenTelemetry ones, and the
+// logger the default one with the global logging backend, until Shutdown retires
+// them. It is called once the whole server has been prepared, not at the end of
+// PreRun: a server that fails to start after this service was prepared, over a
+// port that is taken, would otherwise leave the globals, which the SDK binds the
+// first time they are set, pointing at providers that are about to be stopped.
+//
+// A start that is abandoned just as it publishes, because the context ended
+// between the check and the call, publishes anyway: the Shutdown that follows
+// retires what was published, so the window is harmless.
 func (s *Service) Publish() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	for _, set := range s.publish {
-		s.released = append(s.released, set())
+		s.retire = append(s.retire, set())
 	}
 	s.publish = nil
 }
 
-// unpublish gives the process-wide state back, newest change first, wherever it
-// is still the one this service made. It runs before the providers are stopped:
-// a global must never point at a provider that is no longer running.
+// unpublish retires what Publish made, newest first: each global that is still
+// the one this service set becomes a provider that does nothing; one that the
+// application, or another server, has set since is left alone. The default logger
+// is never touched: the configured logger stays to the end, as it always did. It
+// runs before the providers are stopped: a global must never point at a provider
+// that is no longer running.
 func (s *Service) unpublish() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for i := len(s.released) - 1; i >= 0; i-- {
-		s.released[i]()
+	for i := len(s.retire) - 1; i >= 0; i-- {
+		s.retire[i]()
 	}
-	s.released = nil
+	s.retire = nil
 	s.publish = nil
 }
 
 // afterPreRun queues a change to the process-wide OpenTelemetry state, which
 // Publish makes once everything PreRun sets up has succeeded. set returns the
-// function that gives the previous state back.
+// function that retires the change.
 //
 // It matters because the SDK binds its default providers to the first provider
 // ever set, once, and cannot unbind them: a provider published and then stopped
@@ -184,7 +191,7 @@ func (*Service) Run(ctx context.Context) error {
 func (s *Service) Shutdown(ctx context.Context) error {
 	s.logger.Info("shutting down telemetry services")
 
-	// First the process gets its own providers back
+	// First the process-wide providers of this service are retired
 	s.unpublish()
 
 	var errs []error

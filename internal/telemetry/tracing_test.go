@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -102,7 +103,8 @@ func TestService_CallSpansStayWithTheirServer(t *testing.T) {
 
 			call(t, first, "/test.First/Early")
 			require.NoError(t, second.Shutdown(context.Background()))
-			assert.Same(t, first.traces, otel.GetTracerProvider(), "the first server's provider is not the global one again")
+			_, isNoop := otel.GetTracerProvider().(tracenoop.TracerProvider)
+			assert.True(t, isNoop, "the stopped second server's provider is still the global one")
 			call(t, first, "/test.First/Late")
 			require.NoError(t, first.Shutdown(context.Background()))
 
@@ -112,6 +114,24 @@ func TestService_CallSpansStayWithTheirServer(t *testing.T) {
 			assert.False(t, secondCollector.saw("/test.First/"), "calls reached the other server's collector")
 		})
 	}
+}
+
+// The span of a call carries the code the caller gets: a context error is
+// Canceled, as on the wire, not Unknown.
+func TestService_SpansRecordTheCodeOfTheWire(t *testing.T) {
+	s, c := startTracing(t, false)
+	fail := func(context.Context, any) (any, error) { return nil, fmt.Errorf("lookup: %w", context.Canceled) }
+	failStream := func(any, grpc.ServerStream) error { return fmt.Errorf("lookup: %w", context.DeadlineExceeded) }
+
+	_, err := s.TracingUnaryInterceptor()(context.Background(), nil, &grpc.UnaryServerInfo{FullMethod: "/test.First/Early"}, fail)
+	require.Error(t, err)
+	err = s.TracingStreamInterceptor()(nil, &wrappedServerStream{ctx: context.Background()},
+		&grpc.StreamServerInfo{FullMethod: "/test.First/EarlyStream"}, failStream)
+	require.Error(t, err)
+	require.NoError(t, s.Shutdown(context.Background())) // flushes the spans
+
+	assert.True(t, c.saw("Canceled"), "the span of the unary call does not carry the code Canceled")
+	assert.True(t, c.saw("DeadlineExceeded"), "the span of the stream does not carry the code DeadlineExceeded")
 }
 
 // With OpenTelemetry traces turned off, a server has no exporter, so it must not

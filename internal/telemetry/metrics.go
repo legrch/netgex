@@ -62,7 +62,7 @@ func (s *Service) setupMetrics(ctx context.Context) error {
 		)
 
 		// Made global by PreRun once everything has succeeded
-		s.afterPreRun(func() func() { return meterProviders.claim(mp) })
+		s.afterPreRun(func() func() { return publishMeterProvider(mp) })
 		s.meter = mp
 		s.logger.Info("initialized OTLP metrics exporter", "endpoint", cfg.Endpoint)
 
