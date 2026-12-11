@@ -8,8 +8,8 @@ import (
 const maxFields = 8
 
 var (
-	reasonPattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{0,62}$`)
-	fieldPattern  = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
+	reasonPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,62}$`)
+	fieldPattern  = regexp.MustCompile(`^[a-z][a-zA-Z0-9_]{1,63}$`)
 )
 
 // Strict makes attempts to set undeclared metadata keys panic. It defaults
@@ -35,7 +35,8 @@ type definitionOptions struct {
 type Option func(*definitionOptions)
 
 // Define declares an error with a public message. It panics if the domain is
-// empty or the reason fails to match ^[a-zA-Z][a-zA-Z0-9_]{0,62}$.
+// empty, the reason fails to match ^[A-Za-z][A-Za-z0-9_]{0,62}$, or a retry
+// delay is negative.
 func Define(kind Kind, domain, reason, message string, opts ...Option) *Def {
 	if domain == "" {
 		panic("errx: empty domain")
@@ -52,7 +53,7 @@ func Define(kind Kind, domain, reason, message string, opts ...Option) *Def {
 }
 
 // Fields declares public metadata keys. The first eight distinct keys that
-// match ^[a-z][a-z0-9_]{0,62}$ are allowed. Attempts to use other keys are
+// match ^[a-z][a-zA-Z0-9_]{1,63}$ are allowed. Attempts to use other keys are
 // handled by With. By default a definition allows no keys.
 func Fields(keys ...string) Option {
 	return func(opts *definitionOptions) {
@@ -73,6 +74,9 @@ func Fields(keys ...string) Option {
 // Retry declares a retry delay, including an explicit zero delay.
 func Retry(d time.Duration) Option {
 	return func(opts *definitionOptions) {
+		if d < 0 {
+			panic("errx: negative retry delay")
+		}
 		opts.delay = d
 		opts.hasRetry = true
 	}

@@ -27,6 +27,8 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 
+	"github.com/legrch/netgex/errx"
+
 	"github.com/legrch/netgex/internal/gateway"
 	grpcserver "github.com/legrch/netgex/internal/grpc"
 )
@@ -129,6 +131,39 @@ func TestServer_RejectedCallsAreMeasured(t *testing.T) {
 	require.NoError(t, r.stop(t)) // flushes the spans
 	assert.True(t, c.saw(unaryMethod), "the rejected call produced no span")
 	assert.True(t, c.saw(streamMethod), "the rejected stream produced no span")
+}
+
+func TestServer_ErrorMapperReportsMappedStatusWithoutRecovery(t *testing.T) {
+	restoreGlobals(t)
+
+	const private = "private-wrapper-marker"
+	c := &collector{}
+	endpoint := httptest.NewServer(c)
+	t.Cleanup(endpoint.Close)
+	definition := errx.Define(errx.NotFound, "example.api", "missing", "record not found")
+	failure := fmt.Errorf("%s: %w", private, definition.Cause(errors.New(private)))
+
+	r := start(t,
+		WithRecovery(false),
+		WithErrorMapper(ErrorMapperConfig{}),
+		WithTelemetry(),
+		WithOTEL(strings.TrimPrefix(endpoint.URL, "http://"), true),
+		WithMetricsBackend("prometheus", ""),
+		WithTracingBackend("otlp", strings.TrimPrefix(endpoint.URL, "http://")),
+		WithServices(calls{func() error { return failure }}),
+	)
+	conn := dial(t, r.grpcAddress)
+	assert.Equal(t, codes.NotFound, status.Code(callUnary(t, conn)))
+	assert.Equal(t, codes.NotFound, status.Code(callStream(t, conn)))
+
+	_, metrics := get(t, r.metricsURL+"/metrics")
+	assert.Contains(t, metrics, "netgex_grpc_requests_total{method=\""+unaryMethod+"\",status=\"NotFound\"} 1")
+	assert.Contains(t, metrics, "netgex_grpc_stream_requests_total{method=\""+streamMethod+"\",status=\"NotFound\"} 1")
+	require.NoError(t, r.stop(t))
+
+	assert.True(t, c.saw("NotFound"), "the trace error.code did not match the mapped code")
+	assert.True(t, c.saw("record not found"), "the trace status did not use the mapped message")
+	assert.False(t, c.saw(private), "the trace exposed the private error wrapper")
 }
 
 // A panic in an interceptor of the application becomes an Internal error below

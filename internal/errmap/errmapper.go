@@ -13,67 +13,128 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/legrch/netgex/errx"
+	"github.com/legrch/netgex/internal/rpcstatus"
 )
 
 type Mapper struct {
-	log     func(context.Context, string, error, []string)
-	neutral map[string]struct{}
+	log      func(context.Context, string, error, []string)
+	logPanic func(any)
+	neutral  map[string]struct{}
 }
 
-func New(log func(context.Context, string, error, []string), neutralMethods []string) *Mapper {
+func New(
+	log func(context.Context, string, error, []string),
+	logPanic func(any),
+	neutralMethods []string,
+) *Mapper {
 	neutral := make(map[string]struct{}, len(neutralMethods))
 	for _, method := range neutralMethods {
 		neutral[method] = struct{}{}
 	}
-	return &Mapper{log: log, neutral: neutral}
+	return &Mapper{log: log, logPanic: logPanic, neutral: neutral}
 }
 
 func (m *Mapper) Unary(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
-	resp, err := next(ctx, req)
-	return resp, m.mapError(ctx, info.FullMethod, err)
+	reportCtx := rpcstatus.WithReports(ctx)
+	finished := false
+	defer func() {
+		if !finished {
+			_, _ = rpcstatus.Finish(reportCtx, status.Error(codes.Internal, "internal error"))
+		}
+	}()
+	resp, err := next(reportCtx, req)
+	err = m.mapError(reportCtx, info.FullMethod, err)
+	_, _ = rpcstatus.Finish(reportCtx, err)
+	finished = true
+	return resp, err
 }
 
 func (m *Mapper) Stream(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) error {
-	return m.mapError(stream.Context(), info.FullMethod, next(srv, stream))
+	reportCtx := rpcstatus.WithReports(stream.Context())
+	finished := false
+	defer func() {
+		if !finished {
+			_, _ = rpcstatus.Finish(reportCtx, status.Error(codes.Internal, "internal error"))
+		}
+	}()
+	stream = &reportingStream{ServerStream: stream, ctx: reportCtx}
+	err := m.mapError(reportCtx, info.FullMethod, next(srv, stream))
+	_, _ = rpcstatus.Finish(reportCtx, err)
+	finished = true
+	return err
 }
 
 type statusError interface{ GRPCStatus() *status.Status }
 type multiCause interface{ Unwrap() []error }
 
-func isDirectStatus(err error) bool {
-	direct, ok := err.(statusError)
-	if !ok || errors.Unwrap(err) != nil {
-		return false
-	}
-	_, multi := err.(multiCause)
-	return !multi && direct.GRPCStatus() != nil
+type statusWrapper struct {
+	status   *status.Status
+	original error
 }
 
+func (e *statusWrapper) Error() string {
+	if err := e.status.Err(); err != nil {
+		return err.Error()
+	}
+	return "rpc error: code = " + e.status.Code().String() + " desc = " + e.status.Message()
+}
+
+func (e *statusWrapper) GRPCStatus() *status.Status { return e.status }
+func (e *statusWrapper) Unwrap() error              { return e.original }
+
+// reportingStream is a stream whose context carries the observers of the call.
+type reportingStream struct {
+	grpc.ServerStream
+	ctx context.Context //nolint:containedctx // the stream's own context, as grpc's wrapper has
+}
+
+func (s *reportingStream) Context() context.Context { return s.ctx }
+
 func (m *Mapper) mapError(ctx context.Context, method string, err error) error {
-	if err == nil || isDirectStatus(err) {
-		return err
+	if err == nil {
+		return nil
+	}
+	if direct, ok := err.(statusError); ok {
+		if resolved := direct.GRPCStatus(); resolved != nil {
+			return &statusWrapper{status: resolved, original: err}
+		}
 	}
 
 	dropped, mapped := m.classify(ctx, method, err)
 	if m.log != nil {
-		m.log(ctx, method, err, dropped)
+		m.logSafely(ctx, method, err, dropped)
 	}
-	return mapped
+	return &statusWrapper{status: mapped, original: err}
 }
 
-func (m *Mapper) classify(ctx context.Context, method string, err error) (dropped []string, mapped error) {
+func (m *Mapper) logSafely(ctx context.Context, method string, err error, dropped []string) {
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		failure := recover()
+		if m.logPanic != nil {
+			m.logPanic(failure)
+		}
+	}()
+	m.log(ctx, method, err, dropped)
+	completed = true
+}
+
+func (m *Mapper) classify(ctx context.Context, method string, err error) (dropped []string, mapped *status.Status) {
 	if _, neutral := m.neutral[method]; neutral {
-		return nil, neutralError()
+		return nil, neutralStatus()
 	}
 	for node := err; node != nil; node = errors.Unwrap(node) {
+		if _, multi := node.(multiCause); multi {
+			return nil, neutralStatus()
+		}
 		switch failure := classifiedNode(node).(type) {
 		case *errx.Error:
 			return failure.Dropped(), mapClassified(failure)
 		case *errx.Def:
 			return nil, mapClassified(failure)
-		}
-		if _, multi := node.(multiCause); multi {
-			return nil, neutralError()
 		}
 	}
 	return nil, mapContextOrUnknown(ctx, err)
@@ -109,22 +170,22 @@ func classifiedNode(node error) classifiedError {
 	return nil
 }
 
-func neutralError() error { return status.Error(codes.Unavailable, "unavailable") }
+func neutralStatus() *status.Status { return status.New(codes.Unavailable, "unavailable") }
 
-func mapContextOrUnknown(ctx context.Context, err error) error {
+func mapContextOrUnknown(ctx context.Context, err error) *status.Status {
 	switch ctxErr := ctx.Err(); {
 	case errors.Is(ctxErr, context.DeadlineExceeded):
-		return status.Error(codes.DeadlineExceeded, "deadline exceeded")
+		return status.New(codes.DeadlineExceeded, "deadline exceeded")
 	case ctxErr != nil:
-		return status.Error(codes.Canceled, "request canceled")
+		return status.New(codes.Canceled, "request canceled")
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		return status.Error(codes.Unavailable, "service temporarily unavailable")
+		return status.New(codes.Unavailable, "service temporarily unavailable")
 	default:
-		return status.Error(codes.Internal, "internal error")
+		return status.New(codes.Internal, "internal error")
 	}
 }
 
-func mapClassified(err classifiedError) error {
+func mapClassified(err classifiedError) *status.Status {
 	// Protobuf wire strings require UTF-8. Keep the classification and details
 	// if an application supplied a string containing invalid bytes.
 	meta := err.Metadata()
@@ -137,7 +198,7 @@ func mapClassified(err classifiedError) error {
 	}
 	withInfo, detailErr := st.WithDetails(info)
 	if detailErr != nil {
-		return st.Err()
+		return st
 	}
 	st = withInfo
 	if delay, ok := err.RetryDelay(); ok {
@@ -146,5 +207,5 @@ func mapClassified(err classifiedError) error {
 			st = withRetry
 		}
 	}
-	return st.Err()
+	return st
 }

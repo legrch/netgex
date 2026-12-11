@@ -22,6 +22,8 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
+
+	"github.com/legrch/netgex/errx"
 )
 
 const (
@@ -735,5 +737,60 @@ func TestServer_InterceptorChangingTheErrorAgreesOnTheWireTheLogAndTheMetrics(t 
 	assert.Contains(t, metrics, `netgex_grpc_requests_total{method="`+unaryMethod+`",status="PermissionDenied"} 1`)
 	assert.NotContains(t, metrics, `status="NotFound"`)
 	assert.Equal(t, 1, countLines(logs.String(), `msg=rpc`, "method="+unaryMethod, "code=PermissionDenied"))
+	require.NoError(t, r.stop(t))
+}
+
+type mappedIdentityObservation struct {
+	isOriginal bool
+	isCause    bool
+	asOriginal bool
+	publicText bool
+	errText    string
+}
+
+func TestServer_OuterInterceptorsRetainIdentityAfterMapping(t *testing.T) {
+	const private = "private-mapped-cause"
+	cause := errors.New(private)
+	definition := errx.Define(errx.NotFound, "example.api", "missing", "record not found")
+	original := definition.Cause(cause)
+	seen := make(chan mappedIdentityObservation, 2)
+	record := func(err error) {
+		var occurrence *errx.Error
+		asOriginal := errors.As(err, &occurrence) && occurrence == original
+		seen <- mappedIdentityObservation{
+			isOriginal: errors.Is(err, original),
+			isCause:    errors.Is(err, cause),
+			asOriginal: asOriginal,
+			publicText: strings.Contains(err.Error(), definition.Message()) && !strings.Contains(err.Error(), private),
+			errText:    err.Error(),
+		}
+	}
+	outerUnary := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		resp, err := next(ctx, req)
+		record(err)
+		return resp, err
+	}
+	outerStream := func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, next grpc.StreamHandler) error {
+		err := next(srv, stream)
+		record(err)
+		return err
+	}
+	r := start(t,
+		WithServices(calls{func() error { return original }}),
+		WithErrorMapper(ErrorMapperConfig{}),
+		WithGRPCServerOptions(grpc.UnaryInterceptor(outerUnary), grpc.StreamInterceptor(outerStream)),
+	)
+	conn := dial(t, r.grpcAddress)
+
+	for name, call := range map[string]func(*testing.T, *grpc.ClientConn) error{"unary": callUnary, "stream": callStream} {
+		clientErr := call(t, conn)
+		assert.Equal(t, codes.NotFound, status.Code(clientErr), name+": mapped code reached the client")
+		assert.Equal(t, definition.Message(), status.Convert(clientErr).Message(), name+": mapped text reached the client")
+		observed := receive(t, seen)
+		assert.True(t, observed.isOriginal, name+": errors.Is lost the original occurrence")
+		assert.True(t, observed.isCause, name+": errors.Is lost the original cause")
+		assert.True(t, observed.asOriginal, name+": errors.As lost the original occurrence")
+		assert.True(t, observed.publicText, name+": the wrapper exposed private text: %s", observed.errText)
+	}
 	require.NoError(t, r.stop(t))
 }

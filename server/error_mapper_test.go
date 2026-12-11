@@ -100,3 +100,116 @@ func TestErrorMapper_OptIn(t *testing.T) {
 	assert.Equal(t, def.Message(), st.Message())
 	assert.Empty(t, st.Details())
 }
+
+func TestErrorMapper_DeadlinePrecedence(t *testing.T) {
+	t.Run("server budget expires while caller remains live", func(t *testing.T) {
+		budget := 30 * time.Millisecond
+		logs := &logBuffer{}
+		r := start(t,
+			WithLogger(logs.logger()),
+			WithRequestLogging(true),
+			WithServices(calls{func() error { return nil }}),
+			WithGRPCUnaryInterceptors(unaryServerBudget(budget)),
+			WithGRPCStreamInterceptors(streamServerBudget(budget)),
+			WithErrorMapper(ErrorMapperConfig{}),
+		)
+		conn := dial(t, r.grpcAddress)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		require.Equal(t, codes.Unavailable, status.Code(callUnaryContext(t, conn, ctx)))
+		cancel()
+		ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+		require.Equal(t, codes.Unavailable, status.Code(callStreamContext(t, conn, ctx)))
+		cancel()
+		require.NoError(t, r.stop(t))
+		assert.Equal(t, 2, countLines(logs.String(), "msg=rpc", "code=Unavailable"))
+	})
+
+	t.Run("caller deadline ends first", func(t *testing.T) {
+		budget := time.Second
+		logs := &logBuffer{}
+		r := start(t,
+			WithLogger(logs.logger()),
+			WithRequestLogging(true),
+			WithServices(calls{func() error { return nil }}),
+			WithGRPCUnaryInterceptors(unaryServerBudget(budget)),
+			WithGRPCStreamInterceptors(streamServerBudget(budget)),
+			WithErrorMapper(ErrorMapperConfig{}),
+		)
+		conn := dial(t, r.grpcAddress)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		require.Equal(t, codes.DeadlineExceeded, status.Code(callUnaryContext(t, conn, ctx)))
+		cancel()
+		ctx, cancel = context.WithTimeout(context.Background(), 30*time.Millisecond)
+		require.Equal(t, codes.DeadlineExceeded, status.Code(callStreamContext(t, conn, ctx)))
+		cancel()
+		require.NoError(t, r.stop(t))
+		assert.Equal(t, 2, countLines(logs.String(), "msg=rpc", "code=DeadlineExceeded"))
+	})
+}
+
+func callUnaryContext(t *testing.T, conn *grpc.ClientConn, ctx context.Context) error {
+	t.Helper()
+	return conn.Invoke(ctx, unaryMethod, new(emptypb.Empty), new(emptypb.Empty))
+}
+
+func callStreamContext(t *testing.T, conn *grpc.ClientConn, ctx context.Context) error {
+	t.Helper()
+	stream, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, streamMethod)
+	if err != nil {
+		return err
+	}
+	if err := stream.CloseSend(); err != nil {
+		return err
+	}
+	return stream.RecvMsg(new(emptypb.Empty))
+}
+
+func unaryServerBudget(budget time.Duration) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		budgetCtx, cancel := context.WithTimeout(ctx, budget)
+		defer cancel()
+		resp, err := next(budgetCtx, req)
+		if err != nil {
+			return resp, err
+		}
+		<-budgetCtx.Done()
+		return nil, budgetCtx.Err()
+	}
+}
+
+func streamServerBudget(budget time.Duration) grpc.StreamServerInterceptor {
+	return func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, next grpc.StreamHandler) error {
+		budgetCtx, cancel := context.WithTimeout(stream.Context(), budget)
+		defer cancel()
+		err := next(srv, &budgetStream{ServerStream: stream, ctx: budgetCtx})
+		if err != nil {
+			return err
+		}
+		<-budgetCtx.Done()
+		return budgetCtx.Err()
+	}
+}
+
+type budgetStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s *budgetStream) Context() context.Context { return s.ctx }
+
+func TestErrorMapper_PanickingLogCallbackDoesNotChangeMappedStatus(t *testing.T) {
+	logs := &logBuffer{}
+	def := errx.Define(errx.NotFound, "example.api", "missing", "record not found")
+	r := start(t,
+		WithLogger(logs.logger()),
+		WithServices(calls{func() error { return def }}),
+		WithErrorMapper(ErrorMapperConfig{Log: func(context.Context, string, error, []string) { panic("private callback detail") }}),
+	)
+	conn := dial(t, r.grpcAddress)
+	assert.Equal(t, codes.NotFound, status.Code(callUnary(t, conn)))
+	assert.Equal(t, codes.NotFound, status.Code(callStream(t, conn)))
+	require.NoError(t, r.stop(t))
+
+	assert.Equal(t, 2, countLines(logs.String(), "msg=\"error mapper log callback panicked\""))
+	assert.NotContains(t, logs.String(), "private callback detail")
+}

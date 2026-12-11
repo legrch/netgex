@@ -38,26 +38,41 @@ func TestOccurrenceMetadata(t *testing.T) {
 
 func TestOccurrenceLimits(t *testing.T) {
 	const (
-		maxKeyLength   = 63
+		maxKeyLength   = 64
 		maxValueLength = 256
 		maxFields      = 8
 	)
-	lastKey := strings.Repeat("a", maxKeyLength)
-	longKey := lastKey + "a"
+	lastKey := "a" + strings.Repeat("Z", maxKeyLength-1)
+	longKey := lastKey + "Z"
 	def := errx.Define(errx.Invalid, "example.api", "invalid", "invalid input",
-		errx.Fields("Bad", longKey, "1not_first", "a", "a", "b", "c", "d", "e"),
-		errx.Fields("f", "g", lastKey, "overflow"))
+		errx.Fields("Bad", longKey, "1not_first", "a", "aa", "aa", "bb", "cc", "dd", "ee"),
+		errx.Fields("ff", "gg", lastKey, "overflow"))
 	maxValue := strings.Repeat("é", maxValueLength/2)
 	occurrence := def.With(lastKey, maxValue).
-		With("a", "a").With("b", "b").With("c", "c").With("d", "d").
-		With("e", "e").With("f", "f").With("g", "g").
-		With("overflow", "x").With("Bad", "x").With(longKey, "x").With("1not_first", "x").
-		With(lastKey, maxValue+"x").With("a", "new value")
+		With("aa", "a").With("bb", "b").With("cc", "c").With("dd", "d").
+		With("ee", "e").With("ff", "f").With("gg", "g").
+		With("overflow", "x").With("Bad", "x").With(longKey, "x").With("1not_first", "x").With("a", "x").
+		With(lastKey, maxValue+"x").With("aa", "new value")
 
 	assert.Len(t, occurrence.Metadata(), maxFields)
 	assert.Equal(t, maxValue, occurrence.Metadata()[lastKey])
-	assert.Equal(t, "new value", occurrence.Metadata()["a"])
-	assert.Equal(t, []string{"overflow", "Bad", longKey, "1not_first", lastKey}, occurrence.Dropped())
+	assert.Equal(t, "new value", occurrence.Metadata()["aa"])
+	assert.Equal(t, []string{"overflow", "Bad", longKey, "1not_first", "a", lastKey}, occurrence.Dropped())
+}
+
+func TestFieldKeyValidationBoundaries(t *testing.T) {
+	maxKey := "a" + strings.Repeat("Z", 63)
+	def := errx.Define(errx.Invalid, "example.api", "invalid", "invalid input",
+		errx.Fields("ab", "aB", "a0", "a_", maxKey))
+	occurrence := def.With("ab", "lower").With("aB", "upper").With("a0", "digit").
+		With("a_", "underscore").With(maxKey, "boundary")
+	assert.Equal(t, map[string]string{
+		"ab": "lower", "aB": "upper", "a0": "digit", "a_": "underscore", maxKey: "boundary",
+	}, occurrence.Metadata())
+
+	for _, key := range []string{"a", "A1", "1a", "a-b", maxKey + "Z"} {
+		assert.Equal(t, []string{key}, def.With(key, "value").Dropped(), "%q", key)
+	}
 }
 
 func TestStrictUndeclaredField(t *testing.T) {
@@ -85,4 +100,20 @@ func TestOccurrenceCauseAndAccessors(t *testing.T) {
 	delay, retry := occurrence.RetryDelay()
 	assert.True(t, retry)
 	assert.Equal(t, 2*time.Second, delay)
+}
+
+func TestRetryDelayValidation(t *testing.T) {
+	assert.PanicsWithValue(t, "errx: negative retry delay", func() {
+		_ = errx.Define(errx.Unavailable, "example.api", "busy", "try again", errx.Retry(-time.Nanosecond))
+	})
+
+	zero := errx.Define(errx.Unavailable, "example.api", "busy", "try again", errx.Retry(0))
+	delay, ok := zero.RetryDelay()
+	assert.True(t, ok)
+	assert.Zero(t, delay)
+
+	positive := errx.Define(errx.Unavailable, "example.api", "busy", "try again", errx.Retry(time.Second))
+	delay, ok = positive.RetryDelay()
+	assert.True(t, ok)
+	assert.Equal(t, time.Second, delay)
 }

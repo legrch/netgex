@@ -33,19 +33,19 @@ func TestErrorMapper_Decisions(t *testing.T) {
 		code    codes.Code
 		message string
 		details int
-		pass    bool
+		logged  int
 	}{
-		{"direct status", unaryMethod, direct, codes.Aborted, "deliberate status", 0, true},
-		{"direct status on neutral method", neutralMethod, direct, codes.Aborted, "deliberate status", 0, true},
-		{"wrapped status", unaryMethod, fmt.Errorf("private: %w", direct), codes.Internal, "internal error", 0, false},
-		{"context join", unaryMethod, errors.Join(context.DeadlineExceeded, classified), codes.Unavailable, "unavailable", 0, false},
-		{"wrapped join", unaryMethod, fmt.Errorf("private: %w", errors.Join(base, classified)), codes.Unavailable, "unavailable", 0, false},
-		{"classified", unaryMethod, fmt.Errorf("private: %w", classified), codes.NotFound, "record not found", 1, false},
-		{"classified before join", unaryMethod, outside.Cause(errors.Join(base, classified)), codes.AlreadyExists, "record conflict", 1, false},
-		{"classified before classified", unaryMethod, outside.Cause(classified), codes.AlreadyExists, "record conflict", 1, false},
-		{"neutral method", neutralMethod, fmt.Errorf("private: %w", classified), codes.Unavailable, "unavailable", 0, false},
-		{"unknown", unaryMethod, base, codes.Internal, "internal error", 0, false},
-		{"nil", unaryMethod, nil, codes.OK, "", 0, true},
+		{"direct status", unaryMethod, direct, codes.Aborted, "deliberate status", 0, 0},
+		{"direct status on neutral method", neutralMethod, direct, codes.Aborted, "deliberate status", 0, 0},
+		{"wrapped status", unaryMethod, fmt.Errorf("private: %w", direct), codes.Internal, "internal error", 0, 1},
+		{"context join", unaryMethod, errors.Join(context.DeadlineExceeded, classified), codes.Unavailable, "unavailable", 0, 1},
+		{"wrapped join", unaryMethod, fmt.Errorf("private: %w", errors.Join(base, classified)), codes.Unavailable, "unavailable", 0, 1},
+		{"classified", unaryMethod, fmt.Errorf("private: %w", classified), codes.NotFound, "record not found", 1, 1},
+		{"classified before join", unaryMethod, outside.Cause(errors.Join(base, classified)), codes.AlreadyExists, "record conflict", 1, 1},
+		{"classified before classified", unaryMethod, outside.Cause(classified), codes.AlreadyExists, "record conflict", 1, 1},
+		{"neutral method", neutralMethod, fmt.Errorf("private: %w", classified), codes.Unavailable, "unavailable", 0, 1},
+		{"unknown", unaryMethod, base, codes.Internal, "internal error", 0, 1},
+		{"nil", unaryMethod, nil, codes.OK, "", 0, 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -57,17 +57,15 @@ func TestErrorMapper_Decisions(t *testing.T) {
 				assert.Equal(t, tc.method, method)
 				assert.Equal(t, tc.err, err)
 				assert.Empty(t, dropped)
-			}, []string{neutralMethod})
+			}, nil, []string{neutralMethod})
 			mapped := mapper.mapError(ctx, tc.method, tc.err)
 			st := status.Convert(mapped)
 			assert.Equal(t, tc.code, st.Code())
 			assert.Equal(t, tc.message, st.Message())
 			assert.Len(t, st.Details(), tc.details)
-			if tc.pass {
-				assert.Equal(t, tc.err, mapped)
-				assert.Zero(t, logged)
-			} else {
-				assert.Equal(t, 1, logged)
+			assert.Equal(t, tc.logged, logged)
+			if tc.err != nil && tc.code == codes.Aborted {
+				require.ErrorIs(t, mapped, tc.err, "the status wrapper preserves the original error")
 			}
 		})
 	}
@@ -93,7 +91,7 @@ func TestErrorMapper_Context(t *testing.T) {
 		{expired, context.Canceled, codes.DeadlineExceeded, "deadline exceeded"},
 		{expired, errors.New("private transport error"), codes.DeadlineExceeded, "deadline exceeded"},
 	}
-	mapper := New(nil, nil)
+	mapper := New(nil, nil, nil)
 	for _, tc := range cases {
 		st := status.Convert(mapper.mapError(tc.ctx, unaryMethod, tc.err))
 		assert.Equal(t, tc.code, st.Code())
@@ -110,9 +108,57 @@ func TestErrorMapper_LogsDroppedKeys(t *testing.T) {
 	mapper := New(func(_ context.Context, _ string, err error, dropped []string) {
 		logged = err
 		droppedKeys = dropped
-	}, nil)
+	}, nil, nil)
 	mapped := mapper.mapError(t.Context(), unaryMethod, original)
 	require.Equal(t, codes.InvalidArgument, status.Code(mapped))
 	assert.Same(t, original, logged)
 	assert.Equal(t, []string{"secret"}, droppedKeys)
+}
+
+type statusWithCause struct {
+	status *status.Status
+	cause  error
+	reads  int
+}
+
+func (*statusWithCause) Error() string                { return "private status error" }
+func (e *statusWithCause) Unwrap() error              { return e.cause }
+func (e *statusWithCause) GRPCStatus() *status.Status { e.reads++; return e.status }
+
+func TestErrorMapper_PreservesTheOutermostStatusWithACause(t *testing.T) {
+	private := errors.New("private cause")
+	logged := 0
+	mapper := New(func(context.Context, string, error, []string) { logged++ }, nil, []string{neutralMethod})
+
+	for _, method := range []string{unaryMethod, neutralMethod} {
+		original := &statusWithCause{status: status.New(codes.Aborted, "deliberate public status"), cause: private}
+		mapped := mapper.mapError(t.Context(), method, original)
+		assert.Equal(t, codes.Aborted, status.Code(mapped))
+		assert.Equal(t, "deliberate public status", status.Convert(mapped).Message())
+		assert.NotContains(t, mapped.Error(), "private")
+		require.ErrorIs(t, mapped, original)
+		require.ErrorIs(t, mapped, private)
+		assert.Equal(t, 1, original.reads, "the original GRPCStatus must be read once")
+		assert.Zero(t, logged, "an outermost deliberate status bypasses Log")
+	}
+}
+
+type forwardingMulti struct{ children []error }
+
+func (forwardingMulti) Error() string     { return "joined error" }
+func (e forwardingMulti) Unwrap() []error { return e.children }
+func (e forwardingMulti) As(target any) bool {
+	for _, child := range e.children {
+		if errors.As(child, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestErrorMapper_DoesNotClassifyThroughAMultiCauseAs(t *testing.T) {
+	classified := errx.Define(errx.NotFound, "example.api", "missing", "record not found")
+	joined := forwardingMulti{children: []error{classified}}
+	mapped := New(nil, nil, nil).mapError(t.Context(), unaryMethod, joined)
+	assert.Equal(t, codes.Unavailable, status.Code(mapped))
 }

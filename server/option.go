@@ -64,8 +64,8 @@ func WithProcesses(processes ...Process) Option {
 // It replaces anything set by an earlier call; see WithAdditionalGRPCServerOptions.
 //
 // A grpc.ChainUnaryInterceptor or grpc.ChainStreamInterceptor passed here runs
-// inside request logging, outer recovery and the optional error mapper. A
-// single grpc.UnaryInterceptor or grpc.StreamInterceptor stands
+// inside request logging, outer recovery and the optional error mapper, and
+// before telemetry. A single grpc.UnaryInterceptor or grpc.StreamInterceptor stands
 // outside all of it: it sees the final status, and an error it changes afterwards
 // reaches the caller but not the log or the metrics. Remap errors in
 // WithGRPCUnaryInterceptors or in a chained interceptor.
@@ -122,27 +122,38 @@ func WithAdditionalGRPCStreamInterceptors(interceptors ...grpc.StreamServerInter
 
 // ErrorMapperConfig configures the opt-in gRPC error mapper.
 type ErrorMapperConfig struct {
-	// Log receives the original error and any discarded metadata keys from
-	// the classified occurrence. It runs on the call's goroutine and may be
-	// called concurrently. The original error may contain private information.
+	// Log receives the original error for errors that are mapped, and any
+	// discarded metadata keys from a classified occurrence. It runs on the call's
+	// goroutine and may be called concurrently. The original error may contain
+	// private information. A panic is caught and reported through the server
+	// logger without changing the mapped status.
 	Log func(ctx context.Context, method string, err error, dropped []string)
 
 	// NeutralMethods lists full gRPC method names ("/package.Service/Method")
-	// that return Unavailable for errors other than deliberate gRPC statuses.
+	// that return Unavailable for errors other than an outermost deliberate gRPC
+	// status. A status error wrapped with %w is not outermost.
 	NeutralMethods []string
 }
 
 // WithErrorMapper installs the mapper for unary and streaming calls. From
 // outside in, netgex runs its outer recovery and request logging, the mapper,
-// and the rest of the chain, including deadline policy and application
-// interceptors. gRPC runs a standalone grpc.UnaryInterceptor or
-// grpc.StreamInterceptor server option outside the entire chain. To include
-// application interceptors in mapping, use the netgex interceptor options or
-// grpc.ChainUnaryInterceptor and grpc.ChainStreamInterceptor.
+// and the rest of the chain with telemetry and application interceptors. The
+// mapper does not install a deadline policy. If an inner server budget expires
+// while the incoming call context is still live, the error maps to Unavailable;
+// an ended caller deadline maps to DeadlineExceeded.
+//
+// Caller-supplied grpc.ChainUnaryInterceptor and grpc.ChainStreamInterceptor
+// options run inside the mapper and before telemetry. The interceptors set by
+// WithGRPCUnaryInterceptors and WithGRPCStreamInterceptors run after telemetry.
+// gRPC runs a standalone grpc.UnaryInterceptor or grpc.StreamInterceptor
+// server option outside the entire chain. To include application interceptors
+// in mapping, use the netgex interceptor options or grpc.ChainUnaryInterceptor
+// and grpc.ChainStreamInterceptor through WithGRPCServerOptions.
 func WithErrorMapper(cfg ErrorMapperConfig) Option {
-	mapper := errmap.New(cfg.Log, cfg.NeutralMethods)
 	return func(s *Server) {
-		s.errorMapper = mapper
+		s.errorMapper = errmap.New(cfg.Log, func(any) {
+			s.logSafely(func() { s.logger.Warn("error mapper log callback panicked") })
+		}, cfg.NeutralMethods)
 	}
 }
 

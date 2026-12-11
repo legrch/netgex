@@ -31,7 +31,7 @@ func TestGoldenClassifiedStatus(t *testing.T) {
 		{errx.Unimplemented, codes.Unimplemented},
 		{errx.Internal, codes.Internal},
 	}
-	mapper := New(nil, nil)
+	mapper := New(nil, nil, nil)
 	for _, tc := range cases {
 		t.Run(tc.kind.String(), func(t *testing.T) {
 			const (
@@ -63,7 +63,7 @@ func TestGoldenClassifiedStatus(t *testing.T) {
 
 func TestDefinitionWithoutMetadata(t *testing.T) {
 	def := errx.Define(errx.Invalid, "example.api", "bad_request", "bad request")
-	st := status.Convert(New(nil, nil).mapError(t.Context(), unaryMethod, def))
+	st := status.Convert(New(nil, nil, nil).mapError(t.Context(), unaryMethod, def))
 	details := st.Details()
 	require.Len(t, details, 1)
 	info, ok := details[0].(*errdetails.ErrorInfo)

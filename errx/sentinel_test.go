@@ -18,7 +18,10 @@ func TestDefineValidation(t *testing.T) {
 	}
 	assert.Panics(t, func() { _ = errx.Define(errx.Invalid, "", "invalid", "message") })
 
-	for _, reason := range []string{"A", "Invalid_1", "a" + strings.Repeat("9", maxReasonLength-1)} {
+	for _, reason := range []string{
+		"A", "Invalid_1", "lower_case", "a" + strings.Repeat("9", maxReasonLength-1),
+		"Z" + strings.Repeat("a", maxReasonLength-1),
+	} {
 		def := errx.Define(errx.Invalid, "example.api", reason, "message")
 		assert.Equal(t, reason, def.Reason())
 		assert.Equal(t, "example.api", def.Domain())
