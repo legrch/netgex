@@ -2,15 +2,65 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 const otherUnaryMethod = "/netgex.test.Calls/OtherUnary"
+
+const deadlineUnaryMethod = "/netgex.test.Deadlines/Unary"
+
+type deadlineService struct {
+	handle func(context.Context) error
+}
+
+func (s deadlineService) RegisterGRPC(server *grpc.Server) {
+	server.RegisterService(&grpc.ServiceDesc{
+		ServiceName: "netgex.test.Deadlines",
+		HandlerType: (*any)(nil),
+		Methods: []grpc.MethodDesc{{
+			MethodName: "Unary",
+			Handler: func(_ any, ctx context.Context, dec func(any) error, chain grpc.UnaryServerInterceptor) (any, error) {
+				in := new(emptypb.Empty)
+				if err := dec(in); err != nil {
+					return nil, err
+				}
+				handler := func(ctx context.Context, _ any) (any, error) {
+					return new(emptypb.Empty), s.handle(ctx)
+				}
+				if chain == nil {
+					return handler(ctx, in)
+				}
+				return chain(ctx, in, &grpc.UnaryServerInfo{FullMethod: deadlineUnaryMethod}, handler)
+			},
+		}},
+	}, s)
+}
+
+func (deadlineService) RegisterHTTP(context.Context, *runtime.ServeMux, string, []grpc.DialOption) error {
+	return nil
+}
+
+func invokeDeadlineUnary(t *testing.T, conn *grpc.ClientConn, ctx context.Context) error {
+	t.Helper()
+	return conn.Invoke(ctx, deadlineUnaryMethod, new(emptypb.Empty), new(emptypb.Empty))
+}
+
+func deadlineTestCallContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
 
 func TestDeadlinePolicyUnary(t *testing.T) {
 	const defaultBudget = 2 * time.Minute
@@ -72,61 +122,12 @@ func TestDeadlinePolicyKeepsEarlierCallerDeadline(t *testing.T) {
 	assert.NoError(t, parent.Err())
 }
 
-type deadlineTestStream struct {
-	grpc.ServerStream
-	ctx context.Context
-}
-
-func (s *deadlineTestStream) Context() context.Context { return s.ctx }
-
-func TestDeadlinePolicyStream(t *testing.T) {
-	const defaultBudget = 2 * time.Minute
-	const noDeadlineMethod = "/netgex.test.Calls/LongStream"
-	p := DeadlinePolicy{
-		Stream:  defaultBudget,
-		Methods: map[string]time.Duration{streamMethod: time.Minute, noDeadlineMethod: 0},
-	}
-	for _, tt := range []struct {
-		method string
-		budget time.Duration
-	}{
-		{method: "/netgex.test.Calls/DefaultStream", budget: defaultBudget},
-		{method: streamMethod, budget: time.Minute},
-		{method: noDeadlineMethod},
-	} {
-		t.Run(tt.method, func(t *testing.T) {
-			stream := &deadlineTestStream{ctx: context.Background()}
-			start := time.Now()
-			var captured context.Context
-			err := p.stream(nil, stream, &grpc.StreamServerInfo{FullMethod: tt.method}, func(_ any, ss grpc.ServerStream) error {
-				captured = ss.Context()
-				require.NoError(t, captured.Err())
-				deadline, ok := captured.Deadline()
-				if tt.budget == 0 {
-					assert.False(t, ok)
-					assert.Same(t, stream, ss)
-				} else {
-					require.True(t, ok)
-					assert.WithinRange(t, deadline, start.Add(tt.budget), time.Now().Add(tt.budget))
-				}
-				return nil
-			})
-			require.NoError(t, err)
-			require.NotNil(t, captured)
-			if tt.budget > 0 {
-				assert.ErrorIs(t, captured.Err(), context.Canceled)
-			}
-		})
-	}
-}
-
 func TestWithDeadlinesRejectsNegativeDurations(t *testing.T) {
 	for _, tt := range []struct {
 		source string
 		policy DeadlinePolicy
 	}{
 		{source: "unary default", policy: DeadlinePolicy{Unary: -time.Second}},
-		{source: "stream default", policy: DeadlinePolicy{Stream: -time.Second}},
 		{source: unaryMethod, policy: DeadlinePolicy{Methods: map[string]time.Duration{unaryMethod: -time.Second}}},
 	} {
 		t.Run(tt.source, func(t *testing.T) {
@@ -143,7 +144,113 @@ func TestWithDeadlinesCopiesOverrides(t *testing.T) {
 	option := WithDeadlines(DeadlinePolicy{Methods: methods})
 	methods[unaryMethod] = 0
 	s := NewServer(option)
-	methods[streamMethod] = time.Minute
+	methods[otherUnaryMethod] = time.Minute
 
 	assert.Equal(t, map[string]time.Duration{unaryMethod: time.Minute}, s.deadlinePolicy.Methods)
+}
+
+func TestDeadlinePolicyLateHandlerResults(t *testing.T) {
+	t.Run("late success is deadline exceeded on the wire", func(t *testing.T) {
+		cause := make(chan error, 1)
+		r := start(t,
+			WithDeadlines(DeadlinePolicy{Unary: 40 * time.Millisecond}),
+			WithServices(deadlineService{handle: func(ctx context.Context) error {
+				<-ctx.Done()
+				cause <- context.Cause(ctx)
+				return nil
+			}}),
+		)
+		err := invokeDeadlineUnary(t, dial(t, r.grpcAddress), deadlineTestCallContext(t))
+		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+		assert.ErrorIs(t, <-cause, errBudget)
+		require.NoError(t, r.stop(t))
+	})
+
+	t.Run("late cancellation is deadline exceeded", func(t *testing.T) {
+		cause := make(chan error, 1)
+		r := start(t,
+			WithDeadlines(DeadlinePolicy{Unary: 40 * time.Millisecond}),
+			WithServices(deadlineService{handle: func(ctx context.Context) error {
+				<-ctx.Done()
+				cause <- context.Cause(ctx)
+				return fmt.Errorf("handler canceled: %w", context.Canceled)
+			}}),
+		)
+		err := invokeDeadlineUnary(t, dial(t, r.grpcAddress), deadlineTestCallContext(t))
+		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+		assert.ErrorIs(t, <-cause, errBudget)
+		require.NoError(t, r.stop(t))
+	})
+
+	t.Run("late canceled status is deadline exceeded", func(t *testing.T) {
+		r := start(t,
+			WithDeadlines(DeadlinePolicy{Unary: 40 * time.Millisecond}),
+			WithServices(deadlineService{handle: func(ctx context.Context) error {
+				<-ctx.Done()
+				return status.Error(codes.Canceled, "handler saw cancellation")
+			}}),
+		)
+		err := invokeDeadlineUnary(t, dial(t, r.grpcAddress), deadlineTestCallContext(t))
+		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+		require.NoError(t, r.stop(t))
+	})
+
+	t.Run("handler status survives budget expiry", func(t *testing.T) {
+		cause := make(chan error, 1)
+		r := start(t,
+			WithDeadlines(DeadlinePolicy{Unary: 40 * time.Millisecond}),
+			WithServices(deadlineService{handle: func(ctx context.Context) error {
+				<-ctx.Done()
+				cause <- context.Cause(ctx)
+				return status.Error(codes.NotFound, "missing after budget")
+			}}),
+		)
+		err := invokeDeadlineUnary(t, dial(t, r.grpcAddress), deadlineTestCallContext(t))
+		assert.Equal(t, codes.NotFound, status.Code(err))
+		assert.ErrorIs(t, <-cause, errBudget)
+		require.NoError(t, r.stop(t))
+	})
+
+	t.Run("caller cancellation stays canceled", func(t *testing.T) {
+		started := make(chan struct{})
+		serverErr := make(chan error, 1)
+		observe := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			resp, err := handler(ctx, req)
+			serverErr <- err
+			return resp, err
+		}
+		r := start(t,
+			WithDeadlines(DeadlinePolicy{Unary: time.Second}),
+			WithGRPCServerOptions(grpc.UnaryInterceptor(observe)),
+			WithServices(deadlineService{handle: func(ctx context.Context) error {
+				close(started)
+				<-ctx.Done()
+				return context.Canceled
+			}}),
+		)
+		conn := dial(t, r.grpcAddress)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() { result <- invokeDeadlineUnary(t, conn, ctx) }()
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("handler did not start")
+		}
+		cancel()
+		select {
+		case err := <-result:
+			assert.Equal(t, codes.Canceled, status.Code(err))
+		case <-time.After(5 * time.Second):
+			t.Fatal("call did not finish after caller cancellation")
+		}
+		select {
+		case err := <-serverErr:
+			assert.Equal(t, codes.Canceled, status.Code(err))
+		case <-time.After(5 * time.Second):
+			t.Fatal("server did not return the caller cancellation")
+		}
+		require.NoError(t, r.stop(t))
+	})
 }

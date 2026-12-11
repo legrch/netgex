@@ -2,19 +2,26 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
-// DeadlinePolicy sets server-side time limits for gRPC calls. An earlier caller
-// deadline still applies. All durations must be nonnegative.
-type DeadlinePolicy struct {
-	Unary  time.Duration // Default for unary calls. Zero adds no deadline.
-	Stream time.Duration // Default for streaming calls. Zero adds no deadline.
+var errBudget = errors.New("server deadline budget exceeded")
 
-	// Methods overrides either default by full gRPC method name, such as
+// DeadlinePolicy sets server-side time limits for unary gRPC calls. Streaming
+// calls get no server deadline from this policy: the budget would need to be
+// applied to the transport context through a tap handler, which is planned
+// separately. An earlier caller deadline still applies. All durations must be
+// nonnegative.
+type DeadlinePolicy struct {
+	Unary time.Duration // Default for unary calls. Zero adds no deadline.
+
+	// Methods overrides the unary default by full gRPC method name, such as
 	// /example.v1.Service/Method. Zero adds no deadline for that method.
 	Methods map[string]time.Duration
 }
@@ -22,9 +29,6 @@ type DeadlinePolicy struct {
 func (p DeadlinePolicy) validate() error {
 	if p.Unary < 0 {
 		return fmt.Errorf("deadline policy: unary default must be nonnegative, got %s", p.Unary)
-	}
-	if p.Stream < 0 {
-		return fmt.Errorf("deadline policy: stream default must be nonnegative, got %s", p.Stream)
 	}
 	for method, d := range p.Methods {
 		if d < 0 {
@@ -46,24 +50,13 @@ func (p DeadlinePolicy) unary(ctx context.Context, req any, info *grpc.UnaryServ
 	if d == 0 {
 		return handler(ctx, req)
 	}
-	ctx, cancel := context.WithTimeout(ctx, d)
+	budgetCtx, cancel := context.WithTimeoutCause(ctx, d, errBudget)
 	defer cancel()
-	return handler(ctx, req)
-}
-
-func (p DeadlinePolicy) stream(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-	d := p.duration(info.FullMethod, p.Stream)
-	if d == 0 {
-		return handler(srv, stream)
+	resp, err := handler(budgetCtx, req)
+	if context.Cause(budgetCtx) == errBudget &&
+		ctx.Err() == nil &&
+		(err == nil || errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled) {
+		return resp, context.DeadlineExceeded
 	}
-	ctx, cancel := context.WithTimeout(stream.Context(), d)
-	defer cancel()
-	return handler(srv, deadlineStream{ServerStream: stream, ctx: ctx})
+	return resp, err
 }
-
-type deadlineStream struct {
-	grpc.ServerStream
-	ctx context.Context
-}
-
-func (s deadlineStream) Context() context.Context { return s.ctx }

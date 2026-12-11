@@ -20,12 +20,14 @@ func TestServer_DeadlineBeforeApplicationInterceptors(t *testing.T) {
 		name   string
 		option []Option
 	}{
-		{name: "with policy", option: []Option{WithDeadlines(DeadlinePolicy{Unary: budget, Stream: budget})}},
+		{name: "with policy", option: []Option{WithDeadlines(DeadlinePolicy{
+			Unary:   budget,
+			Methods: map[string]time.Duration{streamMethod: budget},
+		})}},
 		{name: "without policy"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			const observations = 4
-			deadlines := make(chan time.Time, observations)
+			deadlines := make(chan time.Time, 4)
 			unary := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 				deadline, _ := ctx.Deadline()
 				deadlines <- deadline
@@ -51,18 +53,22 @@ func TestServer_DeadlineBeforeApplicationInterceptors(t *testing.T) {
 			defer timer.Stop()
 			started := time.Now()
 			require.NoError(t, conn.Invoke(ctx, unaryMethod, new(emptypb.Empty), new(emptypb.Empty)))
-			ss, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, streamMethod)
-			require.NoError(t, err)
-			require.NoError(t, ss.CloseSend())
-			require.ErrorIs(t, ss.RecvMsg(new(emptypb.Empty)), io.EOF)
-
-			for range observations {
+			for range 2 {
 				deadline := receive(t, deadlines)
 				if len(tc.option) > 0 {
 					assert.WithinRange(t, deadline, started.Add(budget), time.Now().Add(budget))
 				} else {
 					assert.True(t, deadline.IsZero())
 				}
+			}
+
+			ss, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, streamMethod)
+			require.NoError(t, err)
+			require.NoError(t, ss.CloseSend())
+			require.ErrorIs(t, ss.RecvMsg(new(emptypb.Empty)), io.EOF)
+			for range 2 {
+				deadline := receive(t, deadlines)
+				assert.True(t, deadline.IsZero(), "streaming calls get no deadline from the unary policy")
 			}
 			require.NoError(t, r.stop(t))
 		})

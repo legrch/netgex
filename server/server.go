@@ -679,9 +679,6 @@ func (s *Server) buildProcesses() *assembly {
 	if len(s.deadlinePolicy.Methods) > 0 || s.deadlinePolicy.Unary > 0 {
 		outerUnary = append(outerUnary, s.deadlinePolicy.unary)
 	}
-	if len(s.deadlinePolicy.Methods) > 0 || s.deadlinePolicy.Stream > 0 {
-		outerStream = append(outerStream, s.deadlinePolicy.stream)
-	}
 
 	serverOptions := append([]grpc.ServerOption{
 		grpc.ChainUnaryInterceptor(outerUnary...),
