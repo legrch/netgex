@@ -74,7 +74,8 @@ func (s *Scheduler) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.isStopping() {
 		close(s.stopping)
-		go s.stop() //nolint:gosec // G118: shutdown outlives the caller's context on purpose; ctx bounds only the wait.
+		// Shutdown outlives the caller's context on purpose; ctx bounds only the wait.
+		go s.stop()
 	}
 	s.mu.Unlock()
 
