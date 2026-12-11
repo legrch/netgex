@@ -31,6 +31,12 @@ func WithShutdownTimeout(d time.Duration) Option {
 	return func(s *Scheduler) { s.shutdownTimeout = d }
 }
 
+// WithLockTimeout sets the maximum time allowed for Locker.Lock, including pool checkout.
+// d must be positive. The default is 10 seconds.
+func WithLockTimeout(d time.Duration) Option {
+	return func(s *Scheduler) { s.lockTimeout = d }
+}
+
 // WithClock sets the clock used to schedule jobs. Job and shutdown deadlines use real time.
 func WithClock(clock clockwork.Clock) Option {
 	return func(s *Scheduler) { s.clock = clock }

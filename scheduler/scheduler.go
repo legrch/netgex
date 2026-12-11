@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-co-op/gocron/v2"
@@ -16,6 +17,7 @@ import (
 )
 
 const defaultShutdownTimeout = 60 * time.Second
+const defaultLockTimeout = 10 * time.Second
 
 // Scheduler schedules periodic jobs. Register jobs before Run.
 type Scheduler struct {
@@ -28,16 +30,21 @@ type Scheduler struct {
 	clock           clockwork.Clock
 	location        *time.Location
 	shutdownTimeout time.Duration
+	lockTimeout     time.Duration
 
-	mu           sync.Mutex
-	jobs         map[string]struct{}
-	started      bool
-	stopping     chan struct{}
-	shutdownDone chan struct{}
-	shutdownErr  error
+	mu              sync.Mutex
+	jobs            map[string]struct{}
+	jobDefs         []Job
+	prepared        bool
+	started         bool
+	admissionClosed atomic.Bool
+	stopping        chan struct{}
+	shutdownDone    chan struct{}
+	shutdownErr     error
 }
 
-// New creates a Scheduler with UTC as the default time zone.
+// New validates and stores the options with UTC as the default time zone. It does not create
+// the underlying gocron scheduler; that happens in PreRun or at the start of Run.
 func New(logger *slog.Logger, opts ...Option) (*Scheduler, error) {
 	if logger == nil {
 		logger = slog.Default()
@@ -46,6 +53,7 @@ func New(logger *slog.Logger, opts ...Option) (*Scheduler, error) {
 		logger:          logger.With("component", "scheduler"),
 		location:        time.UTC,
 		shutdownTimeout: defaultShutdownTimeout,
+		lockTimeout:     defaultLockTimeout,
 		jobs:            make(map[string]struct{}),
 		stopping:        make(chan struct{}),
 		shutdownDone:    make(chan struct{}),
@@ -53,27 +61,14 @@ func New(logger *slog.Logger, opts ...Option) (*Scheduler, error) {
 	for _, opt := range opts {
 		opt(s)
 	}
-
-	gocronOpts := []gocron.SchedulerOption{
-		gocron.WithLocation(s.location),
-		gocron.WithLogger(newSlogAdapter(s.logger)),
-		gocron.WithStopTimeout(s.shutdownTimeout),
-		gocron.WithGlobalJobOptions(gocron.WithSingletonMode(gocron.LimitModeReschedule)),
+	if s.location == nil {
+		return nil, errors.New("scheduler location must not be nil")
 	}
-	if s.clock != nil {
-		gocronOpts = append(gocronOpts, gocron.WithClock(s.clock))
+	if s.shutdownTimeout <= 0 {
+		return nil, errors.New("scheduler shutdown timeout must be positive")
 	}
-
-	inner, err := gocron.NewScheduler(gocronOpts...)
-	if err != nil {
-		return nil, fmt.Errorf("create gocron scheduler: %w", err)
-	}
-	s.inner = inner
-	if s.registerer != nil {
-		s.metrics, err = newMetrics(s.registerer)
-		if err != nil {
-			return nil, errors.Join(err, inner.Shutdown())
-		}
+	if s.lockTimeout <= 0 {
+		return nil, errors.New("scheduler lock timeout must be positive")
 	}
 	return s, nil
 }
@@ -85,22 +80,12 @@ func (s *Scheduler) AddJob(job Job) error {
 	if err := s.validateJob(job); err != nil {
 		return err
 	}
-
-	definition, opts := job.Schedule.build()
-	opts = append(opts, gocron.WithName(job.Name))
-	if job.RunOnStart {
-		opts = append(opts, gocron.WithStartAt(gocron.WithStartImmediately()))
-	}
-	task := gocron.NewTask(func(ctx context.Context) { s.runJob(ctx, job) })
-	registered, err := s.inner.NewJob(definition, task, opts...)
-	if err != nil {
-		return fmt.Errorf("add job %q: %w", job.Name, err)
-	}
-	if s.locker != nil {
-		if lockErr := s.locker.RegisterLock(job.Name, job.LockID); lockErr != nil {
-			removeErr := s.inner.RemoveJob(registered.ID())
-			return errors.Join(fmt.Errorf("register lock for job %q: %w", job.Name, lockErr), removeErr)
+	if s.prepared {
+		if err := s.registerJobLocked(job); err != nil {
+			return err
 		}
+	} else {
+		s.jobDefs = append(s.jobDefs, job)
 	}
 	s.jobs[job.Name] = struct{}{}
 	return nil
@@ -122,9 +107,92 @@ func (s *Scheduler) validateJob(job Job) error {
 		return fmt.Errorf("timeout must be nonnegative for job %q", job.Name)
 	case s.locker != nil && job.LockID == 0:
 		return fmt.Errorf("lock ID is required for job %q when a locker is configured", job.Name)
+	case job.Schedule.validate == nil:
+		return fmt.Errorf("schedule is invalid for job %q", job.Name)
+	}
+	if err := job.Schedule.validate(s.location); err != nil {
+		return fmt.Errorf("invalid schedule for job %q: %w", job.Name, err)
 	}
 	if _, exists := s.jobs[job.Name]; exists {
 		return fmt.Errorf("job %q is already registered", job.Name)
 	}
 	return nil
+}
+
+func (s *Scheduler) registerJobLocked(job Job) error {
+	definition, opts := job.Schedule.build()
+	opts = append(opts, gocron.WithName(job.Name))
+	if job.RunOnStart {
+		opts = append(opts, gocron.WithStartAt(gocron.WithStartImmediately()))
+	}
+	task := gocron.NewTask(func(ctx context.Context) { s.runJob(ctx, job) })
+	registered, err := s.inner.NewJob(definition, task, opts...)
+	if err != nil {
+		return fmt.Errorf("add job %q: %w", job.Name, err)
+	}
+	if s.locker != nil {
+		if lockErr := s.locker.RegisterLock(job.Name, job.LockID); lockErr != nil {
+			removeErr := s.inner.RemoveJob(registered.ID())
+			return errors.Join(fmt.Errorf("register lock for job %q: %w", job.Name, lockErr), removeErr)
+		}
+	}
+	return nil
+}
+
+// prepareLocked creates and configures gocron after New and AddJob have completed.
+// The caller must hold s.mu.
+func (s *Scheduler) prepareLocked() error {
+	if s.prepared {
+		return nil
+	}
+	gocronOpts := []gocron.SchedulerOption{
+		gocron.WithLocation(s.location),
+		gocron.WithLogger(newSlogAdapter(s.logger)),
+		gocron.WithStopTimeout(s.shutdownTimeout),
+		gocron.WithGlobalJobOptions(gocron.WithSingletonMode(gocron.LimitModeReschedule)),
+	}
+	if s.clock != nil {
+		gocronOpts = append(gocronOpts, gocron.WithClock(s.clock))
+	}
+	inner, err := gocron.NewScheduler(gocronOpts...)
+	if err != nil {
+		return fmt.Errorf("create gocron scheduler: %w", err)
+	}
+	s.inner = inner
+	if s.registerer != nil {
+		s.metrics, err = newMetrics(s.registerer)
+		if err != nil {
+			return errors.Join(err, s.cleanupPreparedLocked())
+		}
+	}
+	for _, job := range s.jobDefs {
+		if err := s.registerJobLocked(job); err != nil {
+			return errors.Join(err, s.cleanupPreparedLocked())
+		}
+	}
+	s.prepared = true
+	return nil
+}
+
+// cleanupPreparedLocked releases resources made during an unsuccessful preparation.
+// The caller must hold s.mu.
+func (s *Scheduler) cleanupPreparedLocked() error {
+	var errs []error
+	if s.inner != nil {
+		errs = append(errs, s.inner.Shutdown())
+		s.inner = nil
+	}
+	if s.metrics != nil {
+		collectors := []prometheus.Collector{
+			s.metrics.jobDuration,
+			s.metrics.jobRunsTotal,
+			s.metrics.lastSuccess,
+			s.metrics.inProgress,
+		}
+		for _, collector := range collectors {
+			s.registerer.Unregister(collector)
+		}
+		s.metrics = nil
+	}
+	return errors.Join(errs...)
 }

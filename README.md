@@ -521,8 +521,20 @@ single-use. When running it without a server, call `Shutdown` to cancel and
 drain jobs after `Run` returns.
 
 For multiple replicas, pass `scheduler.WithLocker(pglock.New(pool))` and assign
-each job a unique, nonzero `LockID` that is the same on every replica. Prefer a
-dedicated pool because a running job holds one session until it finishes.
+each job a unique, nonzero `LockID` that is the same on every replica. The pool
+must connect directly to PostgreSQL or through a session-affine proxy. Transaction
+and statement pooling, including PgBouncer in those modes, is not supported. Prefer
+a dedicated pool because a running job holds one session until it finishes.
+
+`scheduler.WithLockTimeout(d)` bounds the whole lock acquisition call, including
+pool checkout; its default is 10 seconds. A timeout skips the run and is logged
+as a lock error. This deadline is independent of `Job.Timeout`, which bounds only
+the callback, and the 5-second unlock budget. Unlock uses a context that scheduler
+shutdown does not cancel.
+
+PostgreSQL advisory lock mutual exclusion holds while the backend session that
+took the lock survives. If a job's side effects must remain exclusive across
+session loss, the resource performing those side effects must fence stale workers.
 Lock contention skips the run at debug level. Store errors are logged at warn
 level. Run the PostgreSQL adapter integration test with
 `NETGEX_TEST_DATABASE_URL` set to a test database.

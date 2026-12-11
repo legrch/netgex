@@ -9,10 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `scheduler` runs singleton interval and UTC-by-default cron jobs as a server
-  process, with optional run on start, per-job timeouts, panic recovery, bounded
-  shutdown, audit records and Prometheus metrics.
-- `scheduler/pglock` coordinates jobs across replicas with PostgreSQL advisory
-  locks and discards sessions when the lock or unlock outcome is uncertain.
+  process, with optional run on start, per-job timeouts and
+  `WithLockTimeout` (10 seconds by default) for lock acquisition, plus panic
+  recovery, bounded shutdown, audit records and Prometheus metrics.
+- `scheduler/pglock` coordinates jobs across replicas with session-scoped
+  PostgreSQL advisory locks and discards sessions when the lock or unlock
+  outcome is uncertain. It requires a direct PostgreSQL connection or a
+  session-affine proxy; transaction and statement pooling are unsupported.
+  Mutual exclusion ends with session loss, so protected resources must fence
+  stale workers when their side effects need continued exclusivity.
 
 ## [1.3.0] - 2026-12-04
 

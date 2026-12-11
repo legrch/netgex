@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/go-co-op/gocron/v2"
@@ -12,13 +13,16 @@ type JobFunc func(ctx context.Context) (details any, err error)
 
 // Schedule defines when a job runs. Construct it with Cron or Every.
 type Schedule struct {
-	build func() (gocron.JobDefinition, []gocron.JobOption)
+	build    func() (gocron.JobDefinition, []gocron.JobOption)
+	validate func(*time.Location) error
 }
 
 // Cron creates a schedule from a five-field cron expression.
 func Cron(expr string) Schedule {
 	return Schedule{build: func() (gocron.JobDefinition, []gocron.JobOption) {
 		return gocron.CronJob(expr, false), []gocron.JobOption{gocron.WithCronImplementation(&cronSchedule{})}
+	}, validate: func(loc *time.Location) error {
+		return (&cronSchedule{}).IsValid(expr, loc, time.Now())
 	}}
 }
 
@@ -26,6 +30,11 @@ func Cron(expr string) Schedule {
 func Every(d time.Duration) Schedule {
 	return Schedule{build: func() (gocron.JobDefinition, []gocron.JobOption) {
 		return gocron.DurationJob(d), nil
+	}, validate: func(*time.Location) error {
+		if d <= 0 {
+			return errors.New("interval must be positive")
+		}
+		return nil
 	}}
 }
 

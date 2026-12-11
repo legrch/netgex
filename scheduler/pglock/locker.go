@@ -1,4 +1,7 @@
 // Package pglock implements distributed scheduler locks using PostgreSQL advisory locks.
+// Mutual exclusion holds only while the backend session that acquired the lock survives.
+// If a job's side effects must remain exclusive after session loss, the resource performing
+// those side effects must fence stale workers.
 package pglock
 
 import (
@@ -21,7 +24,9 @@ const (
 	unlockSQL      = "SELECT pg_advisory_unlock($1)"
 )
 
-// Locker pins a PostgreSQL session for each acquired lock.
+// Locker pins a PostgreSQL session for each acquired lock. The configured pool must connect
+// directly to PostgreSQL or through a session-affine proxy. Transaction and statement pooling,
+// including PgBouncer in those modes, is not supported.
 type Locker struct {
 	acquire func(context.Context) (connection, error)
 	mu      sync.RWMutex
@@ -30,7 +35,12 @@ type Locker struct {
 
 var _ scheduler.Locker = (*Locker)(nil)
 
-// New creates a Locker. A dedicated pool keeps long jobs from occupying the API pool.
+// New creates a Locker. A dedicated pool keeps long jobs from occupying the API pool. The pool
+// must connect directly to PostgreSQL or through a session-affine proxy; transaction and
+// statement pooling, including PgBouncer in those modes, is not supported. Advisory lock
+// mutual exclusion holds while the backend session that acquired the lock survives. If a job's
+// side effects must remain exclusive across session loss, the resource performing those side
+// effects must fence stale workers.
 func New(pool *pgxpool.Pool) *Locker {
 	return &Locker{
 		acquire: func(ctx context.Context) (connection, error) {

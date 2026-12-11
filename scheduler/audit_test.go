@@ -15,6 +15,7 @@ func TestAuditAndMetrics(t *testing.T) {
 	audit := &recordingAudit{}
 	registry := prometheus.NewRegistry()
 	s := testScheduler(t, testLogger(), WithAuditLogger(audit), WithMetrics(registry))
+	require.NoError(t, s.PreRun(context.Background()))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s.runJob(ctx, Job{Name: "panicking", Fn: func(context.Context) (any, error) {

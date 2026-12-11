@@ -123,10 +123,11 @@ func TestAddJob(t *testing.T) {
 			job := valid
 			tc.edit(&job)
 			require.Error(t, s.AddJob(job))
-			require.Empty(t, s.inner.Jobs())
+			require.Empty(t, s.jobDefs)
 		})
 	}
 	require.NoError(t, s.AddJob(valid))
+	require.Len(t, s.jobDefs, 1)
 	require.ErrorContains(t, s.AddJob(valid), "already registered")
 	require.NoError(t, s.start(context.Background()))
 	valid.Name = "late"
