@@ -31,6 +31,7 @@ import (
 	"github.com/legrch/netgex/internal/safelog"
 
 	"github.com/legrch/netgex/internal/errjoin"
+	"github.com/legrch/netgex/internal/errmap"
 	grpcserver "github.com/legrch/netgex/internal/grpc"
 )
 
@@ -88,6 +89,7 @@ type Server struct {
 	grpcServerOptions            []grpc.ServerOption
 	grpcUnaryServerInterceptors  []grpc.UnaryServerInterceptor
 	grpcStreamServerInterceptors []grpc.StreamServerInterceptor
+	errorMapper                  *errmap.Mapper
 	gwServerMuxOptions           []runtime.ServeMuxOption
 	gwCORSEnabled                bool
 	gwCORSOptions                cors.Options
@@ -604,9 +606,10 @@ func joinErrors(errs []error) error { return errjoin.Join(errs...) }
 func (s *Server) buildProcesses() *assembly {
 	processes := slices.Clone(s.processes)
 	publish := func(context.Context) {}
-	// The chain, outermost first: the outer recovery, then request logging, then
-	// what the telemetry service records, then a middle recovery, then the
-	// interceptors of the application, then the inner recovery, then the handler.
+	// The chain starts with the outer recovery, request logging and the
+	// optional error mapper, then caller-supplied gRPC chain options. Next come
+	// telemetry, middle recovery, the application's netgex interceptors, inner
+	// recovery, and the handler.
 	// Telemetry is ahead of the application's interceptors so that a call one of
 	// them rejects, an authentication interceptor's Unauthenticated, still gets
 	// its span and its metric. The middle recovery is there for the same reason
@@ -667,6 +670,10 @@ func (s *Server) buildProcesses() *assembly {
 	if s.cfg.RequestLogging {
 		outerUnary = append(outerUnary, interceptor.UnaryLogging(s.logger))
 		outerStream = append(outerStream, interceptor.StreamLogging(s.logger))
+	}
+	if s.errorMapper != nil {
+		outerUnary = append(outerUnary, s.errorMapper.Unary)
+		outerStream = append(outerStream, s.errorMapper.Stream)
 	}
 
 	serverOptions := append([]grpc.ServerOption{

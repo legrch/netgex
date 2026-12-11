@@ -25,6 +25,7 @@ This package offers a unified approach to create and manage various server compo
 - `server/` - Main server implementation
 - `service/` - Service registration interfaces
 - `config/` - Configuration utilities
+- `errx/` - Transport-neutral error definitions and occurrences
 - `splash/` - Terminal startup display
 - `internal/` - Internal implementation details:
   - `grpc/` - gRPC server implementation
@@ -243,6 +244,36 @@ The list options above, and `WithServices`, replace whatever an earlier call set
 `WithAdditionalServices`, `WithAdditionalGRPCServerOptions`,
 `WithAdditionalGRPCUnaryInterceptors`, `WithAdditionalGRPCStreamInterceptors`
 and `WithAdditionalGatewayMuxOptions` append instead.
+
+### Classified errors
+
+Define reusable errors in `errx` and install `server.WithErrorMapper` to expose
+their public messages and structured details from unary and streaming calls.
+
+```go
+import (
+	"time"
+
+	"github.com/legrch/netgex/errx"
+	"github.com/legrch/netgex/server"
+)
+
+var errBusy = errx.Define(errx.Unavailable, "orders.api", "queue_busy", "queue is busy",
+	errx.Fields("queue"), errx.Retry(time.Second))
+
+func queueError(cause error) error {
+	return errBusy.Cause(cause).With("queue", "orders")
+}
+
+func newServer() *server.Server {
+	return server.NewServer(server.WithErrorMapper(server.ErrorMapperConfig{}))
+}
+```
+
+The mapper sends `ErrorInfo` and the declared `RetryInfo`. The gateway
+includes those details in its default gRPC status JSON. Use
+`ErrorMapperConfig.Log` to inspect the original error and discarded metadata
+keys. Keep causes and sensitive data out of public messages and metadata.
 
 ### Panics, health and shutdown
 
