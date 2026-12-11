@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"strings"
@@ -9,7 +10,64 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
+
+func TestServer_DeadlineBeforeApplicationInterceptors(t *testing.T) {
+	const budget = time.Minute
+	for _, tc := range []struct {
+		name   string
+		option []Option
+	}{
+		{name: "with policy", option: []Option{WithDeadlines(DeadlinePolicy{Unary: budget, Stream: budget})}},
+		{name: "without policy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const observations = 4
+			deadlines := make(chan time.Time, observations)
+			unary := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+				deadline, _ := ctx.Deadline()
+				deadlines <- deadline
+				return handler(ctx, req)
+			}
+			stream := func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+				deadline, _ := ss.Context().Deadline()
+				deadlines <- deadline
+				return handler(srv, ss)
+			}
+			r := start(t, append([]Option{
+				WithServices(calls{func() error { return nil }}),
+				WithGRPCUnaryInterceptors(unary), WithGRPCStreamInterceptors(stream),
+				WithGRPCServerOptions(grpc.ChainUnaryInterceptor(unary), grpc.ChainStreamInterceptor(stream)),
+			}, tc.option...)...)
+			conn := dial(t, r.grpcAddress)
+
+			// Bound the test without advertising a client deadline to the server.
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			const testTimeout = 5 * time.Second
+			timer := time.AfterFunc(testTimeout, cancel)
+			defer timer.Stop()
+			started := time.Now()
+			require.NoError(t, conn.Invoke(ctx, unaryMethod, new(emptypb.Empty), new(emptypb.Empty)))
+			ss, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, streamMethod)
+			require.NoError(t, err)
+			require.NoError(t, ss.CloseSend())
+			require.ErrorIs(t, ss.RecvMsg(new(emptypb.Empty)), io.EOF)
+
+			for range observations {
+				deadline := receive(t, deadlines)
+				if len(tc.option) > 0 {
+					assert.WithinRange(t, deadline, started.Add(budget), time.Now().Add(budget))
+				} else {
+					assert.True(t, deadline.IsZero())
+				}
+			}
+			require.NoError(t, r.stop(t))
+		})
+	}
+}
 
 // A profile in progress holds up the pprof server's shutdown. The application's
 // listeners must close without waiting for it.
