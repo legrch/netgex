@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"runtime"
 	"sync"
@@ -18,19 +19,22 @@ import (
 )
 
 func TestLockTimeoutSkipsRunAndLaterTickRuns(t *testing.T) {
-	const interval = 50 * time.Millisecond
+	const interval = time.Second
+	const lockTimeout = 20 * time.Millisecond
+	const jobLockID int64 = 11
+	const expectedLockCalls int32 = 2
+	clock := clockwork.NewFakeClockAt(time.Now())
 	var log logBuffer
 	locker := &timeoutThenSuccessLocker{
-		attempts:  make(chan int32, 2),
 		firstDone: make(chan struct{}),
 	}
-	s := testScheduler(t, slog.New(slog.NewTextHandler(&log, nil)), WithLocker(locker), WithLockTimeout(20*time.Millisecond))
+	s := testScheduler(t, slog.New(slog.NewTextHandler(&log, nil)), WithLocker(locker), WithLockTimeout(lockTimeout), WithClock(clock))
 	ran := make(chan struct{}, 1)
 	require.NoError(t, s.AddJob(Job{
 		Name:       "lock-timeout",
 		Schedule:   Every(interval),
 		RunOnStart: true,
-		LockID:     11,
+		LockID:     jobLockID,
 		Fn: func(context.Context) (any, error) {
 			ran <- struct{}{}
 			return nil, nil
@@ -38,15 +42,18 @@ func TestLockTimeoutSkipsRunAndLaterTickRuns(t *testing.T) {
 	}))
 	require.NoError(t, s.start(context.Background()))
 	receive(t, locker.firstDone)
+	firstCompleted := waitForLastCompletedRunAfter(t, s, time.Time{})
+	next := nextRun(t, s)
+	clock.Advance(next.Sub(clock.Now()))
 	receive(t, ran)
-	require.EqualValues(t, 2, locker.calls.Load())
+	waitForLastCompletedRunAfter(t, s, firstCompleted)
+	require.Equal(t, expectedLockCalls, locker.calls.Load())
 	assert.Contains(t, log.String(), "job lock acquisition failed")
 	assert.Contains(t, log.String(), context.DeadlineExceeded.Error())
 }
 
 type timeoutThenSuccessLocker struct {
 	calls     atomic.Int32
-	attempts  chan int32
 	firstDone chan struct{}
 }
 
@@ -54,7 +61,6 @@ func (*timeoutThenSuccessLocker) RegisterLock(string, int64) error { return nil 
 
 func (l *timeoutThenSuccessLocker) Lock(ctx context.Context, _ string) (gocron.Lock, error) {
 	call := l.calls.Add(1)
-	l.attempts <- call
 	if call == 1 {
 		<-ctx.Done()
 		close(l.firstDone)
@@ -64,7 +70,7 @@ func (l *timeoutThenSuccessLocker) Lock(ctx context.Context, _ string) (gocron.L
 }
 
 func TestRunContextCancellationClosesAdmission(t *testing.T) {
-	const interval = 20 * time.Millisecond
+	const interval = time.Second
 	clock := clockwork.NewFakeClockAt(time.Now())
 	audit := &countingAudit{}
 	s := testScheduler(t, testLogger(), WithClock(clock), WithAuditLogger(audit))
@@ -87,12 +93,140 @@ func TestRunContextCancellationClosesAdmission(t *testing.T) {
 	require.NoError(t, receive(t, runDone))
 
 	clock.Advance(next.Sub(clock.Now()))
-	time.Sleep(3 * interval)
+	waitForLastCompletedRunAfter(t, s, time.Time{})
 	assert.Zero(t, runs.Load())
 	assert.Zero(t, audit.starts.Load())
 }
 
+func TestRunCancellationDuringAuditStartFinishesWithoutRunningCallback(t *testing.T) {
+	const interval = time.Second
+	clock := clockwork.NewFakeClockAt(time.Now())
+	audit := &pendingStartAudit{
+		started:  make(chan struct{}, 1),
+		finishes: make(chan auditedResult, 1),
+	}
+	registry := prometheus.NewRegistry()
+	s := testScheduler(t, testLogger(), WithClock(clock), WithAuditLogger(audit), WithMetrics(registry))
+	var callbackRan atomic.Bool
+	require.NoError(t, s.AddJob(Job{
+		Name:       "pending-audit",
+		Schedule:   Every(interval),
+		RunOnStart: true,
+		Fn: func(context.Context) (any, error) {
+			callbackRan.Store(true)
+			return nil, nil
+		},
+	}))
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- s.Run(runCtx) }()
+	waitForStarted(t, s)
+	receive(t, audit.started)
+	cancel()
+	require.NoError(t, receive(t, runDone))
+
+	finished := receive(t, audit.finishes)
+	assert.Equal(t, RunStatusError, finished.status)
+	require.EqualError(t, finished.err, context.Canceled.Error())
+	assert.False(t, callbackRan.Load())
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	require.Empty(t, families, "canceled pending run must not create metric samples")
+	require.NoError(t, s.Shutdown(context.Background()))
+}
+
+type pendingStartAudit struct {
+	started  chan struct{}
+	finishes chan auditedResult
+}
+
+func (a *pendingStartAudit) LogStart(ctx context.Context, _ string, _ time.Time) (int64, error) {
+	a.started <- struct{}{}
+	<-ctx.Done()
+	return 1, nil
+}
+
+func (a *pendingStartAudit) LogFinish(_ context.Context, _ int64, status RunStatus, _ int64, message string, _ any) error {
+	var err error
+	if message != "" {
+		err = errors.New(message)
+	}
+	a.finishes <- auditedResult{status: status, err: err}
+	return nil
+}
+
+func TestCallbackErrorLoggerPanicDoesNotInterruptCompletion(t *testing.T) {
+	const interval = time.Second
+	const lockID int64 = 1240
+	clock := clockwork.NewFakeClockAt(time.Now())
+	var errorLogCalls atomic.Int32
+	logger := slog.New(&panicOnErrorHandler{
+		Handler: slog.NewTextHandler(io.Discard, nil),
+		calls:   &errorLogCalls,
+	})
+	locker := &memoryLocker{
+		attempts:  make(chan struct{}, 4),
+		contended: make(chan struct{}, 4),
+		unlocked:  make(chan struct{}, 4),
+	}
+	audit := &resultAudit{finishes: make(chan auditedResult, 4)}
+	s := testScheduler(t, logger, WithClock(clock), WithLocker(locker), WithAuditLogger(audit))
+	var calls atomic.Int32
+	secondRun := make(chan struct{}, 1)
+	require.NoError(t, s.AddJob(Job{
+		Name:       "logger-panic",
+		Schedule:   Every(interval),
+		RunOnStart: true,
+		LockID:     lockID,
+		Fn: func(context.Context) (any, error) {
+			if calls.Add(1) == 1 {
+				return nil, errors.New("first callback failed")
+			}
+			secondRun <- struct{}{}
+			return nil, nil
+		},
+	}))
+	require.NoError(t, s.start(context.Background()))
+
+	firstFinish := receive(t, audit.finishes)
+	assert.Equal(t, RunStatusError, firstFinish.status)
+	require.EqualError(t, firstFinish.err, "first callback failed")
+	receive(t, locker.unlocked)
+	assert.EqualValues(t, 1, errorLogCalls.Load())
+	firstCompleted := waitForLastCompletedRunAfter(t, s, time.Time{})
+	next := nextRun(t, s)
+	clock.Advance(next.Sub(clock.Now()))
+	receive(t, secondRun)
+	waitForLastCompletedRunAfter(t, s, firstCompleted)
+	secondFinish := receive(t, audit.finishes)
+	assert.Equal(t, RunStatusSuccess, secondFinish.status)
+	require.NoError(t, s.Shutdown(context.Background()))
+}
+
+type panicOnErrorHandler struct {
+	slog.Handler
+	calls *atomic.Int32
+}
+
+func (h *panicOnErrorHandler) Handle(ctx context.Context, record slog.Record) error { //nolint:gocritic // slog.Handler fixes the signature.
+	if record.Level >= slog.LevelError {
+		h.calls.Add(1)
+		panic("error handler panic")
+	}
+	return h.Handler.Handle(ctx, record)
+}
+
+func (h *panicOnErrorHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &panicOnErrorHandler{Handler: h.Handler.WithAttrs(attrs), calls: h.calls}
+}
+
+func (h *panicOnErrorHandler) WithGroup(name string) slog.Handler {
+	return &panicOnErrorHandler{Handler: h.Handler.WithGroup(name), calls: h.calls}
+}
+
 func TestUnlockReceivesLiveBoundedContextAfterShutdown(t *testing.T) {
+	const jobLockID int64 = 12
 	locker := &contextCheckingUnlockLocker{unlocked: make(chan error, 1)}
 	s := testScheduler(t, testLogger(), WithLocker(locker))
 	started := make(chan struct{})
@@ -100,7 +234,7 @@ func TestUnlockReceivesLiveBoundedContextAfterShutdown(t *testing.T) {
 		Name:       "shutdown-unlock",
 		Schedule:   Every(time.Hour),
 		RunOnStart: true,
-		LockID:     12,
+		LockID:     jobLockID,
 		Fn: func(ctx context.Context) (any, error) {
 			close(started)
 			<-ctx.Done()
@@ -131,13 +265,23 @@ type contextCheckingLock struct {
 }
 
 func (l contextCheckingLock) Unlock(ctx context.Context) error {
-	err := ctx.Err()
+	var err error
+	deadline, hasDeadline := ctx.Deadline()
+	switch {
+	case ctx.Err() != nil:
+		err = ctx.Err()
+	case !hasDeadline:
+		err = errors.New("unlock context has no deadline")
+	case time.Until(deadline) > unlockTimeout:
+		err = errors.New("unlock context deadline exceeds budget")
+	}
 	l.unlocked <- err
 	return err
 }
 
 func TestGoexitDoesNotStopLaterJobOrLeakItsLock(t *testing.T) {
-	const interval = 15 * time.Millisecond
+	const interval = time.Second
+	const jobLockID int64 = 13
 	var log logBuffer
 	logger := slog.New(slog.NewTextHandler(&log, nil))
 	audit := &resultAudit{finishes: make(chan auditedResult, 4)}
@@ -152,7 +296,7 @@ func TestGoexitDoesNotStopLaterJobOrLeakItsLock(t *testing.T) {
 		Name:       "goexit",
 		Schedule:   Every(interval),
 		RunOnStart: true,
-		LockID:     13,
+		LockID:     jobLockID,
 		Fn: func(context.Context) (any, error) {
 			switch calls.Add(1) {
 			case 1:
@@ -167,13 +311,15 @@ func TestGoexitDoesNotStopLaterJobOrLeakItsLock(t *testing.T) {
 	require.NoError(t, s.start(context.Background()))
 	firstResult := receive(t, audit.finishes)
 	assert.Equal(t, RunStatusError, firstResult.status)
-	assert.EqualError(t, firstResult.err, "job exited without returning")
+	require.EqualError(t, firstResult.err, "job exited without returning")
 	receive(t, secondRun)
 	require.NoError(t, s.Shutdown(context.Background()))
 	assert.Contains(t, log.String(), "job exited without returning")
 }
 
 func TestNewAndAddJobDoNotStartGoroutines(t *testing.T) {
+	const allowedGoroutineDelta = 1
+	const settleDelay = 100 * time.Millisecond
 	runtime.GC()
 	before := runtime.NumGoroutine()
 	s, err := New(testLogger())
@@ -181,10 +327,10 @@ func TestNewAndAddJobDoNotStartGoroutines(t *testing.T) {
 	require.NoError(t, s.AddJob(Job{Name: "queued", Schedule: Every(time.Hour), Fn: noOp}))
 	assert.Nil(t, s.inner)
 
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(settleDelay)
 	runtime.GC()
 	after := runtime.NumGoroutine()
-	assert.LessOrEqual(t, after, before+1, "New and AddJob should not leave a scheduler goroutine")
+	assert.LessOrEqual(t, after, before+allowedGoroutineDelta, "New and AddJob should not leave a scheduler goroutine")
 }
 
 func TestPreparationFailureCleansUpCreatedResources(t *testing.T) {
@@ -201,15 +347,19 @@ func TestPreparationFailureCleansUpCreatedResources(t *testing.T) {
 	require.ErrorContains(t, s.PreRun(context.Background()), "register scheduler metrics")
 	assert.Nil(t, s.inner)
 	assert.Nil(t, s.metrics)
-	families, err := registry.Gather()
-	require.NoError(t, err)
-	for _, family := range families {
-		assert.NotEqual(t, "scheduler_job_duration_seconds", family.GetName(), "partial scheduler metrics should be unregistered")
-	}
+	replacement := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: "scheduler",
+		Name:      "job_duration_seconds",
+		Help:      "Job execution duration in seconds.",
+	}, []string{"job"})
+	require.NoError(t, registry.Register(replacement), "partial scheduler collector descriptor should be available again")
 }
 
 func TestRunDurationExcludesSlowAuditCalls(t *testing.T) {
 	const auditDelay = 80 * time.Millisecond
+	const callbackDelay = 35 * time.Millisecond
+	const histogramTolerance = 0.002
+	const durationMsTolerance = 2
 	audit := &slowTimingAudit{delay: auditDelay}
 	registry := prometheus.NewRegistry()
 	s := testScheduler(t, testLogger(), WithAuditLogger(audit), WithMetrics(registry))
@@ -218,7 +368,7 @@ func TestRunDurationExcludesSlowAuditCalls(t *testing.T) {
 	totalStart := time.Now()
 	s.runJob(context.Background(), Job{Name: "timed", Fn: func(context.Context) (any, error) {
 		started := time.Now()
-		time.Sleep(35 * time.Millisecond)
+		time.Sleep(callbackDelay)
 		callbackDuration = time.Since(started)
 		return nil, nil
 	}})
@@ -234,14 +384,15 @@ func TestRunDurationExcludesSlowAuditCalls(t *testing.T) {
 		}
 	}
 	require.NotZero(t, histogramSum)
-	assert.InDelta(t, float64(callbackDuration.Milliseconds()), float64(audit.durationMs), 2)
-	assert.InDelta(t, float64(audit.durationMs)/float64(time.Second/time.Millisecond), histogramSum, 0.002)
+	assert.InDelta(t, float64(callbackDuration.Milliseconds()), float64(audit.durationMs), durationMsTolerance)
+	assert.InDelta(t, float64(audit.durationMs)/float64(time.Second/time.Millisecond), histogramSum, histogramTolerance)
 	assert.Greater(t, totalDuration, callbackDuration+auditDelay+auditDelay)
 	assert.Less(t, histogramSum, totalDuration.Seconds()/2)
 }
 
 func TestSchedulersShareDistributedLockerAcrossCallbackOutcomes(t *testing.T) {
-	const interval = 40 * time.Millisecond
+	const interval = time.Second
+	const jobLockID int64 = 100
 	for _, outcome := range []string{"normal", "cancel", "panic"} {
 		t.Run(outcome, func(t *testing.T) {
 			shared := &memoryLocker{
@@ -262,7 +413,7 @@ func TestSchedulersShareDistributedLockerAcrossCallbackOutcomes(t *testing.T) {
 				Name:       "shared",
 				Schedule:   Every(interval),
 				RunOnStart: true,
-				LockID:     100,
+				LockID:     jobLockID,
 				Fn: func(ctx context.Context) (any, error) {
 					if firstCalls.Add(1) != 1 {
 						return nil, nil
@@ -288,7 +439,7 @@ func TestSchedulersShareDistributedLockerAcrossCallbackOutcomes(t *testing.T) {
 			require.NoError(t, s2.AddJob(Job{
 				Name:     "shared",
 				Schedule: Every(interval),
-				LockID:   100,
+				LockID:   jobLockID,
 				Fn: func(context.Context) (any, error) {
 					secondRan <- struct{}{}
 					return nil, nil
@@ -302,6 +453,7 @@ func TestSchedulersShareDistributedLockerAcrossCallbackOutcomes(t *testing.T) {
 			firstNext := nextRun(t, s2)
 			clock2.Advance(firstNext.Sub(clock2.Now()))
 			receive(t, shared.contended)
+			firstCompletion := waitForLastCompletedRunAfter(t, s2, time.Time{})
 
 			if outcome == "cancel" {
 				ctx, cancel := context.WithTimeout(context.Background(), testWait)
@@ -315,16 +467,17 @@ func TestSchedulersShareDistributedLockerAcrossCallbackOutcomes(t *testing.T) {
 			result := receive(t, firstResult)
 			switch outcome {
 			case "normal":
-				assert.NoError(t, result)
+				require.NoError(t, result)
 			case "cancel":
-				assert.ErrorIs(t, result, context.Canceled)
+				require.ErrorIs(t, result, context.Canceled)
 			case "panic":
-				assert.EqualError(t, result, "panic requested")
+				require.EqualError(t, result, "panic requested")
 			}
 
 			next := waitForNextRunAfter(t, s2, firstNext)
 			clock2.Advance(next.Sub(clock2.Now()))
 			receive(t, secondRan)
+			waitForLastCompletedRunAfter(t, s2, firstCompletion)
 			require.NoError(t, s2.Shutdown(context.Background()))
 		})
 	}
@@ -333,7 +486,7 @@ func TestSchedulersShareDistributedLockerAcrossCallbackOutcomes(t *testing.T) {
 func TestLockTimeoutDefault(t *testing.T) {
 	s, err := New(testLogger())
 	require.NoError(t, err)
-	assert.Equal(t, 10*time.Second, s.lockTimeout)
+	assert.Equal(t, defaultLockTimeout, s.lockTimeout)
 }
 
 type noOpLock struct{}
@@ -394,6 +547,7 @@ type memoryLocker struct {
 	held      bool
 	attempts  chan struct{}
 	contended chan struct{}
+	unlocked  chan struct{}
 }
 
 func (*memoryLocker) RegisterLock(string, int64) error { return nil }
@@ -430,6 +584,12 @@ func (l *memoryHeldLock) Unlock(context.Context) error {
 		l.locker.mu.Lock()
 		l.locker.held = false
 		l.locker.mu.Unlock()
+		if l.locker.unlocked != nil {
+			select {
+			case l.locker.unlocked <- struct{}{}:
+			default:
+			}
+		}
 	})
 	return nil
 }
@@ -472,6 +632,25 @@ func waitForNextRunAfter(t *testing.T, s *Scheduler, previous time.Time) time.Ti
 		select {
 		case <-deadline:
 			t.Fatalf("job next run did not move past %v", previous)
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+func waitForLastCompletedRunAfter(t *testing.T, s *Scheduler, previous time.Time) time.Time {
+	t.Helper()
+	deadline := time.After(testWait)
+	for {
+		jobs := s.inner.Jobs()
+		require.Len(t, jobs, 1)
+		completed, err := jobs[0].LastRunCompletedAt()
+		require.NoError(t, err)
+		if !completed.IsZero() && completed.After(previous) {
+			return completed
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("job did not complete a run after %v", previous)
 		case <-time.After(time.Millisecond):
 		}
 	}

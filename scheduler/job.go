@@ -14,25 +14,25 @@ type JobFunc func(ctx context.Context) (details any, err error)
 // Schedule defines when a job runs. Construct it with Cron or Every.
 type Schedule struct {
 	build    func() (gocron.JobDefinition, []gocron.JobOption)
-	validate func(*time.Location) error
+	validate func(*time.Location, time.Time) error
 }
 
 // Cron creates a schedule from a five-field cron expression.
 func Cron(expr string) Schedule {
 	return Schedule{build: func() (gocron.JobDefinition, []gocron.JobOption) {
 		return gocron.CronJob(expr, false), []gocron.JobOption{gocron.WithCronImplementation(&cronSchedule{})}
-	}, validate: func(loc *time.Location) error {
-		return (&cronSchedule{}).IsValid(expr, loc, time.Now())
+	}, validate: func(loc *time.Location, now time.Time) error {
+		return (&cronSchedule{}).IsValid(expr, loc, now)
 	}}
 }
 
-// Every creates a fixed-duration schedule.
+// Every creates a fixed-duration schedule. Intervals must be at least 1s.
 func Every(d time.Duration) Schedule {
 	return Schedule{build: func() (gocron.JobDefinition, []gocron.JobOption) {
 		return gocron.DurationJob(d), nil
-	}, validate: func(*time.Location) error {
-		if d <= 0 {
-			return errors.New("interval must be positive")
+	}, validate: func(*time.Location, time.Time) error {
+		if d < time.Second {
+			return errors.New("interval must be at least 1s")
 		}
 		return nil
 	}}

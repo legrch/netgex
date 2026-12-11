@@ -57,7 +57,7 @@ func TestUncertainUnlockDiscardsConnection(t *testing.T) {
 	conn := &fakeConn{
 		query: func(queryCtx context.Context, sql string, id int64) pgx.Row {
 			assert.Equal(t, testLockID, id)
-			assert.NoError(t, queryCtx.Err())
+			require.NoError(t, queryCtx.Err())
 			if sql == tryLockSQL {
 				return fakeRow{result: true}
 			}

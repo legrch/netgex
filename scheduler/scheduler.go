@@ -31,16 +31,19 @@ type Scheduler struct {
 	location        *time.Location
 	shutdownTimeout time.Duration
 	lockTimeout     time.Duration
+	runCtx          context.Context
 
-	mu              sync.Mutex
-	jobs            map[string]struct{}
-	jobDefs         []Job
-	prepared        bool
-	started         bool
-	admissionClosed atomic.Bool
-	stopping        chan struct{}
-	shutdownDone    chan struct{}
-	shutdownErr     error
+	mu                sync.Mutex
+	jobs              map[string]struct{}
+	lockIDs           map[int64]string
+	jobDefs           []Job
+	prepared          bool
+	metricsRegistered bool
+	started           bool
+	admissionClosed   atomic.Bool
+	stopping          chan struct{}
+	shutdownDone      chan struct{}
+	shutdownErr       error
 }
 
 // New validates and stores the options with UTC as the default time zone. It does not create
@@ -55,6 +58,7 @@ func New(logger *slog.Logger, opts ...Option) (*Scheduler, error) {
 		shutdownTimeout: defaultShutdownTimeout,
 		lockTimeout:     defaultLockTimeout,
 		jobs:            make(map[string]struct{}),
+		lockIDs:         make(map[int64]string),
 		stopping:        make(chan struct{}),
 		shutdownDone:    make(chan struct{}),
 	}
@@ -88,6 +92,9 @@ func (s *Scheduler) AddJob(job Job) error {
 		s.jobDefs = append(s.jobDefs, job)
 	}
 	s.jobs[job.Name] = struct{}{}
+	if s.locker != nil {
+		s.lockIDs[job.LockID] = job.Name
+	}
 	return nil
 }
 
@@ -110,7 +117,12 @@ func (s *Scheduler) validateJob(job Job) error {
 	case job.Schedule.validate == nil:
 		return fmt.Errorf("schedule is invalid for job %q", job.Name)
 	}
-	if err := job.Schedule.validate(s.location); err != nil {
+	if s.locker != nil {
+		if existingJob, exists := s.lockIDs[job.LockID]; exists {
+			return fmt.Errorf("lock ID %d is already registered for job %q", job.LockID, existingJob)
+		}
+	}
+	if err := job.Schedule.validate(s.location, s.now()); err != nil {
 		return fmt.Errorf("invalid schedule for job %q: %w", job.Name, err)
 	}
 	if _, exists := s.jobs[job.Name]; exists {
@@ -164,6 +176,7 @@ func (s *Scheduler) prepareLocked() error {
 		if err != nil {
 			return errors.Join(err, s.cleanupPreparedLocked())
 		}
+		s.metricsRegistered = true
 	}
 	for _, job := range s.jobDefs {
 		if err := s.registerJobLocked(job); err != nil {
@@ -182,17 +195,34 @@ func (s *Scheduler) cleanupPreparedLocked() error {
 		errs = append(errs, s.inner.Shutdown())
 		s.inner = nil
 	}
+	s.unregisterMetricsLocked()
 	if s.metrics != nil {
-		collectors := []prometheus.Collector{
-			s.metrics.jobDuration,
-			s.metrics.jobRunsTotal,
-			s.metrics.lastSuccess,
-			s.metrics.inProgress,
-		}
-		for _, collector := range collectors {
-			s.registerer.Unregister(collector)
-		}
 		s.metrics = nil
 	}
 	return errors.Join(errs...)
+}
+
+// unregisterMetricsLocked removes the collectors owned by this scheduler once.
+// The caller must hold s.mu.
+func (s *Scheduler) unregisterMetricsLocked() {
+	if s.metrics == nil || !s.metricsRegistered {
+		return
+	}
+	collectors := []prometheus.Collector{
+		s.metrics.jobDuration,
+		s.metrics.jobRunsTotal,
+		s.metrics.lastSuccess,
+		s.metrics.inProgress,
+	}
+	for _, collector := range collectors {
+		s.registerer.Unregister(collector)
+	}
+	s.metricsRegistered = false
+}
+
+func (s *Scheduler) now() time.Time {
+	if s.clock != nil {
+		return s.clock.Now()
+	}
+	return time.Now()
 }

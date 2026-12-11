@@ -51,9 +51,10 @@ func noOp(context.Context) (any, error) { return nil, nil }
 
 func TestCronScheduleLocation(t *testing.T) {
 	const offsetHour = 2
-	now := time.Date(2026, time.December, 11, 0, 0, 0, 0, time.UTC)
+	const fakeClockYear = 2026
+	const fakeClockDay = 11
+	now := time.Date(fakeClockYear, time.December, fakeClockDay, 0, 0, 0, 0, time.UTC)
 	override := time.FixedZone("test zone", int((offsetHour*time.Hour)/time.Second))
-	schedule := Cron("0 3 * * *")
 	for _, tc := range []struct {
 		name string
 		loc  *time.Location
@@ -69,6 +70,12 @@ func TestCronScheduleLocation(t *testing.T) {
 				opts = append(opts, WithLocation(tc.loc))
 			}
 			s := testScheduler(t, testLogger(), opts...)
+			schedule := Cron("0 3 * * *")
+			validate := schedule.validate
+			schedule.validate = func(loc *time.Location, validatedAt time.Time) error {
+				require.Equal(t, clock.Now(), validatedAt)
+				return validate(loc, validatedAt)
+			}
 			ran := make(chan struct{}, 1)
 			require.NoError(t, s.AddJob(Job{Name: "cron", Schedule: schedule, Fn: func(context.Context) (any, error) {
 				ran <- struct{}{}
@@ -87,7 +94,7 @@ func TestCronScheduleLocation(t *testing.T) {
 }
 
 func TestEverySchedule(t *testing.T) {
-	const interval = 17 * time.Millisecond
+	const interval = time.Second
 	clock := clockwork.NewFakeClockAt(time.Now())
 	s := testScheduler(t, testLogger(), WithClock(clock))
 	ran := make(chan struct{}, 1)
@@ -102,6 +109,15 @@ func TestEverySchedule(t *testing.T) {
 
 	clock.Advance(interval)
 	receive(t, ran)
+}
+
+func TestEveryMinimumInterval(t *testing.T) {
+	const minimumInterval = time.Second
+	const belowMinimumInterval = 999 * time.Millisecond
+	s := testScheduler(t, testLogger())
+
+	require.ErrorContains(t, s.AddJob(Job{Name: "too-short", Schedule: Every(belowMinimumInterval), Fn: noOp}), "interval must be at least 1s")
+	require.NoError(t, s.AddJob(Job{Name: "minimum", Schedule: Every(minimumInterval), Fn: noOp}))
 }
 
 func TestAddJob(t *testing.T) {
@@ -135,7 +151,7 @@ func TestAddJob(t *testing.T) {
 }
 
 func TestSingletonSkips(t *testing.T) {
-	const interval = 10 * time.Millisecond
+	const interval = time.Second
 	s := testScheduler(t, testLogger())
 	ran := make(chan int32, 2)
 	release := make(chan struct{})
@@ -196,7 +212,7 @@ func TestPanicDoesNotStopJob(t *testing.T) {
 	s := testScheduler(t, slog.New(slog.NewTextHandler(&log, nil)))
 	ran := make(chan struct{}, 1)
 	var runs atomic.Int32
-	const interval = 15 * time.Millisecond
+	const interval = time.Second
 	require.NoError(t, s.AddJob(Job{
 		Name:       "panic-job",
 		Schedule:   Every(interval),
@@ -219,6 +235,7 @@ func TestPanicDoesNotStopJob(t *testing.T) {
 }
 
 func TestLockSkipsRun(t *testing.T) {
+	const jobLockID int64 = 1
 	storeError := errors.New("store is down")
 	for _, tc := range []struct {
 		err error
@@ -237,7 +254,7 @@ func TestLockSkipsRun(t *testing.T) {
 				Name:       "locked",
 				Schedule:   Every(time.Hour),
 				RunOnStart: true,
-				LockID:     1,
+				LockID:     jobLockID,
 				Fn: func(context.Context) (any, error) {
 					ran.Store(true)
 					return nil, nil
@@ -254,6 +271,32 @@ func TestLockSkipsRun(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAddJobRejectsDuplicateLockIDBeforeRegistration(t *testing.T) {
+	const lockID int64 = 1042
+	locker := &registeringLocker{}
+	s := testScheduler(t, testLogger(), WithLocker(locker))
+	require.NoError(t, s.AddJob(Job{Name: "first", Schedule: Every(time.Hour), LockID: lockID, Fn: noOp}))
+	require.NoError(t, s.PreRun(context.Background()))
+	assert.EqualValues(t, 1, locker.registrations.Load())
+
+	err := s.AddJob(Job{Name: "duplicate", Schedule: Every(time.Hour), LockID: lockID, Fn: noOp})
+	require.ErrorContains(t, err, "already registered")
+	assert.EqualValues(t, 1, locker.registrations.Load(), "duplicate lock ID reached the locker")
+}
+
+type registeringLocker struct {
+	registrations atomic.Int32
+}
+
+func (l *registeringLocker) RegisterLock(string, int64) error {
+	l.registrations.Add(1)
+	return nil
+}
+
+func (*registeringLocker) Lock(context.Context, string) (gocron.Lock, error) {
+	return &noOpLock{}, nil
 }
 
 type failingLocker struct {

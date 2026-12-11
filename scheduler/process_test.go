@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -49,6 +50,17 @@ func TestShutdownBeforeRun(t *testing.T) {
 	require.NoError(t, s.Shutdown(context.Background()))
 	require.NoError(t, s.Run(context.Background()))
 	require.NoError(t, s.Shutdown(context.Background()))
+}
+
+func TestShutdownUnregistersMetricsForReplacementScheduler(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	first := testScheduler(t, testLogger(), WithMetrics(registry))
+	require.NoError(t, first.PreRun(context.Background()))
+	require.NoError(t, first.Shutdown(context.Background()))
+
+	replacement := testScheduler(t, testLogger(), WithMetrics(registry))
+	require.NoError(t, replacement.PreRun(context.Background()))
+	require.NoError(t, replacement.Shutdown(context.Background()))
 }
 
 func TestShutdownCancelsAndStopsWaiting(t *testing.T) {

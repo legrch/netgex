@@ -15,29 +15,29 @@ type metrics struct {
 }
 
 func newMetrics(reg prometheus.Registerer) (*metrics, error) {
-	const namespace = "scheduler"
+	const namespace, jobLabel = "scheduler", "job"
 	m := &metrics{
 		jobDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: namespace,
 			Name:      "job_duration_seconds",
 			Help:      "Job execution duration in seconds.",
 			Buckets:   []float64{0.5, 1, 5, 10, 30, 60, 120, 300, 600},
-		}, []string{"job"}),
+		}, []string{jobLabel}),
 		jobRunsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "job_runs_total",
 			Help:      "Total number of job executions by status.",
-		}, []string{"job", "status"}),
+		}, []string{jobLabel, "status"}),
 		lastSuccess: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: namespace,
 			Name:      "job_last_success_timestamp",
 			Help:      "Unix timestamp of the last successful job execution.",
-		}, []string{"job"}),
+		}, []string{jobLabel}),
 		inProgress: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: namespace,
 			Name:      "job_in_progress",
 			Help:      "Whether a job is currently running (0 or 1).",
-		}, []string{"job"}),
+		}, []string{jobLabel}),
 	}
 
 	collectors := []prometheus.Collector{m.jobDuration, m.jobRunsTotal, m.lastSuccess, m.inProgress}

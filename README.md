@@ -517,7 +517,8 @@ default. Set another time zone with `scheduler.WithLocation(loc)`. Each job
 skips overlapping runs within the process. A job panic is logged with the job
 name, and later runs continue. The timeout and shutdown cancel the job context,
 so job functions should return promptly on cancellation. The scheduler is
-single-use. When running it without a server, call `Shutdown` to cancel and
+single-use. `scheduler.Every` requires an interval of at least one second.
+When running the scheduler without a server, call `Shutdown` to cancel and
 drain jobs after `Run` returns.
 
 For multiple replicas, pass `scheduler.WithLocker(pglock.New(pool))` and assign
@@ -542,7 +543,9 @@ level. Run the PostgreSQL adapter integration test with
 Use `scheduler.WithAuditLogger(audit)` to record starts and outcomes in
 application-owned storage. Use `scheduler.WithMetrics(reg)` to register job
 durations, outcomes, in-progress jobs, and last-success timestamps with
-Prometheus.
+Prometheus. If `reg` is a private registry, configure a scrape handler that
+gathers it; the server's built-in metrics endpoint gathers only the default
+registry and its own registry.
 
 ## Examples
 

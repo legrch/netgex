@@ -27,7 +27,7 @@ func TestAuditAndMetrics(t *testing.T) {
 	assert.EqualValues(t, 1, audit.finishedID)
 	assert.Equal(t, RunStatusPanic, audit.status)
 	assert.Equal(t, "panic: failure", audit.message)
-	assert.NoError(t, audit.finishContextErr)
+	require.NoError(t, audit.finishContextErr)
 
 	s.runJob(context.Background(), Job{Name: "successful", Fn: noOp})
 	assert.Equal(t, RunStatusSuccess, audit.status)

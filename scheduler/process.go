@@ -43,6 +43,7 @@ func (s *Scheduler) start(ctx context.Context) error {
 		return errors.New("scheduler already started")
 	}
 	// Serialize Start with Shutdown so shutdown cannot interrupt gocron's startup handshake.
+	s.runCtx = ctx
 	s.inner.Start()
 	s.started = true
 	return nil
@@ -73,7 +74,7 @@ func (s *Scheduler) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.isStopping() {
 		close(s.stopping)
-		go s.stop()
+		go s.stop() //nolint:gosec // G118: shutdown outlives the caller's context on purpose; ctx bounds only the wait.
 	}
 	s.mu.Unlock()
 
@@ -96,5 +97,8 @@ func (s *Scheduler) stop() {
 			s.shutdownErr = fmt.Errorf("scheduler shutdown: %w", err)
 		}
 	}
+	s.mu.Lock()
+	s.unregisterMetricsLocked()
+	s.mu.Unlock()
 	close(s.shutdownDone)
 }
