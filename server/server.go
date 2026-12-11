@@ -88,6 +88,7 @@ type Server struct {
 	grpcServerOptions            []grpc.ServerOption
 	grpcUnaryServerInterceptors  []grpc.UnaryServerInterceptor
 	grpcStreamServerInterceptors []grpc.StreamServerInterceptor
+	deadlinePolicy               DeadlinePolicy
 	gwServerMuxOptions           []runtime.ServeMuxOption
 	gwCORSEnabled                bool
 	gwCORSOptions                cors.Options
@@ -154,6 +155,10 @@ func (s *Server) stopUnstarted(ctx context.Context, processes []Process, msg str
 
 // Run starts the Server and all its processes
 func (s *Server) Run(ctx context.Context) error {
+	if err := s.deadlinePolicy.validate(); err != nil {
+		return err
+	}
+
 	// The level of the default logger is the application's own setting, applied
 	// as it always was; what replaces a process-wide backend waits for Publish
 	if s.logger == nil {
@@ -604,8 +609,9 @@ func joinErrors(errs []error) error { return errjoin.Join(errs...) }
 func (s *Server) buildProcesses() *assembly {
 	processes := slices.Clone(s.processes)
 	publish := func(context.Context) {}
-	// The chain, outermost first: the outer recovery, then request logging, then
-	// what the telemetry service records, then a middle recovery, then the
+	// The chain, outermost first: the outer recovery, then request logging,
+	// the deadline policy, chained gRPC server options, then what the telemetry
+	// service records, then a middle recovery, then the
 	// interceptors of the application, then the inner recovery, then the handler.
 	// Telemetry is ahead of the application's interceptors so that a call one of
 	// them rejects, an authentication interceptor's Unauthenticated, still gets
@@ -667,6 +673,11 @@ func (s *Server) buildProcesses() *assembly {
 	if s.cfg.RequestLogging {
 		outerUnary = append(outerUnary, interceptor.UnaryLogging(s.logger))
 		outerStream = append(outerStream, interceptor.StreamLogging(s.logger))
+	}
+
+	// N1 places the error mapper outside this policy so it sees the caller's context.
+	if len(s.deadlinePolicy.Methods) > 0 || s.deadlinePolicy.Unary > 0 {
+		outerUnary = append(outerUnary, s.deadlinePolicy.unary)
 	}
 
 	serverOptions := append([]grpc.ServerOption{

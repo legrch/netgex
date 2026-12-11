@@ -8,7 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- None
+- `server.WithDeadlines` adds opt-in gRPC deadlines for unary calls, with
+  overrides by full method name. A zero override disables the server deadline
+  for that method. Earlier client deadlines still apply.
+
+### Changed
+- Streaming calls get no server deadline from `server.WithDeadlines`. Applying
+  a budget to the transport context through a tap handler is planned separately.
 
 ## [1.3.0] - 2026-12-04
 

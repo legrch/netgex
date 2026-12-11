@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"log/slog"
+	"maps"
 	"slices"
 	"time"
 
@@ -56,6 +57,22 @@ func WithAdditionalServices(services ...service.Registrar) Option {
 func WithProcesses(processes ...Process) Option {
 	return func(s *Server) {
 		s.processes = append(s.processes, processes...)
+	}
+}
+
+// WithDeadlines sets the server's gRPC deadline policy, replacing any earlier policy.
+// It copies the method overrides when the option is created. Run rejects negative durations.
+//
+// The policy runs for unary calls inside outer recovery and request logging, and
+// before application interceptors, including grpc.ChainUnaryInterceptor passed
+// through WithGRPCServerOptions. Streaming calls get no server deadline from this
+// policy; applying a budget to the transport context through a tap handler is
+// planned separately. grpc-go runs the single grpc.UnaryInterceptor server option
+// outside the chain.
+func WithDeadlines(p DeadlinePolicy) Option {
+	p.Methods = maps.Clone(p.Methods)
+	return func(s *Server) {
+		s.deadlinePolicy = p
 	}
 }
 

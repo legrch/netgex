@@ -236,6 +236,7 @@ The server package provides the following configuration options:
 - `WithGRPCServerOptions(options ...grpc.ServerOption)` - Sets additional options for the gRPC server
 - `WithGRPCUnaryInterceptors(interceptors ...grpc.UnaryServerInterceptor)` - Sets the unary interceptors for the gRPC server
 - `WithGRPCStreamInterceptors(interceptors ...grpc.StreamServerInterceptor)` - Sets the stream interceptors for the gRPC server
+- `WithDeadlines(policy DeadlinePolicy)` - Sets server-owned gRPC deadlines for unary calls
 - `WithGatewayMuxOptions(options ...runtime.ServeMuxOption)` - Sets the ServeMux options for the gateway server
 - `WithGatewayCORS(options cors.Options)` - Enables CORS with the specified options for the gateway; without it no CORS headers are sent, and a zero `cors.Options{}` allows every origin
 
@@ -243,6 +244,40 @@ The list options above, and `WithServices`, replace whatever an earlier call set
 `WithAdditionalServices`, `WithAdditionalGRPCServerOptions`,
 `WithAdditionalGRPCUnaryInterceptors`, `WithAdditionalGRPCStreamInterceptors`
 and `WithAdditionalGatewayMuxOptions` append instead.
+
+### gRPC deadlines
+
+Use `WithDeadlines` to set a unary default and override it by full gRPC method
+name:
+
+```go
+server.WithDeadlines(server.DeadlinePolicy{
+    Unary: 5 * time.Second,
+    Methods: map[string]time.Duration{
+        "/example.v1.Documents/Get": 2 * time.Second,
+        "/example.v1.Documents/Export": 0,
+    },
+})
+```
+
+The example sets a five-second unary default, a two-second deadline for `Get`,
+and no server deadline for `Export`. Streaming calls get no server deadline
+from this policy: applying a budget to the transport context through a tap
+handler is planned separately. An earlier client deadline still applies.
+`WithDeadlines` copies the overrides, and `Run` rejects negative durations
+before starting the server.
+
+The budget starts when the deadline interceptor is entered and works by
+cooperative cancellation: handlers see the bounded context end, and the server
+judges the result when the chain returns. A call whose server budget fired
+answers `DeadlineExceeded`, whatever the handler returned after it. A caller
+that needs a bound on response time sets its own deadline.
+
+The policy runs after outer recovery and request logging, before application
+interceptors in the gRPC chain. A single `grpc.UnaryInterceptor` or
+`grpc.StreamInterceptor` passed as a server option still runs outside the chain.
+For unary calls, interceptors and handlers in the chain receive the bounded
+context and can use its cancellation to stop work.
 
 ### Panics, health and shutdown
 
@@ -296,9 +331,12 @@ that ends its goroutine with `runtime.Goexit` while the server is running fails 
 to `Run` has ended, it counts as having returned and nothing is reported.
 Most shutdowns take a fraction of that.
 
-The interceptor chain, outermost first, is: recovery, request logging,
+For unary calls, the interceptor chain, outermost first, is: recovery, request
+logging, the unary deadline policy if set, chained gRPC server options,
 telemetry, recovery, your interceptors, recovery again next to the handler, the
-handler. Telemetry is ahead of your interceptors, so a call one of them rejects is
+handler. Streaming calls have the same layers without the deadline policy.
+Telemetry is ahead of interceptors set with `WithGRPCUnaryInterceptors` or
+`WithGRPCStreamInterceptors`, so a call one of them rejects is
 still traced and counted, and so is one that panics: the recovery below telemetry
 turns that panic into `codes.Internal` there. A panic is counted and logged once,
 where it is first recovered. The recoveries before your interceptors only recover
