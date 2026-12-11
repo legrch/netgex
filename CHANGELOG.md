@@ -14,6 +14,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `server.WithDeadlines` adds opt-in gRPC deadlines for unary calls, with
   overrides by full method name. A zero override disables the server deadline
   for that method. Earlier client deadlines still apply.
+- `scheduler` runs singleton interval and UTC-by-default cron jobs as a server
+  process, with optional run on start, per-job timeouts and
+  `WithLockTimeout` (10 seconds by default) for lock acquisition, plus panic
+  recovery, bounded shutdown, audit records and Prometheus metrics.
+- `scheduler/pglock` coordinates jobs across replicas with session-scoped
+  PostgreSQL advisory locks and discards sessions when the lock or unlock
+  outcome is uncertain. It requires a direct PostgreSQL connection or a
+  session-affine proxy; transaction and statement pooling are unsupported.
+  Mutual exclusion ends with session loss, so protected resources must fence
+  stale workers when their side effects need continued exclusivity.
 
 ### Changed
 - Streaming calls get no server deadline from `server.WithDeadlines`. Applying

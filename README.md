@@ -24,6 +24,8 @@ This package offers a unified approach to create and manage various server compo
 
 - `server/` - Main server implementation
 - `service/` - Service registration interfaces
+- `scheduler/` - Periodic jobs that run as a server process
+- `scheduler/pglock/` - Optional PostgreSQL advisory locks for scheduled jobs
 - `config/` - Configuration utilities
 - `errx/` - Transport-neutral error definitions and occurrences
 - `splash/` - Terminal startup display
@@ -606,6 +608,64 @@ Then add your process to the server:
 ```go
 server.WithProcesses(yourCustomProcess)
 ```
+
+### Scheduled jobs
+
+Register jobs before running the server and pass the scheduler to `WithProcesses`.
+
+```go
+jobs, err := scheduler.New(logger, scheduler.WithShutdownTimeout(10*time.Second))
+if err != nil {
+    return err
+}
+if err := jobs.AddJob(scheduler.Job{
+    Name:       "reconcile",
+    Schedule:   scheduler.Every(time.Minute),
+    RunOnStart: true,
+    Timeout:    20 * time.Second,
+    Fn: func(ctx context.Context) (any, error) {
+        return nil, reconcile(ctx)
+    },
+}); err != nil {
+    return err
+}
+srv := server.NewServer(server.WithProcesses(jobs))
+```
+
+Use `scheduler.Cron("0 2 * * *")` for a calendar schedule. Cron uses UTC by
+default. Set another time zone with `scheduler.WithLocation(loc)`. Each job
+skips overlapping runs within the process. A job panic is logged with the job
+name, and later runs continue. The timeout and shutdown cancel the job context,
+so job functions should return promptly on cancellation. The scheduler is
+single-use. `scheduler.Every` requires an interval of at least one second.
+When running the scheduler without a server, call `Shutdown` to cancel and
+drain jobs after `Run` returns.
+
+For multiple replicas, pass `scheduler.WithLocker(pglock.New(pool))` and assign
+each job a unique, nonzero `LockID` that is the same on every replica. The pool
+must connect directly to PostgreSQL or through a session-affine proxy. Transaction
+and statement pooling, including PgBouncer in those modes, is not supported. Prefer
+a dedicated pool because a running job holds one session until it finishes.
+
+`scheduler.WithLockTimeout(d)` bounds the whole lock acquisition call, including
+pool checkout; its default is 10 seconds. A timeout skips the run and is logged
+as a lock error. This deadline is independent of `Job.Timeout`, which bounds only
+the callback, and the 5-second unlock budget. Unlock uses a context that scheduler
+shutdown does not cancel.
+
+PostgreSQL advisory lock mutual exclusion holds while the backend session that
+took the lock survives. If a job's side effects must remain exclusive across
+session loss, the resource performing those side effects must fence stale workers.
+Lock contention skips the run at debug level. Store errors are logged at warn
+level. Run the PostgreSQL adapter integration test with
+`NETGEX_TEST_DATABASE_URL` set to a test database.
+
+Use `scheduler.WithAuditLogger(audit)` to record starts and outcomes in
+application-owned storage. Use `scheduler.WithMetrics(reg)` to register job
+durations, outcomes, in-progress jobs, and last-success timestamps with
+Prometheus. If `reg` is a private registry, configure a scrape handler that
+gathers it; the server's built-in metrics endpoint gathers only the default
+registry and its own registry.
 
 ## Examples
 
