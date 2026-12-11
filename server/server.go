@@ -603,6 +603,21 @@ func (s *Server) collectRunErrors(
 // joinErrors joins the errors of a run: see errjoin.Join.
 func joinErrors(errs []error) error { return errjoin.Join(errs...) }
 
+// appendMapperAndDeadlines adds the optional error mapper and, inside it, the
+// optional deadline policy, so the mapper sees the caller's own context.
+func (s *Server) appendMapperAndDeadlines(
+	unary []grpc.UnaryServerInterceptor, stream []grpc.StreamServerInterceptor,
+) ([]grpc.UnaryServerInterceptor, []grpc.StreamServerInterceptor) {
+	if s.errorMapper != nil {
+		unary = append(unary, s.errorMapper.Unary)
+		stream = append(stream, s.errorMapper.Stream)
+	}
+	if len(s.deadlinePolicy.Methods) > 0 || s.deadlinePolicy.Unary > 0 {
+		unary = append(unary, s.deadlinePolicy.unary)
+	}
+	return unary, stream
+}
+
 // buildProcesses assembles the processes of one run. Everything it creates,
 // including the Prometheus registry, belongs to that run only, so one program
 // can run more than one server. The health service is nil when health checks
@@ -676,15 +691,7 @@ func (s *Server) buildProcesses() *assembly {
 		outerUnary = append(outerUnary, interceptor.UnaryLogging(s.logger))
 		outerStream = append(outerStream, interceptor.StreamLogging(s.logger))
 	}
-	if s.errorMapper != nil {
-		outerUnary = append(outerUnary, s.errorMapper.Unary)
-		outerStream = append(outerStream, s.errorMapper.Stream)
-	}
-
-	// N1 places the error mapper outside this policy so it sees the caller's context.
-	if len(s.deadlinePolicy.Methods) > 0 || s.deadlinePolicy.Unary > 0 {
-		outerUnary = append(outerUnary, s.deadlinePolicy.unary)
-	}
+	outerUnary, outerStream = s.appendMapperAndDeadlines(outerUnary, outerStream)
 
 	serverOptions := append([]grpc.ServerOption{
 		grpc.ChainUnaryInterceptor(outerUnary...),

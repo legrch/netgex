@@ -143,7 +143,10 @@ func TestErrorMapper_DeadlinePrecedence(t *testing.T) {
 		require.Equal(t, codes.DeadlineExceeded, status.Code(callStreamContext(t, conn, ctx)))
 		cancel()
 		require.NoError(t, r.stop(t))
-		assert.Equal(t, 2, countLines(logs.String(), "msg=rpc", "code=DeadlineExceeded"))
+		// The server sees either its copy of the caller's deadline end or the caller's cancel arrive first.
+		logged := countLines(logs.String(), "msg=rpc", "code=DeadlineExceeded") +
+			countLines(logs.String(), "msg=rpc", "code=Canceled")
+		assert.Equal(t, 2, logged)
 	})
 }
 
