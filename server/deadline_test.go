@@ -57,8 +57,11 @@ func invokeDeadlineUnary(t *testing.T, conn *grpc.ClientConn, ctx context.Contex
 
 func deadlineTestCallContext(t *testing.T) context.Context {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	t.Cleanup(cancel)
+	// The watchdog cancels rather than times out, so its expiry reads as Canceled and
+	// can never pass for the server's own DeadlineExceeded.
+	ctx, cancel := context.WithCancel(context.Background())
+	timer := time.AfterFunc(5*time.Second, cancel)
+	t.Cleanup(func() { timer.Stop(); cancel() })
 	return ctx
 }
 
@@ -162,7 +165,7 @@ func TestDeadlinePolicyLateHandlerResults(t *testing.T) {
 		)
 		err := invokeDeadlineUnary(t, dial(t, r.grpcAddress), deadlineTestCallContext(t))
 		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
-		assert.ErrorIs(t, <-cause, errBudget)
+		assert.ErrorIs(t, receive(t, cause), errBudget)
 		require.NoError(t, r.stop(t))
 	})
 
@@ -178,24 +181,27 @@ func TestDeadlinePolicyLateHandlerResults(t *testing.T) {
 		)
 		err := invokeDeadlineUnary(t, dial(t, r.grpcAddress), deadlineTestCallContext(t))
 		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
-		assert.ErrorIs(t, <-cause, errBudget)
+		assert.ErrorIs(t, receive(t, cause), errBudget)
 		require.NoError(t, r.stop(t))
 	})
 
 	t.Run("late canceled status is deadline exceeded", func(t *testing.T) {
+		cause := make(chan error, 1)
 		r := start(t,
 			WithDeadlines(DeadlinePolicy{Unary: 40 * time.Millisecond}),
 			WithServices(deadlineService{handle: func(ctx context.Context) error {
 				<-ctx.Done()
+				cause <- context.Cause(ctx)
 				return status.Error(codes.Canceled, "handler saw cancellation")
 			}}),
 		)
 		err := invokeDeadlineUnary(t, dial(t, r.grpcAddress), deadlineTestCallContext(t))
 		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+		assert.ErrorIs(t, receive(t, cause), errBudget)
 		require.NoError(t, r.stop(t))
 	})
 
-	t.Run("handler status survives budget expiry", func(t *testing.T) {
+	t.Run("late application status is deadline exceeded", func(t *testing.T) {
 		cause := make(chan error, 1)
 		r := start(t,
 			WithDeadlines(DeadlinePolicy{Unary: 40 * time.Millisecond}),
@@ -206,8 +212,33 @@ func TestDeadlinePolicyLateHandlerResults(t *testing.T) {
 			}}),
 		)
 		err := invokeDeadlineUnary(t, dial(t, r.grpcAddress), deadlineTestCallContext(t))
+		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+		assert.ErrorIs(t, receive(t, cause), errBudget)
+		require.NoError(t, r.stop(t))
+	})
+
+	t.Run("returning the context cause is deadline exceeded", func(t *testing.T) {
+		r := start(t,
+			WithDeadlines(DeadlinePolicy{Unary: 40 * time.Millisecond}),
+			WithServices(deadlineService{handle: func(ctx context.Context) error {
+				<-ctx.Done()
+				return context.Cause(ctx)
+			}}),
+		)
+		err := invokeDeadlineUnary(t, dial(t, r.grpcAddress), deadlineTestCallContext(t))
+		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+		require.NoError(t, r.stop(t))
+	})
+
+	t.Run("in-budget application status survives", func(t *testing.T) {
+		r := start(t,
+			WithDeadlines(DeadlinePolicy{Unary: time.Minute}),
+			WithServices(deadlineService{handle: func(context.Context) error {
+				return status.Error(codes.NotFound, "missing")
+			}}),
+		)
+		err := invokeDeadlineUnary(t, dial(t, r.grpcAddress), deadlineTestCallContext(t))
 		assert.Equal(t, codes.NotFound, status.Code(err))
-		assert.ErrorIs(t, <-cause, errBudget)
 		require.NoError(t, r.stop(t))
 	})
 

@@ -267,6 +267,12 @@ handler is planned separately. An earlier client deadline still applies.
 `WithDeadlines` copies the overrides, and `Run` rejects negative durations
 before starting the server.
 
+The budget starts when the deadline interceptor is entered and works by
+cooperative cancellation: handlers see the bounded context end, and the server
+judges the result when the chain returns. A call whose server budget fired
+answers `DeadlineExceeded`, whatever the handler returned after it. A caller
+that needs a bound on response time sets its own deadline.
+
 The policy runs after outer recovery and request logging, before application
 interceptors in the gRPC chain. A single `grpc.UnaryInterceptor` or
 `grpc.StreamInterceptor` passed as a server option still runs outside the chain.

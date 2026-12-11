@@ -7,8 +7,6 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 var errBudget = errors.New("server deadline budget exceeded")
@@ -18,6 +16,12 @@ var errBudget = errors.New("server deadline budget exceeded")
 // applied to the transport context through a tap handler, which is planned
 // separately. An earlier caller deadline still applies. All durations must be
 // nonnegative.
+//
+// The budget starts when the deadline interceptor is entered and works by cooperative
+// cancellation: handlers see the bounded context end, and the server judges the result
+// when the chain returns. A call whose server budget fired answers DeadlineExceeded,
+// whatever the handler returned after it. A caller that needs a bound on response time
+// sets its own deadline.
 type DeadlinePolicy struct {
 	Unary time.Duration // Default for unary calls. Zero adds no deadline.
 
@@ -53,10 +57,10 @@ func (p DeadlinePolicy) unary(ctx context.Context, req any, info *grpc.UnaryServ
 	budgetCtx, cancel := context.WithTimeoutCause(ctx, d, errBudget)
 	defer cancel()
 	resp, err := handler(budgetCtx, req)
-	if context.Cause(budgetCtx) == errBudget &&
-		ctx.Err() == nil &&
-		(err == nil || errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled) {
-		return resp, context.DeadlineExceeded
+	// Once the server's own budget has fired the call has failed, whatever the handler
+	// returned after it. The caller's cancellation, if it came first, is not the budget.
+	if context.Cause(budgetCtx) == errBudget {
+		return nil, context.DeadlineExceeded
 	}
 	return resp, err
 }
