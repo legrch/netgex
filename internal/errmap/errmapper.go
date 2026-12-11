@@ -1,0 +1,211 @@
+package errmap
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
+
+	"github.com/legrch/netgex/errx"
+	"github.com/legrch/netgex/internal/rpcstatus"
+)
+
+type Mapper struct {
+	log      func(context.Context, string, error, []string)
+	logPanic func(any)
+	neutral  map[string]struct{}
+}
+
+func New(
+	log func(context.Context, string, error, []string),
+	logPanic func(any),
+	neutralMethods []string,
+) *Mapper {
+	neutral := make(map[string]struct{}, len(neutralMethods))
+	for _, method := range neutralMethods {
+		neutral[method] = struct{}{}
+	}
+	return &Mapper{log: log, logPanic: logPanic, neutral: neutral}
+}
+
+func (m *Mapper) Unary(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+	reportCtx := rpcstatus.WithReports(ctx)
+	finished := false
+	defer func() {
+		if !finished {
+			_, _ = rpcstatus.Finish(reportCtx, status.Error(codes.Internal, "internal error"))
+		}
+	}()
+	resp, err := next(reportCtx, req)
+	err = m.mapError(reportCtx, info.FullMethod, err)
+	_, _ = rpcstatus.Finish(reportCtx, err)
+	finished = true
+	return resp, err
+}
+
+func (m *Mapper) Stream(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) error {
+	reportCtx := rpcstatus.WithReports(stream.Context())
+	finished := false
+	defer func() {
+		if !finished {
+			_, _ = rpcstatus.Finish(reportCtx, status.Error(codes.Internal, "internal error"))
+		}
+	}()
+	stream = &reportingStream{ServerStream: stream, ctx: reportCtx}
+	err := m.mapError(reportCtx, info.FullMethod, next(srv, stream))
+	_, _ = rpcstatus.Finish(reportCtx, err)
+	finished = true
+	return err
+}
+
+type statusError interface{ GRPCStatus() *status.Status }
+type multiCause interface{ Unwrap() []error }
+
+type statusWrapper struct {
+	status   *status.Status
+	original error
+}
+
+func (e *statusWrapper) Error() string {
+	if err := e.status.Err(); err != nil {
+		return err.Error()
+	}
+	return "rpc error: code = " + e.status.Code().String() + " desc = " + e.status.Message()
+}
+
+func (e *statusWrapper) GRPCStatus() *status.Status { return e.status }
+func (e *statusWrapper) Unwrap() error              { return e.original }
+
+// reportingStream is a stream whose context carries the observers of the call.
+type reportingStream struct {
+	grpc.ServerStream
+	ctx context.Context //nolint:containedctx // the stream's own context, as grpc's wrapper has
+}
+
+func (s *reportingStream) Context() context.Context { return s.ctx }
+
+func (m *Mapper) mapError(ctx context.Context, method string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if direct, ok := err.(statusError); ok {
+		if resolved := direct.GRPCStatus(); resolved != nil {
+			return &statusWrapper{status: resolved, original: err}
+		}
+	}
+
+	dropped, mapped := m.classify(ctx, method, err)
+	if m.log != nil {
+		m.logSafely(ctx, method, err, dropped)
+	}
+	return &statusWrapper{status: mapped, original: err}
+}
+
+func (m *Mapper) logSafely(ctx context.Context, method string, err error, dropped []string) {
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		failure := recover()
+		if m.logPanic != nil {
+			m.logPanic(failure)
+		}
+	}()
+	m.log(ctx, method, err, dropped)
+	completed = true
+}
+
+func (m *Mapper) classify(ctx context.Context, method string, err error) (dropped []string, mapped *status.Status) {
+	if _, neutral := m.neutral[method]; neutral {
+		return nil, neutralStatus()
+	}
+	for node := err; node != nil; node = errors.Unwrap(node) {
+		if _, multi := node.(multiCause); multi {
+			return nil, neutralStatus()
+		}
+		switch failure := classifiedNode(node).(type) {
+		case *errx.Error:
+			return failure.Dropped(), mapClassified(failure)
+		case *errx.Def:
+			return nil, mapClassified(failure)
+		}
+	}
+	return nil, mapContextOrUnknown(ctx, err)
+}
+
+type classifiedError interface {
+	Kind() errx.Kind
+	Domain() string
+	Reason() string
+	Message() string
+	Metadata() map[string]string
+	RetryDelay() (time.Duration, bool)
+}
+
+// classifiedNode performs errors.As's checks for this node. The caller
+// controls traversal so classification cannot cross a multi-cause boundary.
+func classifiedNode(node error) classifiedError {
+	switch failure := node.(type) {
+	case *errx.Error:
+		return failure
+	case *errx.Def:
+		return failure
+	case interface{ As(any) bool }:
+		var occurrence *errx.Error
+		if failure.As(&occurrence) && occurrence != nil {
+			return occurrence
+		}
+		var def *errx.Def
+		if failure.As(&def) && def != nil {
+			return def
+		}
+	}
+	return nil
+}
+
+func neutralStatus() *status.Status { return status.New(codes.Unavailable, "unavailable") }
+
+func mapContextOrUnknown(ctx context.Context, err error) *status.Status {
+	switch ctxErr := ctx.Err(); {
+	case errors.Is(ctxErr, context.DeadlineExceeded):
+		return status.New(codes.DeadlineExceeded, "deadline exceeded")
+	case ctxErr != nil:
+		return status.New(codes.Canceled, "request canceled")
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return status.New(codes.Unavailable, "service temporarily unavailable")
+	default:
+		return status.New(codes.Internal, "internal error")
+	}
+}
+
+func mapClassified(err classifiedError) *status.Status {
+	// Protobuf wire strings require UTF-8. Keep the classification and details
+	// if an application supplied a string containing invalid bytes.
+	meta := err.Metadata()
+	for key, value := range meta {
+		meta[key] = strings.ToValidUTF8(value, "?")
+	}
+	st := status.New(grpcCodeForKind(err.Kind()), strings.ToValidUTF8(err.Message(), "�"))
+	info := &errdetails.ErrorInfo{
+		Reason: err.Reason(), Domain: strings.ToValidUTF8(err.Domain(), "�"), Metadata: meta,
+	}
+	withInfo, detailErr := st.WithDetails(info)
+	if detailErr != nil {
+		return st
+	}
+	st = withInfo
+	if delay, ok := err.RetryDelay(); ok {
+		withRetry, retryErr := st.WithDetails(&errdetails.RetryInfo{RetryDelay: durationpb.New(delay)})
+		if retryErr == nil {
+			st = withRetry
+		}
+	}
+	return st
+}

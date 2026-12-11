@@ -27,6 +27,7 @@ This package offers a unified approach to create and manage various server compo
 - `scheduler/` - Periodic jobs that run as a server process
 - `scheduler/pglock/` - Optional PostgreSQL advisory locks for scheduled jobs
 - `config/` - Configuration utilities
+- `errx/` - Transport-neutral error definitions and occurrences
 - `splash/` - Terminal startup display
 - `internal/` - Internal implementation details:
   - `grpc/` - gRPC server implementation
@@ -238,6 +239,7 @@ The server package provides the following configuration options:
 - `WithGRPCServerOptions(options ...grpc.ServerOption)` - Sets additional options for the gRPC server
 - `WithGRPCUnaryInterceptors(interceptors ...grpc.UnaryServerInterceptor)` - Sets the unary interceptors for the gRPC server
 - `WithGRPCStreamInterceptors(interceptors ...grpc.StreamServerInterceptor)` - Sets the stream interceptors for the gRPC server
+- `WithDeadlines(policy DeadlinePolicy)` - Sets server-owned gRPC deadlines for unary calls
 - `WithGatewayMuxOptions(options ...runtime.ServeMuxOption)` - Sets the ServeMux options for the gateway server
 - `WithGatewayCORS(options cors.Options)` - Enables CORS with the specified options for the gateway; without it no CORS headers are sent, and a zero `cors.Options{}` allows every origin
 
@@ -245,6 +247,119 @@ The list options above, and `WithServices`, replace whatever an earlier call set
 `WithAdditionalServices`, `WithAdditionalGRPCServerOptions`,
 `WithAdditionalGRPCUnaryInterceptors`, `WithAdditionalGRPCStreamInterceptors`
 and `WithAdditionalGatewayMuxOptions` append instead.
+
+### Classified errors
+
+Define reusable errors in `errx` and install `server.WithErrorMapper` to expose
+their public messages and structured details from unary and streaming calls.
+
+```go
+import (
+	"time"
+
+	"github.com/legrch/netgex/errx"
+	"github.com/legrch/netgex/server"
+)
+
+var errBusy = errx.Define(errx.Unavailable, "orders.api", "queue_busy", "queue is busy",
+	errx.Fields("queue"), errx.Retry(time.Second))
+
+func queueError(cause error) error {
+	return errBusy.Cause(cause).With("queue", "orders")
+}
+
+func newServer() *server.Server {
+	return server.NewServer(server.WithErrorMapper(server.ErrorMapperConfig{}))
+}
+```
+
+The mapper sends `ErrorInfo` and the declared `RetryInfo`. The gateway
+includes those details in its default gRPC status JSON. Use
+`ErrorMapperConfig.Log` to inspect the original error and discarded metadata
+keys. The callback receives the original error, which may contain private
+information. It is called for errors the mapper translates: classified errors,
+neutral-method errors, multi-cause errors, context errors and the Internal
+fallback. A valid outermost `GRPCStatus()` and a nil error bypass it. For a
+classified occurrence, the discarded keys are included; other errors have no
+discarded keys. A panic in the callback is caught and reported through the
+server logger, and does not change the mapped status.
+
+Mapping follows this order:
+
+1. A non-nil status from the outermost error's `GRPCStatus()` is preserved,
+   even when that error has a cause.
+2. A method listed in `NeutralMethods` maps other errors to `Unavailable`.
+3. The first classified `errx` error on a single-cause chain is mapped to its
+   gRPC code and public details.
+4. Encountering a multi-cause error maps to neutral `Unavailable`; a
+   classified error inside its branches does not select the result.
+5. An ended caller deadline maps to `DeadlineExceeded`; a canceled caller maps
+   to `Canceled`.
+6. An inner error wrapping `context.Canceled` or
+   `context.DeadlineExceeded`, while the caller context is live, maps to
+   `Unavailable`.
+7. Any other error maps to `Internal`.
+
+The mapper wraps telemetry and application interceptors. Errors returned by
+`WithGRPCUnaryInterceptors` and `WithGRPCStreamInterceptors` flow back through
+the mapper after telemetry has observed the call, so telemetry records the
+mapped status. `grpc.ChainUnaryInterceptor` and
+`grpc.ChainStreamInterceptor` passed through `WithGRPCServerOptions` also
+run inside the mapper, but before telemetry: when they call the next
+interceptor, telemetry records the mapped result; if they reject a call before
+that point, no telemetry interceptor runs. With `WithRecovery(false)`, the
+mapper provides its own report scope so telemetry still records the mapped
+status when it runs. A standalone `grpc.UnaryInterceptor` or
+`grpc.StreamInterceptor` passed through `WithGRPCServerOptions` sits outside
+the netgex chain: it sees the mapped status and can still use `errors.Is` and
+`errors.As` to inspect the original error, but an error it changes afterwards
+is not mapped or reported by the inner chain.
+
+The mapper does not install a deadline policy. If an inner server budget fires
+while the incoming caller context is still live, the deadline error maps to
+`Unavailable`, which the gateway answers as HTTP 503. If the caller's own
+deadline has ended, the mapper returns `DeadlineExceeded`.
+
+Reasons match `^[A-Za-z][A-Za-z0-9_]{0,62}$`. [AIP-193](https://google.aip.dev/193)
+recommends `UPPER_SNAKE_CASE`; lowercase reasons remain accepted to preserve
+existing wire contracts. Metadata keys match
+`^[a-z][a-zA-Z0-9_]{1,63}$`: they start with a lowercase letter and contain
+2–64 ASCII letters, digits or underscores. Retry delays may be zero or
+positive; a negative delay panics while `Define` applies the option. Keep
+causes and sensitive data out of public messages and metadata.
+### gRPC deadlines
+
+Use `WithDeadlines` to set a unary default and override it by full gRPC method
+name:
+
+```go
+server.WithDeadlines(server.DeadlinePolicy{
+    Unary: 5 * time.Second,
+    Methods: map[string]time.Duration{
+        "/example.v1.Documents/Get": 2 * time.Second,
+        "/example.v1.Documents/Export": 0,
+    },
+})
+```
+
+The example sets a five-second unary default, a two-second deadline for `Get`,
+and no server deadline for `Export`. Streaming calls get no server deadline
+from this policy: applying a budget to the transport context through a tap
+handler is planned separately. An earlier client deadline still applies.
+`WithDeadlines` copies the overrides, and `Run` rejects negative durations
+before starting the server.
+
+The budget starts when the deadline interceptor is entered and works by
+cooperative cancellation: handlers see the bounded context end, and the server
+judges the result when the chain returns. A call whose server budget fired
+answers `DeadlineExceeded`, whatever the handler returned after it. A caller
+that needs a bound on response time sets its own deadline.
+
+The policy runs after outer recovery and request logging, before application
+interceptors in the gRPC chain. A single `grpc.UnaryInterceptor` or
+`grpc.StreamInterceptor` passed as a server option still runs outside the chain.
+For unary calls, interceptors and handlers in the chain receive the bounded
+context and can use its cancellation to stop work.
 
 ### Panics, health and shutdown
 
@@ -298,9 +413,12 @@ that ends its goroutine with `runtime.Goexit` while the server is running fails 
 to `Run` has ended, it counts as having returned and nothing is reported.
 Most shutdowns take a fraction of that.
 
-The interceptor chain, outermost first, is: recovery, request logging,
-telemetry, recovery, your interceptors, recovery again next to the handler, the
-handler. Telemetry is ahead of your interceptors, so a call one of them rejects is
+For unary calls, the interceptor chain, outermost first, is: recovery, request
+logging, the optional error mapper, the unary deadline policy if set, any
+caller-supplied `grpc.Chain...` interceptors, telemetry, recovery, interceptors
+from the netgex options, recovery again next to the handler, the handler.
+Streaming calls have the same layers without the deadline policy. Telemetry is
+ahead of interceptors from the netgex options, so a call one of them rejects is
 still traced and counted, and so is one that panics: the recovery below telemetry
 turns that panic into `codes.Internal` there. A panic is counted and logged once,
 where it is first recovered. The recoveries before your interceptors only recover
@@ -308,11 +426,13 @@ panics, and do not look at the error. The outer one reads the final error of the
 call once, with grpc-go's own `status.FromError` and, for an error that is not a
 status, `status.FromContextError`, and tells request logging and telemetry what it
 found, so the code on the wire, in the log and in the metrics are one. An error
-that panics when it is read is answered `codes.Internal` and counted once, whether
-request logging is on or off. A chain that wraps itself is a bug of the
-application, for grpc-go as well; netgex guards only against panics. With
-`WithRecovery(false)` there is no outer recovery, and logging and telemetry each
-read the error once for themselves.
+that panics when it is read is answered
+`codes.Internal` and counted once, whether request logging is on or off. A
+chain that wraps itself is a bug of the application, for grpc-go as well; netgex
+guards only against panics. With `WithRecovery(false)` there is no outer
+recovery. Without an error mapper, logging and telemetry read the error
+themselves; when the mapper is enabled, its report scope lets telemetry finish
+with the mapped status.
 
 The gateway registers its handlers (`RegisterHTTP` of each service) in `Run`,
 after the gRPC server has signaled that it serves (immediately before `Serve`), so

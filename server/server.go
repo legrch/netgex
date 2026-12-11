@@ -31,6 +31,7 @@ import (
 	"github.com/legrch/netgex/internal/safelog"
 
 	"github.com/legrch/netgex/internal/errjoin"
+	"github.com/legrch/netgex/internal/errmap"
 	grpcserver "github.com/legrch/netgex/internal/grpc"
 )
 
@@ -88,6 +89,8 @@ type Server struct {
 	grpcServerOptions            []grpc.ServerOption
 	grpcUnaryServerInterceptors  []grpc.UnaryServerInterceptor
 	grpcStreamServerInterceptors []grpc.StreamServerInterceptor
+	errorMapper                  *errmap.Mapper
+	deadlinePolicy               DeadlinePolicy
 	gwServerMuxOptions           []runtime.ServeMuxOption
 	gwCORSEnabled                bool
 	gwCORSOptions                cors.Options
@@ -154,6 +157,10 @@ func (s *Server) stopUnstarted(ctx context.Context, processes []Process, msg str
 
 // Run starts the Server and all its processes
 func (s *Server) Run(ctx context.Context) error {
+	if err := s.deadlinePolicy.validate(); err != nil {
+		return err
+	}
+
 	// The level of the default logger is the application's own setting, applied
 	// as it always was; what replaces a process-wide backend waits for Publish
 	if s.logger == nil {
@@ -596,6 +603,21 @@ func (s *Server) collectRunErrors(
 // joinErrors joins the errors of a run: see errjoin.Join.
 func joinErrors(errs []error) error { return errjoin.Join(errs...) }
 
+// appendMapperAndDeadlines adds the optional error mapper and, inside it, the
+// optional deadline policy, so the mapper sees the caller's own context.
+func (s *Server) appendMapperAndDeadlines(
+	unary []grpc.UnaryServerInterceptor, stream []grpc.StreamServerInterceptor,
+) ([]grpc.UnaryServerInterceptor, []grpc.StreamServerInterceptor) {
+	if s.errorMapper != nil {
+		unary = append(unary, s.errorMapper.Unary)
+		stream = append(stream, s.errorMapper.Stream)
+	}
+	if len(s.deadlinePolicy.Methods) > 0 || s.deadlinePolicy.Unary > 0 {
+		unary = append(unary, s.deadlinePolicy.unary)
+	}
+	return unary, stream
+}
+
 // buildProcesses assembles the processes of one run. Everything it creates,
 // including the Prometheus registry, belongs to that run only, so one program
 // can run more than one server. The health service is nil when health checks
@@ -604,9 +626,10 @@ func joinErrors(errs []error) error { return errjoin.Join(errs...) }
 func (s *Server) buildProcesses() *assembly {
 	processes := slices.Clone(s.processes)
 	publish := func(context.Context) {}
-	// The chain, outermost first: the outer recovery, then request logging, then
-	// what the telemetry service records, then a middle recovery, then the
-	// interceptors of the application, then the inner recovery, then the handler.
+	// The chain, outermost first: the outer recovery, request logging, the
+	// optional error mapper, the deadline policy, chained gRPC server options,
+	// telemetry, a middle recovery, the application's netgex interceptors, the
+	// inner recovery, and the handler.
 	// Telemetry is ahead of the application's interceptors so that a call one of
 	// them rejects, an authentication interceptor's Unauthenticated, still gets
 	// its span and its metric. The middle recovery is there for the same reason
@@ -668,6 +691,7 @@ func (s *Server) buildProcesses() *assembly {
 		outerUnary = append(outerUnary, interceptor.UnaryLogging(s.logger))
 		outerStream = append(outerStream, interceptor.StreamLogging(s.logger))
 	}
+	outerUnary, outerStream = s.appendMapperAndDeadlines(outerUnary, outerStream)
 
 	serverOptions := append([]grpc.ServerOption{
 		grpc.ChainUnaryInterceptor(outerUnary...),
