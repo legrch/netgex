@@ -90,6 +90,7 @@ type Server struct {
 	grpcUnaryServerInterceptors  []grpc.UnaryServerInterceptor
 	grpcStreamServerInterceptors []grpc.StreamServerInterceptor
 	errorMapper                  *errmap.Mapper
+	deadlinePolicy               DeadlinePolicy
 	gwServerMuxOptions           []runtime.ServeMuxOption
 	gwCORSEnabled                bool
 	gwCORSOptions                cors.Options
@@ -156,6 +157,10 @@ func (s *Server) stopUnstarted(ctx context.Context, processes []Process, msg str
 
 // Run starts the Server and all its processes
 func (s *Server) Run(ctx context.Context) error {
+	if err := s.deadlinePolicy.validate(); err != nil {
+		return err
+	}
+
 	// The level of the default logger is the application's own setting, applied
 	// as it always was; what replaces a process-wide backend waits for Publish
 	if s.logger == nil {
@@ -606,10 +611,10 @@ func joinErrors(errs []error) error { return errjoin.Join(errs...) }
 func (s *Server) buildProcesses() *assembly {
 	processes := slices.Clone(s.processes)
 	publish := func(context.Context) {}
-	// The chain starts with the outer recovery, request logging and the
-	// optional error mapper, then caller-supplied gRPC chain options. Next come
-	// telemetry, middle recovery, the application's netgex interceptors, inner
-	// recovery, and the handler.
+	// The chain, outermost first: the outer recovery, request logging, the
+	// optional error mapper, the deadline policy, chained gRPC server options,
+	// telemetry, a middle recovery, the application's netgex interceptors, the
+	// inner recovery, and the handler.
 	// Telemetry is ahead of the application's interceptors so that a call one of
 	// them rejects, an authentication interceptor's Unauthenticated, still gets
 	// its span and its metric. The middle recovery is there for the same reason
@@ -674,6 +679,11 @@ func (s *Server) buildProcesses() *assembly {
 	if s.errorMapper != nil {
 		outerUnary = append(outerUnary, s.errorMapper.Unary)
 		outerStream = append(outerStream, s.errorMapper.Stream)
+	}
+
+	// N1 places the error mapper outside this policy so it sees the caller's context.
+	if len(s.deadlinePolicy.Methods) > 0 || s.deadlinePolicy.Unary > 0 {
+		outerUnary = append(outerUnary, s.deadlinePolicy.unary)
 	}
 
 	serverOptions := append([]grpc.ServerOption{
