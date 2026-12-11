@@ -11,7 +11,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
+
+	"github.com/legrch/netgex/errx"
 )
 
 func TestServer_DeadlineBeforeApplicationInterceptors(t *testing.T) {
@@ -107,4 +111,26 @@ func TestServer_ProfileDoesNotDelayTheApplication(t *testing.T) {
 	assert.True(t, listening(pprofAddress) || listening(r.metricsURL[len("http://"):]),
 		"diagnostics stay available during the drain")
 	require.Error(t, receive(t, r.done), "the unfinished profile is still reported")
+}
+
+func TestServer_ErrorMapperWrapsApplicationInterceptors(t *testing.T) {
+	rejected := errx.Define(errx.Forbidden, "example.api", "rejected", "access rejected")
+	unary := func(context.Context, any, *grpc.UnaryServerInfo, grpc.UnaryHandler) (any, error) {
+		return nil, rejected
+	}
+	stream := func(any, grpc.ServerStream, *grpc.StreamServerInfo, grpc.StreamHandler) error {
+		return rejected
+	}
+	for name, opts := range map[string][]Option{
+		"netgex interceptor options": {WithGRPCUnaryInterceptors(unary), WithGRPCStreamInterceptors(stream)},
+		"gRPC chain options":         {WithGRPCServerOptions(grpc.ChainUnaryInterceptor(unary), grpc.ChainStreamInterceptor(stream))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := start(t, append(opts, WithServices(calls{func() error { return nil }}), WithErrorMapper(ErrorMapperConfig{}))...)
+			t.Cleanup(func() { assert.NoError(t, r.stop(t)) })
+			conn := dial(t, r.grpcAddress)
+			assert.Equal(t, codes.PermissionDenied, status.Code(callUnary(t, conn)))
+			assert.Equal(t, codes.PermissionDenied, status.Code(callStream(t, conn)))
+		})
+	}
 }
