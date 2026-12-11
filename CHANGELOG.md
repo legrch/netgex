@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-11
+
+Code written against 1.3.0 compiles unchanged. Every addition is opt-in: a server built
+without the new options behaves as before.
+
 ### Added
 - `errx`, a transport-neutral error kernel with reusable definitions, public metadata, private causes and retry delays.
 - `server.WithErrorMapper`, an opt-in unary and streaming gRPC error mapper that exposes `ErrorInfo` and optional
