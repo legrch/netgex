@@ -165,7 +165,7 @@ func TestDeadlinePolicyLateHandlerResults(t *testing.T) {
 		)
 		err := invokeDeadlineUnary(t, dial(t, r.grpcAddress), deadlineTestCallContext(t))
 		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
-		assert.ErrorIs(t, receive(t, cause), errBudget)
+		require.ErrorIs(t, receive(t, cause), errBudget)
 		require.NoError(t, r.stop(t))
 	})
 
@@ -181,7 +181,7 @@ func TestDeadlinePolicyLateHandlerResults(t *testing.T) {
 		)
 		err := invokeDeadlineUnary(t, dial(t, r.grpcAddress), deadlineTestCallContext(t))
 		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
-		assert.ErrorIs(t, receive(t, cause), errBudget)
+		require.ErrorIs(t, receive(t, cause), errBudget)
 		require.NoError(t, r.stop(t))
 	})
 
@@ -197,7 +197,7 @@ func TestDeadlinePolicyLateHandlerResults(t *testing.T) {
 		)
 		err := invokeDeadlineUnary(t, dial(t, r.grpcAddress), deadlineTestCallContext(t))
 		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
-		assert.ErrorIs(t, receive(t, cause), errBudget)
+		require.ErrorIs(t, receive(t, cause), errBudget)
 		require.NoError(t, r.stop(t))
 	})
 
@@ -213,7 +213,7 @@ func TestDeadlinePolicyLateHandlerResults(t *testing.T) {
 		)
 		err := invokeDeadlineUnary(t, dial(t, r.grpcAddress), deadlineTestCallContext(t))
 		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
-		assert.ErrorIs(t, receive(t, cause), errBudget)
+		require.ErrorIs(t, receive(t, cause), errBudget)
 		require.NoError(t, r.stop(t))
 	})
 
@@ -245,7 +245,7 @@ func TestDeadlinePolicyLateHandlerResults(t *testing.T) {
 	t.Run("caller cancellation stays canceled", func(t *testing.T) {
 		started := make(chan struct{})
 		serverErr := make(chan error, 1)
-		observe := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		observe := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 			resp, err := handler(ctx, req)
 			serverErr <- err
 			return resp, err

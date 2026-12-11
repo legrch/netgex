@@ -59,7 +59,7 @@ func (p DeadlinePolicy) unary(ctx context.Context, req any, info *grpc.UnaryServ
 	resp, err := handler(budgetCtx, req)
 	// Once the server's own budget has fired the call has failed, whatever the handler
 	// returned after it. The caller's cancellation, if it came first, is not the budget.
-	if context.Cause(budgetCtx) == errBudget {
+	if errors.Is(context.Cause(budgetCtx), errBudget) {
 		return nil, context.DeadlineExceeded
 	}
 	return resp, err
