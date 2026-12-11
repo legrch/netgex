@@ -8,7 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- None
+- `scheduler` runs singleton interval and UTC-by-default cron jobs as a server
+  process, with optional run on start, per-job timeouts, panic recovery, bounded
+  shutdown, audit records and Prometheus metrics.
+- `scheduler/pglock` coordinates jobs across replicas with PostgreSQL advisory
+  locks and discards sessions when the lock or unlock outcome is uncertain.
 
 ## [1.3.0] - 2026-12-04
 

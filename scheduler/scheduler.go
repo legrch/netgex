@@ -1,0 +1,130 @@
+// Package scheduler runs periodic singleton jobs using gocron.
+// A Scheduler can be passed directly to server.WithProcesses.
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/go-co-op/gocron/v2"
+	"github.com/jonboulle/clockwork"
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+const defaultShutdownTimeout = 60 * time.Second
+
+// Scheduler schedules periodic jobs. Register jobs before Run.
+type Scheduler struct {
+	inner           gocron.Scheduler
+	logger          *slog.Logger
+	locker          Locker
+	audit           AuditLogger
+	registerer      prometheus.Registerer
+	metrics         *metrics
+	clock           clockwork.Clock
+	location        *time.Location
+	shutdownTimeout time.Duration
+
+	mu           sync.Mutex
+	jobs         map[string]struct{}
+	started      bool
+	stopping     chan struct{}
+	shutdownDone chan struct{}
+	shutdownErr  error
+}
+
+// New creates a Scheduler with UTC as the default time zone.
+func New(logger *slog.Logger, opts ...Option) (*Scheduler, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	s := &Scheduler{
+		logger:          logger.With("component", "scheduler"),
+		location:        time.UTC,
+		shutdownTimeout: defaultShutdownTimeout,
+		jobs:            make(map[string]struct{}),
+		stopping:        make(chan struct{}),
+		shutdownDone:    make(chan struct{}),
+	}
+	for _, opt := range opts {
+		opt(s)
+	}
+
+	gocronOpts := []gocron.SchedulerOption{
+		gocron.WithLocation(s.location),
+		gocron.WithLogger(newSlogAdapter(s.logger)),
+		gocron.WithStopTimeout(s.shutdownTimeout),
+		gocron.WithGlobalJobOptions(gocron.WithSingletonMode(gocron.LimitModeReschedule)),
+	}
+	if s.clock != nil {
+		gocronOpts = append(gocronOpts, gocron.WithClock(s.clock))
+	}
+
+	inner, err := gocron.NewScheduler(gocronOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("create gocron scheduler: %w", err)
+	}
+	s.inner = inner
+	if s.registerer != nil {
+		s.metrics, err = newMetrics(s.registerer)
+		if err != nil {
+			return nil, errors.Join(err, inner.Shutdown())
+		}
+	}
+	return s, nil
+}
+
+// AddJob registers a job. Register all jobs before Run.
+func (s *Scheduler) AddJob(job Job) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.validateJob(job); err != nil {
+		return err
+	}
+
+	definition, opts := job.Schedule.build()
+	opts = append(opts, gocron.WithName(job.Name))
+	if job.RunOnStart {
+		opts = append(opts, gocron.WithStartAt(gocron.WithStartImmediately()))
+	}
+	task := gocron.NewTask(func(ctx context.Context) { s.runJob(ctx, job) })
+	registered, err := s.inner.NewJob(definition, task, opts...)
+	if err != nil {
+		return fmt.Errorf("add job %q: %w", job.Name, err)
+	}
+	if s.locker != nil {
+		if lockErr := s.locker.RegisterLock(job.Name, job.LockID); lockErr != nil {
+			removeErr := s.inner.RemoveJob(registered.ID())
+			return errors.Join(fmt.Errorf("register lock for job %q: %w", job.Name, lockErr), removeErr)
+		}
+	}
+	s.jobs[job.Name] = struct{}{}
+	return nil
+}
+
+func (s *Scheduler) validateJob(job Job) error {
+	switch {
+	case s.started:
+		return fmt.Errorf("cannot add job %q after Run", job.Name)
+	case s.isStopping():
+		return fmt.Errorf("cannot add job %q after Shutdown", job.Name)
+	case job.Name == "":
+		return errors.New("job name is required")
+	case job.Schedule.build == nil:
+		return fmt.Errorf("schedule is required for job %q", job.Name)
+	case job.Fn == nil:
+		return fmt.Errorf("function is required for job %q", job.Name)
+	case job.Timeout < 0:
+		return fmt.Errorf("timeout must be nonnegative for job %q", job.Name)
+	case s.locker != nil && job.LockID == 0:
+		return fmt.Errorf("lock ID is required for job %q when a locker is configured", job.Name)
+	}
+	if _, exists := s.jobs[job.Name]; exists {
+		return fmt.Errorf("job %q is already registered", job.Name)
+	}
+	return nil
+}

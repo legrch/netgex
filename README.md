@@ -24,6 +24,8 @@ This package offers a unified approach to create and manage various server compo
 
 - `server/` - Main server implementation
 - `service/` - Service registration interfaces
+- `scheduler/` - Periodic jobs that run as a server process
+- `scheduler/pglock/` - Optional PostgreSQL advisory locks for scheduled jobs
 - `config/` - Configuration utilities
 - `splash/` - Terminal startup display
 - `internal/` - Internal implementation details:
@@ -486,6 +488,49 @@ Then add your process to the server:
 ```go
 server.WithProcesses(yourCustomProcess)
 ```
+
+### Scheduled jobs
+
+Register jobs before running the server and pass the scheduler to `WithProcesses`.
+
+```go
+jobs, err := scheduler.New(logger, scheduler.WithShutdownTimeout(10*time.Second))
+if err != nil {
+    return err
+}
+if err := jobs.AddJob(scheduler.Job{
+    Name:       "reconcile",
+    Schedule:   scheduler.Every(time.Minute),
+    RunOnStart: true,
+    Timeout:    20 * time.Second,
+    Fn: func(ctx context.Context) (any, error) {
+        return nil, reconcile(ctx)
+    },
+}); err != nil {
+    return err
+}
+srv := server.NewServer(server.WithProcesses(jobs))
+```
+
+Use `scheduler.Cron("0 2 * * *")` for a calendar schedule. Cron uses UTC by
+default. Set another time zone with `scheduler.WithLocation(loc)`. Each job
+skips overlapping runs within the process. A job panic is logged with the job
+name, and later runs continue. The timeout and shutdown cancel the job context,
+so job functions should return promptly on cancellation. The scheduler is
+single-use. When running it without a server, call `Shutdown` to cancel and
+drain jobs after `Run` returns.
+
+For multiple replicas, pass `scheduler.WithLocker(pglock.New(pool))` and assign
+each job a unique, nonzero `LockID` that is the same on every replica. Prefer a
+dedicated pool because a running job holds one session until it finishes.
+Lock contention skips the run at debug level. Store errors are logged at warn
+level. Run the PostgreSQL adapter integration test with
+`NETGEX_TEST_DATABASE_URL` set to a test database.
+
+Use `scheduler.WithAuditLogger(audit)` to record starts and outcomes in
+application-owned storage. Use `scheduler.WithMetrics(reg)` to register job
+durations, outcomes, in-progress jobs, and last-success timestamps with
+Prometheus.
 
 ## Examples
 
