@@ -26,13 +26,13 @@ func Cron(expr string) Schedule {
 	}}
 }
 
-// Every creates a fixed-duration schedule. Intervals must be at least 1s.
+// Every creates a fixed-duration schedule. Intervals must be at least 1ms.
 func Every(d time.Duration) Schedule {
 	return Schedule{build: func() (gocron.JobDefinition, []gocron.JobOption) {
 		return gocron.DurationJob(d), nil
 	}, validate: func(*time.Location, time.Time) error {
-		if d < time.Second {
-			return errors.New("interval must be at least 1s")
+		if d < time.Millisecond {
+			return errors.New("interval must be at least 1ms")
 		}
 		return nil
 	}}

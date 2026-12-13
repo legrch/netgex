@@ -94,7 +94,15 @@ func TestCronScheduleLocation(t *testing.T) {
 }
 
 func TestEverySchedule(t *testing.T) {
-	const interval = time.Second
+	for _, interval := range []time.Duration{time.Millisecond, 100 * time.Millisecond, time.Second} {
+		t.Run(interval.String(), func(t *testing.T) {
+			checkEverySchedule(t, interval)
+		})
+	}
+}
+
+func checkEverySchedule(t *testing.T, interval time.Duration) {
+	t.Helper()
 	clock := clockwork.NewFakeClockAt(time.Now())
 	s := testScheduler(t, testLogger(), WithClock(clock))
 	ran := make(chan struct{}, 1)
@@ -112,11 +120,11 @@ func TestEverySchedule(t *testing.T) {
 }
 
 func TestEveryMinimumInterval(t *testing.T) {
-	const minimumInterval = time.Second
-	const belowMinimumInterval = 999 * time.Millisecond
+	const minimumInterval = time.Millisecond
+	const belowMinimumInterval = minimumInterval - time.Nanosecond
 	s := testScheduler(t, testLogger())
 
-	require.ErrorContains(t, s.AddJob(Job{Name: "too-short", Schedule: Every(belowMinimumInterval), Fn: noOp}), "interval must be at least 1s")
+	require.ErrorContains(t, s.AddJob(Job{Name: "too-short", Schedule: Every(belowMinimumInterval), Fn: noOp}), "interval must be at least 1ms")
 	require.NoError(t, s.AddJob(Job{Name: "minimum", Schedule: Every(minimumInterval), Fn: noOp}))
 }
 
