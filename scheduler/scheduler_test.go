@@ -130,7 +130,8 @@ func TestEveryMinimumInterval(t *testing.T) {
 	const belowMinimumInterval = minimumInterval - time.Nanosecond
 	s := testScheduler(t, testLogger())
 
-	require.ErrorContains(t, s.AddJob(Job{Name: "too-short", Schedule: Every(belowMinimumInterval), Fn: noOp}), "interval must be at least 1ms")
+	err := s.AddJob(Job{Name: "too-short", Schedule: Every(belowMinimumInterval), Fn: noOp})
+	require.ErrorContains(t, err, "interval must be at least 1ms")
 	require.NoError(t, s.AddJob(Job{Name: "minimum", Schedule: Every(minimumInterval), Fn: noOp}))
 }
 
