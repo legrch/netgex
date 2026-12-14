@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-13
+
+### Added
+- `scheduler.Every` now accepts intervals as short as 1 ms. Existing intervals and cron schedules are unchanged.
+
 ## [1.4.0] - 2026-12-11
 
 Code written against 1.3.0 compiles unchanged. Every addition is opt-in: a server built

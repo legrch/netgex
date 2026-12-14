@@ -637,7 +637,9 @@ default. Set another time zone with `scheduler.WithLocation(loc)`. Each job
 skips overlapping runs within the process. A job panic is logged with the job
 name, and later runs continue. The timeout and shutdown cancel the job context,
 so job functions should return promptly on cancellation. The scheduler is
-single-use. `scheduler.Every` requires an interval of at least one second.
+single-use. `scheduler.Every` accepts intervals of at least one millisecond.
+For example, use `scheduler.Every(100 * time.Millisecond)` to schedule a job ten times per second.
+Actual start times depend on system load and job execution time.
 When running the scheduler without a server, call `Shutdown` to cancel and
 drain jobs after `Run` returns.
 
