@@ -117,6 +117,12 @@ func checkEverySchedule(t *testing.T, interval time.Duration) {
 
 	clock.Advance(interval)
 	receive(t, ran)
+
+	// The job is rescheduled one interval after its first run and runs again.
+	second := waitForNextRunAfter(t, s, next)
+	assert.Equal(t, interval, second.Sub(next))
+	clock.Advance(interval)
+	receive(t, ran)
 }
 
 func TestEveryMinimumInterval(t *testing.T) {
