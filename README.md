@@ -706,8 +706,10 @@ registry and its own registry.
 
 `scheduler.Poll` runs a step until its context ends. While the step reports
 work it runs again at once; after an idle or failed pass it waits the interval.
-A failure goes to the callback, unless the cancellation caused it, and never
-ends the loop.
+A failure goes to the callback and never ends the loop. The one failure left
+out is the end of the context itself: the context has ended and the error
+matches its `Err()` or its `context.Cause` with `errors.Is`. Any other failure
+is reported even during shutdown, and no step follows it.
 
 ```go
 err := scheduler.Poll(ctx, 5*time.Second, func(ctx context.Context) (bool, error) {

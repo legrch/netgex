@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -137,18 +138,53 @@ func TestPollRunsAgainAfterTheIntervalAndReportsEveryFailure(t *testing.T) {
 	})
 	require.NoError(t, receive(t, run.done))
 	assert.Len(t, run.steps, last)
-	// The last step fails after the cancellation, so only step 2 is reported.
-	assert.Equal(t, []error{failure}, run.errors())
+	// The cancellation did not cause the last step's failure, so it is
+	// reported too, and no step follows it.
+	assert.Equal(t, []error{failure, failure}, run.errors())
 }
 
 func TestPollDoesNotReportAFailureTheCancellationCaused(t *testing.T) {
+	fence := errors.New("fence latched")
+	cases := map[string]func(t *testing.T) (context.Context, func(context.Context) error){
+		"canceled": func(t *testing.T) (context.Context, func(context.Context) error) {
+			ctx, cancel := context.WithCancel(t.Context())
+			return ctx, func(context.Context) error { cancel(); return context.Canceled }
+		},
+		"wrapped cancellation": func(t *testing.T) (context.Context, func(context.Context) error) {
+			ctx, cancel := context.WithCancel(t.Context())
+			return ctx, func(ctx context.Context) error { cancel(); return fmt.Errorf("claim: %w", ctx.Err()) }
+		},
+		"wrapped cause": func(t *testing.T) (context.Context, func(context.Context) error) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			return ctx, func(ctx context.Context) error { cancel(fence); return fmt.Errorf("claim: %w", context.Cause(ctx)) }
+		},
+		"deadline": func(t *testing.T) (context.Context, func(context.Context) error) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+			t.Cleanup(cancel)
+			return ctx, func(ctx context.Context) error { <-ctx.Done(); return fmt.Errorf("claim: %w", ctx.Err()) }
+		},
+	}
+	for name, build := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, fail := build(t)
+			run := startPoll(ctx, time.Hour, func(int) stepResult { return stepResult{err: fail(ctx)} })
+			require.NoError(t, receive(t, run.done))
+			assert.Len(t, run.steps, 1)
+			assert.Empty(t, run.errors())
+		})
+	}
+}
+
+func TestPollReportsAnUnrelatedFailureDuringShutdownAndStops(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	run := startPoll(ctx, time.Hour, func(int) stepResult {
+	failure := errors.New("disk full")
+	run := startPoll(ctx, time.Millisecond, func(int) stepResult {
 		cancel()
-		return stepResult{err: context.Canceled}
+		return stepResult{worked: true, err: failure}
 	})
 	require.NoError(t, receive(t, run.done))
-	assert.Empty(t, run.errors())
+	assert.Len(t, run.steps, 1)
+	assert.Equal(t, []error{failure}, run.errors())
 }
 
 func TestPollAcceptsANilOnError(t *testing.T) {
