@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/legrch/netgex/errx"
 )
@@ -148,6 +149,20 @@ func TestGoldenBareStatus(t *testing.T) {
 			require.True(t, ok)
 			assert.Equal(t, 2*time.Second, retry.GetRetryDelay().AsDuration())
 		})
+	}
+}
+
+// Deterministic packing changes nothing for details with at most one map
+// entry: the bytes equal what Status.WithDetails produced in 1.5.0.
+func TestDeterministicPackingKeepsTheSingleKeyBytes(t *testing.T) {
+	def := errx.Define(errx.Exhausted, "example.api", "busy", "try again", errx.Fields("queue"), errx.Retry(time.Second))
+	for _, err := range []error{def, def.With("queue", "low")} {
+		got, _, _ := Status(t.Context(), err)
+		legacy, detailErr := status.New(codes.ResourceExhausted, "try again").WithDetails(
+			&errdetails.ErrorInfo{Reason: "busy", Domain: "example.api", Metadata: got.Details()[0].(*errdetails.ErrorInfo).GetMetadata()},
+			&errdetails.RetryInfo{RetryDelay: durationpb.New(time.Second)})
+		require.NoError(t, detailErr)
+		assert.Equal(t, wireBytes(t, legacy), wireBytes(t, got))
 	}
 }
 

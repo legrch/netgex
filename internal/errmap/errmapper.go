@@ -10,6 +10,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/legrch/netgex/errx"
@@ -222,22 +224,33 @@ func mapClassified(err classifiedError) *status.Status {
 		meta[key] = strings.ToValidUTF8(value, "?")
 	}
 	st := status.New(grpcCodeForKind(err.Kind()), strings.ToValidUTF8(err.Message(), "�"))
+	wire := st.Proto()
 	// A definition made by errx.New has no reason and sends no ErrorInfo.
 	if err.Reason() != "" {
-		info := &errdetails.ErrorInfo{
+		info, detailErr := packDetail(&errdetails.ErrorInfo{
 			Reason: err.Reason(), Domain: strings.ToValidUTF8(err.Domain(), "�"), Metadata: meta,
-		}
-		withInfo, detailErr := st.WithDetails(info)
+		})
 		if detailErr != nil {
 			return st
 		}
-		st = withInfo
+		wire.Details = append(wire.Details, info)
 	}
 	if delay, ok := err.RetryDelay(); ok {
-		withRetry, retryErr := st.WithDetails(&errdetails.RetryInfo{RetryDelay: durationpb.New(delay)})
+		retry, retryErr := packDetail(&errdetails.RetryInfo{RetryDelay: durationpb.New(delay)})
 		if retryErr == nil {
-			st = withRetry
+			wire.Details = append(wire.Details, retry)
 		}
 	}
-	return st
+	return status.FromProto(wire)
+}
+
+// packDetail packs a status detail deterministically. Status.WithDetails
+// packs map fields, such as ErrorInfo metadata, in map iteration order, so
+// the same error would give different bytes from call to call.
+func packDetail(detail proto.Message) (*anypb.Any, error) {
+	packed := new(anypb.Any)
+	if err := anypb.MarshalFrom(packed, detail, proto.MarshalOptions{Deterministic: true}); err != nil {
+		return nil, err
+	}
+	return packed, nil
 }

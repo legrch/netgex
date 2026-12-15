@@ -74,6 +74,29 @@ func TestErrorStatus_IsWhatTheInstalledMapperSends(t *testing.T) {
 	assert.Nil(t, ErrorStatus(live, nil))
 }
 
+// ErrorInfo metadata is a map: its packing must not depend on map order, or
+// the same occurrence would give different bytes from call to call.
+func TestErrorStatus_MultiKeyMetadataGivesTheSameBytesEveryTime(t *testing.T) {
+	const repeats = 50
+	keys := []string{"aa", "bb", "cc", "dd", "ee", "ff", "gg", "hh"}
+	def := errx.Define(errx.Invalid, "example.api", "invalid", "invalid input", errx.Fields(keys...), errx.Retry(time.Second))
+	occurrence := def.Cause(errors.New("private"))
+	for _, key := range keys {
+		occurrence = occurrence.With(key, "value of "+key)
+	}
+	srv := NewServer(WithErrorMapper(ErrorMapperConfig{}))
+	want := statusBytes(t, ErrorStatus(t.Context(), occurrence))
+	for range repeats {
+		require.Equal(t, want, statusBytes(t, ErrorStatus(t.Context(), occurrence)))
+		_, unary := srv.errorMapper.Unary(t.Context(), nil, &grpc.UnaryServerInfo{FullMethod: unaryMethod},
+			func(context.Context, any) (any, error) { return nil, occurrence })
+		require.Equal(t, want, statusBytes(t, status.Convert(unary)))
+		stream := srv.errorMapper.Stream(nil, contextStream{ctx: t.Context()}, &grpc.StreamServerInfo{FullMethod: streamMethod},
+			func(any, grpc.ServerStream) error { return occurrence })
+		require.Equal(t, want, statusBytes(t, status.Convert(stream)))
+	}
+}
+
 // A bare definition reaches a gRPC client as code and message, with a lone
 // RetryInfo when it declares one, and the bytes equal ErrorStatus.
 func TestErrorStatus_BareDefinitionOnTheWire(t *testing.T) {

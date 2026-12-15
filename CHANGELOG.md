@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Code written against 1.5.0 compiles unchanged. Every addition is opt-in: definitions made by
 `errx.Define` without the new options, and every error the mapper maps today, keep their text and
-their status byte for byte.
+their status. The one byte-level change is the order of `ErrorInfo` metadata keys (see "Changed").
 
 ### Added
 - `errx.New` declares a definition with a kind and a public message but no domain or reason. The
@@ -30,6 +30,12 @@ their status byte for byte.
   the same function.
 - `scheduler.Poll` runs a step until its context ends: again at once while the step reports work,
   after the interval when it was idle or failed. Failures go to a callback and never end the loop.
+
+### Changed
+- The error mapper packs `ErrorInfo` deterministically. With two or more metadata keys, 1.5.0
+  packed them in map order, so the same error could give different bytes from call to call; the
+  bytes now stay the same, and may differ from 1.5.0 in key order only. The decoded details are
+  unchanged, and so are the bytes of details with at most one metadata key.
 
 ## [1.5.0] - 2026-12-13
 
