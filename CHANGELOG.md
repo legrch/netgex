@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-15
+
+Code written against 1.5.0 compiles unchanged. Every addition is opt-in: definitions made by
+`errx.Define` without the new options, and every error the mapper maps today, keep their text and
+their status byte for byte.
+
+### Added
+- `errx.New` declares a definition with a kind and a public message but no domain or reason. The
+  error mapper sends its code and message with no `ErrorInfo`, and a lone `RetryInfo` when it
+  declares `errx.Retry`. `errx.Fields` panics on such a definition.
+- `errx.Text` sets the text `Error()` returns, for logs and wrapping, apart from the public message
+  the mapper sends. Without it `Error()` returns the public message, as before.
+- `Def.Derive` declares a definition that keeps its parent's kind, domain and reason and may change
+  the public message (`errx.Message`, valid only in `Derive`), the text and the retry delay, and add
+  fields. `errors.Is` reports a derived definition and its occurrences as every ancestor; a parent
+  does not match its child, and siblings do not match each other. `Def.Is` reports the ancestors.
+- `errx.NewScope` binds a domain, so a module writes `scope.Define(kind, reason, message)` instead
+  of repeating the domain. Nothing is derived from Go symbols.
+- `server.ErrorStatus` returns the status the error mapper sends for an error from a method that is
+  not neutral, without logging, so a test can pin the wire bytes without a server. The mapper calls
+  the same function.
+- `scheduler.Poll` runs a step until its context ends: again at once while the step reports work,
+  after the interval when it was idle or failed. Failures go to a callback and never end the loop.
+
 ## [1.5.0] - 2026-12-13
 
 ### Added

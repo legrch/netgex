@@ -284,13 +284,46 @@ classified occurrence, the discarded keys are included; other errors have no
 discarded keys. A panic in the callback is caught and reported through the
 server logger, and does not change the mapped status.
 
+A definition can do more than `Define` alone:
+
+```go
+var api = errx.NewScope("orders.api")
+
+var (
+	errBusy   = api.Define(errx.Unavailable, "queue_busy", "queue is busy", errx.Retry(time.Second))
+	errDenied = errx.New(errx.Forbidden, "access denied", errx.Text("orders: device revoked"))
+	errBulk   = errBusy.Derive(errx.Message("bulk queue is busy"), errx.Text("orders: bulk queue busy"))
+)
+```
+
+- `errx.NewScope` binds a domain, so a module states it once. A definition in
+  another domain calls `errx.Define` directly.
+- `errx.New` declares a definition without a domain or reason: the mapper
+  sends its code and public message and no `ErrorInfo`, plus a `RetryInfo` if
+  it declares `errx.Retry`. It takes no `errx.Fields`, because metadata
+  travels only in `ErrorInfo`.
+- `errx.Text` sets what `Error()` returns, for logs and wrapping. The client
+  still receives the public message. Without it `Error()` is the public
+  message.
+- `Def.Derive` declares a definition that keeps the parent's kind, domain and
+  reason, and may change the public message with `errx.Message` (valid only
+  in `Derive`), the text and the retry delay, and add fields. `errors.Is`
+  matches a derived definition, and its occurrences, to the parent and every
+  ancestor above it; a parent does not match its child. `errors.As` finds the
+  derived definition itself, so match a family with `errors.Is`.
+
+`server.ErrorStatus(ctx, err)` returns the status the mapper sends for an
+error from a method that is not neutral, without a server and without calling
+`Log`. The mapper calls the same function, so a unit test can pin the wire
+bytes of an error.
+
 Mapping follows this order:
 
 1. A non-nil status from the outermost error's `GRPCStatus()` is preserved,
    even when that error has a cause.
 2. A method listed in `NeutralMethods` maps other errors to `Unavailable`.
 3. The first classified `errx` error on a single-cause chain is mapped to its
-   gRPC code and public details.
+   gRPC code and public details. This wins over the caller's context state.
 4. Encountering a multi-cause error maps to neutral `Unavailable`; a
    classified error inside its branches does not select the result.
 5. An ended caller deadline maps to `DeadlineExceeded`; a canceled caller maps
@@ -668,6 +701,28 @@ durations, outcomes, in-progress jobs, and last-success timestamps with
 Prometheus. If `reg` is a private registry, configure a scrape handler that
 gathers it; the server's built-in metrics endpoint gathers only the default
 registry and its own registry.
+
+### Polling loops
+
+`scheduler.Poll` runs a step until its context ends. While the step reports
+work it runs again at once; after an idle or failed pass it waits the interval.
+A failure goes to the callback, unless the cancellation caused it, and never
+ends the loop.
+
+```go
+err := scheduler.Poll(ctx, 5*time.Second, func(ctx context.Context) (bool, error) {
+    claimed, err := queue.ClaimOne(ctx)
+    return claimed, err
+}, func(err error) {
+    logger.ErrorContext(ctx, "poll failed", "error", err)
+})
+```
+
+The interval must be at least one millisecond. `Poll` runs on the caller's
+goroutine and returns nil when the context ends. It takes no lock, records no
+metrics and does not recover panics, so it suits work that every replica may
+poll because the step claims each item itself. Use a `Scheduler` job with a
+`Locker` when only one replica may run the work.
 
 ## Examples
 
