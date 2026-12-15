@@ -334,7 +334,8 @@ error from a method that is not neutral, without a server and without calling
 `Log`. The mapper calls the same function, so a unit test can pin the bytes the
 mapper produces for an error. The client receives that status, with one
 exception: an outermost `GRPCStatus()` with the code OK passes the mapper
-unchanged, but the call returned an error, so the server answers it `Unknown`.
+unchanged, but the call returned an error, so the built-in recovery answers it
+`Unknown` (with `WithRecovery(false)` gRPC picks the failure code itself).
 
 Mapping follows this order:
 

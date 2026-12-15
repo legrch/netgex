@@ -17,9 +17,9 @@ import (
 //
 // The client receives this status with one exception: when the outermost
 // error's GRPCStatus() has the code OK, rule 1 returns that OK status, but a
-// call that returned an error has failed, so the server answers it Unknown.
-// With the built-in recovery the message is the mapped error's text,
-// "rpc error: code = OK desc = <message>".
+// call that returned an error has failed. The built-in recovery answers it
+// Unknown with the mapped error's text, "rpc error: code = OK desc =
+// <message>"; with WithRecovery(false) gRPC answers it with a code of its own.
 //
 // The rules, in order:
 //  1. A non-nil status from the outermost error's GRPCStatus() is returned as

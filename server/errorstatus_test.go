@@ -105,8 +105,10 @@ func (okStatusError) GRPCStatus() *status.Status { return status.New(codes.OK, "
 
 // ErrorStatus is what the mapper produces. A status with the code OK on a
 // failed call is the one case where the client receives something else: the
-// server's recovery answers the call Unknown.
-func TestErrorStatus_OKStatusOnAFailedCallReachesTheClientAsUnknown(t *testing.T) {
+// built-in recovery answers the call Unknown. Without recovery gRPC answers
+// it itself, and the code depends on the gRPC version (Unknown or Internal),
+// so that case checks only that the call fails without details.
+func TestErrorStatus_OKStatusOnAFailedCallDoesNotReachTheClient(t *testing.T) {
 	var failure error = okStatusError{}
 	mapped := ErrorStatus(t.Context(), failure)
 	assert.Equal(t, codes.OK, mapped.Code())
@@ -120,8 +122,9 @@ func TestErrorStatus_OKStatusOnAFailedCallReachesTheClientAsUnknown(t *testing.T
 			conn := dial(t, r.grpcAddress)
 			for _, err := range []error{callUnary(t, conn), callStream(t, conn)} {
 				got := status.Convert(err)
-				assert.Equal(t, codes.Unknown, got.Code())
+				assert.NotEqual(t, codes.OK, got.Code())
 				if recovery {
+					assert.Equal(t, codes.Unknown, got.Code())
 					assert.Equal(t, "rpc error: code = OK desc = all fine", got.Message())
 				}
 				assert.Empty(t, got.Details())
