@@ -28,12 +28,12 @@ func TestScopeDefinesInItsDomain(t *testing.T) {
 }
 
 func TestScopePanics(t *testing.T) {
-	assert.PanicsWithValue(t, "errx: empty domain", func() { errx.NewScope("") })
-	assert.PanicsWithValue(t, "errx: empty domain", func() { errx.Scope{}.Define(errx.Invalid, "bad", "bad") })
+	assert.PanicsWithValue(t, "errx: empty domain", func() { _ = errx.NewScope("") })
+	assert.PanicsWithValue(t, "errx: empty domain", func() { _ = errx.Scope{}.Define(errx.Invalid, "bad", "bad") })
 	assert.PanicsWithValue(t, "errx: invalid reason 9bad", func() {
-		errx.NewScope("example.api").Define(errx.Invalid, "9bad", "bad")
+		_ = errx.NewScope("example.api").Define(errx.Invalid, "9bad", "bad")
 	})
 	assert.PanicsWithValue(t, "errx: Message is valid only in Derive", func() {
-		errx.NewScope("example.api").Define(errx.Invalid, "bad", "bad", errx.Message("worse"))
+		_ = errx.NewScope("example.api").Define(errx.Invalid, "bad", "bad", errx.Message("worse"))
 	})
 }

@@ -91,22 +91,22 @@ func TestOptionPanics(t *testing.T) {
 		want  string
 		build func()
 	}{
-		{"empty text in New", emptyText, func() { errx.New(errx.Invalid, "bad", errx.Text("")) }},
-		{"empty text in Define", emptyText, func() { errx.Define(errx.Invalid, "example.api", "bad", "bad", errx.Text("")) }},
-		{"empty text in Derive", emptyText, func() { errx.New(errx.Invalid, "bad").Derive(errx.Text("")) }},
-		{"message in New", messageOnly, func() { errx.New(errx.Invalid, "bad", errx.Message("worse")) }},
-		{"message in Define", messageOnly, func() { errx.Define(errx.Invalid, "example.api", "bad", "bad", errx.Message("worse")) }},
-		{"fields in New", fieldsReason, func() { errx.New(errx.Invalid, "bad", errx.Fields("field")) }},
-		{"fields in a bare child", fieldsReason, func() { errx.New(errx.Invalid, "bad").Derive(errx.Fields("field")) }},
-		{"negative retry in New", negativeRetry, func() { errx.New(errx.Invalid, "bad", errx.Retry(-time.Nanosecond)) }},
-		{"negative retry in Derive", negativeRetry, func() { errx.New(errx.Invalid, "bad").Derive(errx.Retry(-time.Nanosecond)) }},
+		{"empty text in New", emptyText, func() { _ = errx.New(errx.Invalid, "bad", errx.Text("")) }},
+		{"empty text in Define", emptyText, func() { _ = errx.Define(errx.Invalid, "example.api", "bad", "bad", errx.Text("")) }},
+		{"empty text in Derive", emptyText, func() { _ = errx.New(errx.Invalid, "bad").Derive(errx.Text("")) }},
+		{"message in New", messageOnly, func() { _ = errx.New(errx.Invalid, "bad", errx.Message("worse")) }},
+		{"message in Define", messageOnly, func() { _ = errx.Define(errx.Invalid, "example.api", "bad", "bad", errx.Message("worse")) }},
+		{"fields in New", fieldsReason, func() { _ = errx.New(errx.Invalid, "bad", errx.Fields("field")) }},
+		{"fields in a bare child", fieldsReason, func() { _ = errx.New(errx.Invalid, "bad").Derive(errx.Fields("field")) }},
+		{"negative retry in New", negativeRetry, func() { _ = errx.New(errx.Invalid, "bad", errx.Retry(-time.Nanosecond)) }},
+		{"negative retry in Derive", negativeRetry, func() { _ = errx.New(errx.Invalid, "bad").Derive(errx.Retry(-time.Nanosecond)) }},
 	}
 	for _, tc := range cases {
 		assert.PanicsWithValue(t, tc.want, tc.build, tc.name)
 	}
-	assert.NotPanics(t, func() { errx.New(errx.Invalid, "bad", errx.Fields()) }, "no keys declare nothing")
-	assert.NotPanics(t, func() { errx.New(errx.Invalid, "bad", errx.Fields("Bad")) }, "an invalid key is not declared")
-	assert.NotPanics(t, func() { errx.New(errx.Invalid, "bad").Derive(errx.Message("")) }, "an empty message is allowed, as in Define")
+	assert.NotPanics(t, func() { _ = errx.New(errx.Invalid, "bad", errx.Fields()) }, "no keys declare nothing")
+	assert.NotPanics(t, func() { _ = errx.New(errx.Invalid, "bad", errx.Fields("Bad")) }, "an invalid key is not declared")
+	assert.NotPanics(t, func() { _ = errx.New(errx.Invalid, "bad").Derive(errx.Message("")) }, "an empty message is allowed, as in Define")
 }
 
 func TestDeriveKeepsIdentityAndChangesPublicValues(t *testing.T) {

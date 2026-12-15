@@ -111,7 +111,7 @@ func TestErrorMapper_OptIn(t *testing.T) {
 		}
 		running := start(t, opts...)
 		got := status.Convert(callUnary(t, dial(t, running.grpcAddress)))
-		assert.NoError(t, running.stop(t))
+		require.NoError(t, running.stop(t))
 		if mapped {
 			assert.Equal(t, codes.NotFound, got.Code())
 			assert.Equal(t, "record not found", got.Message())
