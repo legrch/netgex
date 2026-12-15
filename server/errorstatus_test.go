@@ -100,22 +100,32 @@ func TestErrorStatus_MultiKeyMetadataGivesTheSameBytesEveryTime(t *testing.T) {
 // A bare definition reaches a gRPC client as code and message, with a lone
 // RetryInfo when it declares one, and the bytes equal ErrorStatus.
 func TestErrorStatus_BareDefinitionOnTheWire(t *testing.T) {
-	plain := errx.New(errx.Forbidden, "access denied", errx.Text("private_marker_77"))
-	retried := errx.New(errx.Unavailable, "unavailable for now", errx.Retry(2*time.Second), errx.Text("private_marker_77"))
-	var current error
-	r := start(t, WithServices(calls{func() error { return current }}), WithErrorMapper(ErrorMapperConfig{}))
-	t.Cleanup(func() { assert.NoError(t, r.stop(t)) })
-	conn := dial(t, r.grpcAddress)
-
-	for _, def := range []*errx.Def{plain, retried} {
-		current = def.Cause(errors.New("private_marker_77"))
-		want := ErrorStatus(t.Context(), current)
-		for _, err := range []error{callUnary(t, conn), callStream(t, conn)} {
-			got := status.Convert(err)
-			assert.Equal(t, statusBytes(t, want), statusBytes(t, got))
-			assert.NotContains(t, got.Proto().String(), "private_marker_77")
-		}
+	const private = "private_marker_77"
+	cases := []struct {
+		name    string
+		def     *errx.Def
+		details int
+	}{
+		{"plain", errx.New(errx.Forbidden, "access denied", errx.Text(private)), 0},
+		{"retried", errx.New(errx.Unavailable, "unavailable for now", errx.Retry(2*time.Second), errx.Text(private)), 1},
 	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// The handler captures an occurrence made before the server starts and never changed.
+			occurrence := tc.def.Cause(errors.New(private))
+			r := start(t, WithServices(calls{func() error { return occurrence }}), WithErrorMapper(ErrorMapperConfig{}))
+			t.Cleanup(func() { assert.NoError(t, r.stop(t)) })
+			conn := dial(t, r.grpcAddress)
+
+			want := ErrorStatus(t.Context(), occurrence)
+			assert.Len(t, want.Details(), tc.details)
+			for _, err := range []error{callUnary(t, conn), callStream(t, conn)} {
+				got := status.Convert(err)
+				assert.Equal(t, statusBytes(t, want), statusBytes(t, got))
+				assert.NotContains(t, got.Proto().String(), private)
+			}
+		})
+	}
+	plain := errx.New(errx.Forbidden, "access denied")
 	assert.Equal(t, statusBytes(t, status.New(codes.PermissionDenied, "access denied")), statusBytes(t, ErrorStatus(t.Context(), plain)))
-	assert.Len(t, ErrorStatus(t.Context(), retried).Details(), 1)
 }
