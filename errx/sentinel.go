@@ -80,8 +80,11 @@ func New(kind Kind, message string, opts ...Option) *Def {
 // public message, Text the private text, Retry the retry delay, and Fields
 // adds keys to those d declares, up to eight in all. The new definition is its
 // own identity, and errors.Is also reports it, and its occurrences, as d and
-// as every definition d was derived from. errors.As finds the new definition,
-// not d, so match a family with errors.Is. Define it once, like d.
+// as every definition d was derived from: check membership of a family with
+// errors.Is. errors.As into *Def finds a wrapped definition itself, the
+// derived one rather than d. An occurrence made with Cause or With unwraps
+// to its cause, not to its definition, so find it with errors.As into
+// *Error. Define it once, like d.
 func (d *Def) Derive(opts ...Option) *Def {
 	child := &Def{kind: d.kind, domain: d.domain, reason: d.reason, message: d.message, options: d.options, parent: d}
 	child.options.fields = maps.Clone(d.options.fields)

@@ -311,8 +311,23 @@ var (
   reason, and may change the public message with `errx.Message` (valid only
   in `Derive`), the text and the retry delay, and add fields. `errors.Is`
   matches a derived definition, and its occurrences, to the parent and every
-  ancestor above it; a parent does not match its child. `errors.As` finds the
-  derived definition itself, so match a family with `errors.Is`.
+  ancestor above it; a parent does not match its child. Check membership of a
+  family with `errors.Is`.
+
+`errors.As` into `*errx.Def` finds a definition that is wrapped itself, such as
+`fmt.Errorf("load: %w", errBulk)`, and returns the derived definition, not its
+parent. An occurrence made with `Cause` or `With` unwraps to its cause, not to
+its definition, so find it with `errors.As` into `*errx.Error`:
+
+```go
+var failure *errx.Error // an occurrence: errBusy.Cause(err) or errBulk.With(...)
+if errors.As(err, &failure) {
+	slog.Info("classified failure", "kind", failure.Kind(), "reason", failure.Reason())
+}
+if errors.Is(err, errBusy) { // errBusy, errBulk and their occurrences
+	return retryLater()
+}
+```
 
 `server.ErrorStatus(ctx, err)` returns the status the mapper produces for an
 error from a method that is not neutral, without a server and without calling

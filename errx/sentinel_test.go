@@ -181,6 +181,30 @@ func TestDerivedIdentityAcrossDepths(t *testing.T) {
 	assert.Same(t, child, def)
 }
 
+// errors.As into *Def finds a wrapped definition, but an occurrence unwraps
+// to its cause: As into *Def then finds the cause's definition, or nothing,
+// while As into *Error finds the occurrence.
+func TestErrorsAsFindsDefinitionsAndOccurrencesSeparately(t *testing.T) {
+	parent := errx.Define(errx.Unavailable, "example.api", "busy", "busy")
+	child := parent.Derive(errx.Message("bulk queue busy"))
+	other := errx.Define(errx.Internal, "example.api", "storage", "storage failed")
+
+	var def *errx.Def
+	require.ErrorAs(t, fmt.Errorf("load: %w", child), &def)
+	assert.Same(t, child, def)
+
+	occurrence := child.Cause(other)
+	require.ErrorAs(t, fmt.Errorf("load: %w", occurrence), &def)
+	assert.Same(t, other, def, "As into *Def reaches the cause, not the occurrence's definition")
+	require.NotErrorAs(t, child.Cause(errors.New("x")), &def)
+
+	var found *errx.Error
+	require.ErrorAs(t, fmt.Errorf("load: %w", occurrence), &found)
+	assert.Same(t, occurrence, found)
+	assert.Equal(t, "bulk queue busy", found.Message())
+	require.ErrorIs(t, found, parent)
+}
+
 type wrapper struct{ err error }
 
 func (wrapper) Error() string   { return "wrapper" }
