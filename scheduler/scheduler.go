@@ -1,5 +1,5 @@
-// Package scheduler runs periodic singleton jobs using gocron.
-// A Scheduler can be passed directly to server.WithProcesses.
+// Package scheduler runs periodic singleton jobs using gocron, and polling
+// loops with Poll. A Scheduler can be passed directly to server.WithProcesses.
 package scheduler
 
 import (
