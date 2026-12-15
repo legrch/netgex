@@ -30,7 +30,8 @@ type pollRun struct {
 }
 
 func startPoll(ctx context.Context, interval time.Duration, result func(step int) stepResult) *pollRun {
-	run := &pollRun{steps: make(chan int, 100), done: make(chan error, 1)}
+	const maxSteps = 100
+	run := &pollRun{steps: make(chan int, maxSteps), done: make(chan error, 1)}
 	count := 0
 	go func() {
 		run.done <- Poll(ctx, interval, func(context.Context) (bool, error) {
@@ -123,9 +124,10 @@ func TestPollWaitsTheIntervalAfterAnIdleOrFailedStep(t *testing.T) {
 func TestPollRunsAgainAfterTheIntervalAndReportsEveryFailure(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	const last = 4
 	failure := errors.New("step failed")
 	run := startPoll(ctx, time.Millisecond, func(step int) stepResult {
-		if step == 4 {
+		if step == last {
 			cancel()
 		}
 		if step%2 == 0 {
@@ -134,8 +136,8 @@ func TestPollRunsAgainAfterTheIntervalAndReportsEveryFailure(t *testing.T) {
 		return stepResult{}
 	})
 	require.NoError(t, receive(t, run.done))
-	assert.Len(t, run.steps, 4)
-	// Step 4 fails after the cancellation, so only step 2 is reported.
+	assert.Len(t, run.steps, last)
+	// The last step fails after the cancellation, so only step 2 is reported.
 	assert.Equal(t, []error{failure}, run.errors())
 }
 
