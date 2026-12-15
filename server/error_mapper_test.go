@@ -99,6 +99,28 @@ func TestErrorMapper_OptIn(t *testing.T) {
 	assert.Equal(t, codes.Unknown, st.Code())
 	assert.Equal(t, def.Message(), st.Message())
 	assert.Empty(t, st.Details())
+
+	// Without the mapper gRPC sends Error(), so the text set with errx.Text
+	// reaches the client; only the mapper sends the public message instead.
+	const text = "private_text_marker_53"
+	withText := errx.Define(errx.NotFound, "example.api", "missing", "record not found", errx.Text(text))
+	for _, mapped := range []bool{false, true} {
+		opts := []Option{WithServices(calls{func() error { return withText }})}
+		if mapped {
+			opts = append(opts, WithErrorMapper(ErrorMapperConfig{}))
+		}
+		running := start(t, opts...)
+		got := status.Convert(callUnary(t, dial(t, running.grpcAddress)))
+		assert.NoError(t, running.stop(t))
+		if mapped {
+			assert.Equal(t, codes.NotFound, got.Code())
+			assert.Equal(t, "record not found", got.Message())
+			assert.NotContains(t, got.Proto().String(), text)
+		} else {
+			assert.Equal(t, codes.Unknown, got.Code())
+			assert.Equal(t, text, got.Message())
+		}
+	}
 }
 
 func TestErrorMapper_DeadlinePrecedence(t *testing.T) {

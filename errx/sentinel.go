@@ -134,8 +134,10 @@ func Retry(d time.Duration) Option {
 }
 
 // Text sets the text Error returns, for logs and wrapping, apart from the
-// public message the error mapper sends. Without it Error returns the public
-// message. It panics if text is empty.
+// public message. Without it Error returns the public message. The text stays
+// private only where a boundary sends Message instead of Error: the error
+// mapper installed by server.WithErrorMapper does, but without it gRPC sends
+// Error, and so the text, to the client. It panics if text is empty.
 func Text(text string) Option {
 	return func(opts *definitionOptions) {
 		if text == "" {

@@ -302,9 +302,11 @@ var (
   sends its code and public message and no `ErrorInfo`, plus a `RetryInfo` if
   it declares `errx.Retry`. It takes no `errx.Fields`, because metadata
   travels only in `ErrorInfo`.
-- `errx.Text` sets what `Error()` returns, for logs and wrapping. The client
-  still receives the public message. Without it `Error()` is the public
-  message.
+- `errx.Text` sets what `Error()` returns, for logs and wrapping. Without it
+  `Error()` is the public message. The text stays private only where a
+  boundary sends `Message()` instead of `Error()`: the error mapper does, but
+  a server without `WithErrorMapper` lets gRPC send `Error()`, and so the
+  text, to the client as an `Unknown` status.
 - `Def.Derive` declares a definition that keeps the parent's kind, domain and
   reason, and may change the public message with `errx.Message` (valid only
   in `Derive`), the text and the retry delay, and add fields. `errors.Is`
