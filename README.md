@@ -312,10 +312,12 @@ var (
   ancestor above it; a parent does not match its child. `errors.As` finds the
   derived definition itself, so match a family with `errors.Is`.
 
-`server.ErrorStatus(ctx, err)` returns the status the mapper sends for an
+`server.ErrorStatus(ctx, err)` returns the status the mapper produces for an
 error from a method that is not neutral, without a server and without calling
-`Log`. The mapper calls the same function, so a unit test can pin the wire
-bytes of an error.
+`Log`. The mapper calls the same function, so a unit test can pin the bytes the
+mapper produces for an error. The client receives that status, with one
+exception: an outermost `GRPCStatus()` with the code OK passes the mapper
+unchanged, but the call returned an error, so the server answers it `Unknown`.
 
 Mapping follows this order:
 

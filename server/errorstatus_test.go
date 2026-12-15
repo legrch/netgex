@@ -97,6 +97,39 @@ func TestErrorStatus_MultiKeyMetadataGivesTheSameBytesEveryTime(t *testing.T) {
 	}
 }
 
+// okStatusError is a failed call that claims success through GRPCStatus.
+type okStatusError struct{}
+
+func (okStatusError) Error() string              { return "private_ok_marker" }
+func (okStatusError) GRPCStatus() *status.Status { return status.New(codes.OK, "all fine") }
+
+// ErrorStatus is what the mapper produces. A status with the code OK on a
+// failed call is the one case where the client receives something else: the
+// server's recovery answers the call Unknown.
+func TestErrorStatus_OKStatusOnAFailedCallReachesTheClientAsUnknown(t *testing.T) {
+	var failure error = okStatusError{}
+	mapped := ErrorStatus(t.Context(), failure)
+	assert.Equal(t, codes.OK, mapped.Code())
+	assert.Equal(t, "all fine", mapped.Message())
+
+	for _, recovery := range []bool{true, false} {
+		t.Run(fmt.Sprintf("recovery %t", recovery), func(t *testing.T) {
+			r := start(t, WithServices(calls{func() error { return failure }}), WithErrorMapper(ErrorMapperConfig{}),
+				WithRecovery(recovery))
+			t.Cleanup(func() { assert.NoError(t, r.stop(t)) })
+			conn := dial(t, r.grpcAddress)
+			for _, err := range []error{callUnary(t, conn), callStream(t, conn)} {
+				got := status.Convert(err)
+				assert.Equal(t, codes.Unknown, got.Code())
+				if recovery {
+					assert.Equal(t, "rpc error: code = OK desc = all fine", got.Message())
+				}
+				assert.Empty(t, got.Details())
+			}
+		})
+	}
+}
+
 // A bare definition reaches a gRPC client as code and message, with a lone
 // RetryInfo when it declares one, and the bytes equal ErrorStatus.
 func TestErrorStatus_BareDefinitionOnTheWire(t *testing.T) {

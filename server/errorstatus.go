@@ -9,11 +9,17 @@ import (
 )
 
 // ErrorStatus returns the status the error mapper installed by
-// WithErrorMapper sends for err from a method that is not listed in
+// WithErrorMapper produces for err from a method that is not listed in
 // NeutralMethods. It is the function the mapper calls, so a test can pin the
-// exact wire status without a server. It never calls Log and changes nothing;
+// mapper's output without a server. It never calls Log and changes nothing;
 // it reads ctx only through ctx.Err(). It returns nil for a nil error, as
 // status.FromError does.
+//
+// The client receives this status with one exception: when the outermost
+// error's GRPCStatus() has the code OK, rule 1 returns that OK status, but a
+// call that returned an error has failed, so the server answers it Unknown.
+// With the built-in recovery the message is the mapped error's text,
+// "rpc error: code = OK desc = <message>".
 //
 // The rules, in order:
 //  1. A non-nil status from the outermost error's GRPCStatus() is returned as
