@@ -16,9 +16,10 @@ type Error struct {
 	dropped []string
 }
 
-// Error returns only the public message. Unwrap exposes the cause for logging
-// and error inspection.
-func (e *Error) Error() string { return e.Message() }
+// Error returns the definition's text: the one set with Text, otherwise the
+// public message. It never includes the cause; Unwrap exposes the cause for
+// logging and error inspection.
+func (e *Error) Error() string { return e.def.Error() }
 
 // Kind returns the definition's classification.
 func (e *Error) Kind() Kind { return e.def.Kind() }
@@ -44,8 +45,9 @@ func (e *Error) Dropped() []string { return slices.Clone(e.dropped) }
 // Unwrap returns the private cause for error inspection.
 func (e *Error) Unwrap() error { return e.cause }
 
-// Is matches the occurrence's definition by identity.
-func (e *Error) Is(target error) bool { return target == e.def }
+// Is matches the occurrence's definition by identity, and every definition it
+// was derived from.
+func (e *Error) Is(target error) bool { return target == e.def || e.def.Is(target) }
 
 // With sets a declared key on a new occurrence. It records the key when it is
 // undeclared or its value exceeds 256 bytes.

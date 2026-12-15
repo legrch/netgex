@@ -1,9 +1,11 @@
 package errx_test
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -36,4 +38,144 @@ func TestDefinitionIdentity(t *testing.T) {
 	require.ErrorIs(t, def.Cause(nil), def)
 	require.ErrorIs(t, fmt.Errorf("lookup: %w", def.Cause(nil)), def)
 	require.NotErrorIs(t, def.Cause(nil), other)
+}
+
+func TestNewHasNoDomainOrReason(t *testing.T) {
+	def := errx.New(errx.Forbidden, "access denied", errx.Retry(time.Second))
+	assert.Equal(t, errx.Forbidden, def.Kind())
+	assert.Empty(t, def.Domain())
+	assert.Empty(t, def.Reason())
+	assert.Equal(t, "access denied", def.Message())
+	require.EqualError(t, def, "access denied")
+	delay, ok := def.RetryDelay()
+	assert.True(t, ok)
+	assert.Equal(t, time.Second, delay)
+
+	cause := errors.New("private cause")
+	occurrence := def.Cause(cause).With("record_id", "1")
+	require.ErrorIs(t, occurrence, def)
+	require.ErrorIs(t, occurrence, cause)
+	assert.Empty(t, occurrence.Metadata())
+	assert.Equal(t, []string{"record_id"}, occurrence.Dropped())
+	require.NotErrorIs(t, def, errx.New(errx.Forbidden, "access denied"))
+}
+
+func TestTextIsPrivateAndMessageIsPublic(t *testing.T) {
+	plain := errx.Define(errx.NotFound, "example.api", "missing", "record not found")
+	assert.Equal(t, plain.Message(), plain.Error())
+	assert.Equal(t, plain.Message(), plain.Cause(errors.New("private")).Error())
+
+	for _, def := range []*errx.Def{
+		errx.Define(errx.NotFound, "example.api", "missing", "record not found", errx.Text("device row missing")),
+		errx.New(errx.NotFound, "record not found", errx.Text("device row missing")),
+	} {
+		assert.Equal(t, "record not found", def.Message())
+		require.EqualError(t, def, "device row missing")
+		occurrence := def.Cause(errors.New("private cause"))
+		assert.Equal(t, "record not found", occurrence.Message())
+		require.EqualError(t, occurrence, "device row missing")
+		require.EqualError(t, fmt.Errorf("lookup: %w", occurrence), "lookup: device row missing")
+	}
+}
+
+func TestOptionPanics(t *testing.T) {
+	const (
+		emptyText     = "errx: empty text"
+		messageOnly   = "errx: Message is valid only in Derive"
+		fieldsReason  = "errx: fields need a reason"
+		negativeRetry = "errx: negative retry delay"
+	)
+	cases := []struct {
+		name  string
+		want  string
+		build func()
+	}{
+		{"empty text in New", emptyText, func() { errx.New(errx.Invalid, "bad", errx.Text("")) }},
+		{"empty text in Define", emptyText, func() { errx.Define(errx.Invalid, "example.api", "bad", "bad", errx.Text("")) }},
+		{"empty text in Derive", emptyText, func() { errx.New(errx.Invalid, "bad").Derive(errx.Text("")) }},
+		{"message in New", messageOnly, func() { errx.New(errx.Invalid, "bad", errx.Message("worse")) }},
+		{"message in Define", messageOnly, func() { errx.Define(errx.Invalid, "example.api", "bad", "bad", errx.Message("worse")) }},
+		{"fields in New", fieldsReason, func() { errx.New(errx.Invalid, "bad", errx.Fields("field")) }},
+		{"fields in a bare child", fieldsReason, func() { errx.New(errx.Invalid, "bad").Derive(errx.Fields("field")) }},
+		{"negative retry in New", negativeRetry, func() { errx.New(errx.Invalid, "bad", errx.Retry(-time.Nanosecond)) }},
+		{"negative retry in Derive", negativeRetry, func() { errx.New(errx.Invalid, "bad").Derive(errx.Retry(-time.Nanosecond)) }},
+	}
+	for _, tc := range cases {
+		assert.PanicsWithValue(t, tc.want, tc.build, tc.name)
+	}
+	assert.NotPanics(t, func() { errx.New(errx.Invalid, "bad", errx.Fields()) }, "no keys declare nothing")
+	assert.NotPanics(t, func() { errx.New(errx.Invalid, "bad", errx.Fields("Bad")) }, "an invalid key is not declared")
+	assert.NotPanics(t, func() { errx.New(errx.Invalid, "bad").Derive(errx.Message("")) }, "an empty message is allowed, as in Define")
+}
+
+func TestDeriveKeepsIdentityAndChangesPublicValues(t *testing.T) {
+	parent := errx.Define(errx.Exhausted, "example.api", "rate_limited", "slow down",
+		errx.Fields("scope"), errx.Retry(time.Second), errx.Text("rate limited"))
+	same := parent.Derive()
+	assert.Equal(t, "slow down", same.Message())
+	require.EqualError(t, same, "rate limited")
+	child := parent.Derive(errx.Message("slow down, account"), errx.Text("rate limited: account"),
+		errx.Fields("account"), errx.Retry(2*time.Second))
+
+	assert.Equal(t, errx.Exhausted, child.Kind())
+	assert.Equal(t, "example.api", child.Domain())
+	assert.Equal(t, "rate_limited", child.Reason())
+	assert.Equal(t, "slow down, account", child.Message())
+	require.EqualError(t, child, "rate limited: account")
+	delay, ok := child.RetryDelay()
+	assert.True(t, ok)
+	assert.Equal(t, 2*time.Second, delay)
+	assert.Equal(t, map[string]string{"scope": "s", "account": "a"}, child.With("scope", "s").With("account", "a").Metadata())
+
+	assert.Equal(t, "slow down", parent.Message(), "the parent is unchanged")
+	require.EqualError(t, parent, "rate limited")
+	delay, _ = parent.RetryDelay()
+	assert.Equal(t, time.Second, delay)
+	assert.Equal(t, []string{"account"}, parent.With("account", "a").Dropped())
+}
+
+func TestDeriveTextDefaultsToTheParentText(t *testing.T) {
+	withText := errx.New(errx.Invalid, "bad input", errx.Text("parser: bad input"))
+	require.EqualError(t, withText.Derive(errx.Message("bad field")), "parser: bad input")
+	withoutText := errx.New(errx.Invalid, "bad input")
+	require.EqualError(t, withoutText.Derive(errx.Message("bad field")), "bad field")
+}
+
+func TestDeriveFieldsStayWithinTheLimit(t *testing.T) {
+	parent := errx.Define(errx.Invalid, "example.api", "invalid", "invalid input",
+		errx.Fields("aa", "bb", "cc", "dd", "ee", "ff", "gg"))
+	child := parent.Derive(errx.Fields("hh", "ii"))
+	occurrence := child.With("hh", "h").With("ii", "i")
+	assert.Equal(t, map[string]string{"hh": "h"}, occurrence.Metadata())
+	assert.Equal(t, []string{"ii"}, occurrence.Dropped())
+}
+
+func TestDerivedIdentityAcrossDepths(t *testing.T) {
+	root := errx.Define(errx.Exhausted, "example.api", "rate_limited", "slow down")
+	child := root.Derive(errx.Text("rate limited: account"))
+	grandchild := child.Derive(errx.Text("rate limited: account: email"))
+	sibling := root.Derive(errx.Text("rate limited: address"))
+	stranger := errx.Define(errx.Exhausted, "example.api", "rate_limited", "slow down")
+
+	for _, err := range []error{grandchild, grandchild.Cause(nil), fmt.Errorf("w: %w", grandchild.Cause(errors.New("x")))} {
+		require.ErrorIs(t, err, grandchild)
+		require.ErrorIs(t, err, child)
+		require.ErrorIs(t, err, root)
+		require.NotErrorIs(t, err, sibling)
+		require.NotErrorIs(t, err, stranger)
+	}
+	require.ErrorIs(t, sibling.Cause(nil), root)
+	require.NotErrorIs(t, sibling, child, "sibling to sibling")
+	require.NotErrorIs(t, child, sibling, "sibling to sibling")
+	require.NotErrorIs(t, root, child, "parent to child")
+	require.NotErrorIs(t, root.Cause(nil), child, "parent occurrence to child")
+	require.NotErrorIs(t, child, grandchild, "parent to grandchild")
+	require.NotErrorIs(t, stranger, root)
+	assert.False(t, root.Is(root), "Is reports ancestors; errors.Is handles equality")
+	assert.True(t, grandchild.Is(root))
+	assert.False(t, grandchild.Is(errors.New("slow down")))
+
+	var def *errx.Def
+	require.ErrorAs(t, fmt.Errorf("w: %w", child), &def)
+	assert.Same(t, child, def)
 }

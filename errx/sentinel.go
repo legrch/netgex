@@ -1,6 +1,7 @@
 package errx
 
 import (
+	"maps"
 	"regexp"
 	"time"
 )
@@ -23,20 +24,27 @@ type Def struct {
 	reason  string
 	message string
 	options definitionOptions
+	parent  *Def
 }
 
 type definitionOptions struct {
 	fields   map[string]struct{}
 	delay    time.Duration
 	hasRetry bool
+	text     string
+
+	// deriving and message exist only while Derive applies its options.
+	deriving   bool
+	message    string
+	hasMessage bool
 }
 
 // Option configures an error definition.
 type Option func(*definitionOptions)
 
 // Define declares an error with a public message. It panics if the domain is
-// empty, the reason fails to match ^[A-Za-z][A-Za-z0-9_]{0,62}$, or a retry
-// delay is negative.
+// empty, the reason fails to match ^[A-Za-z][A-Za-z0-9_]{0,62}$, or an option
+// is invalid.
 func Define(kind Kind, domain, reason, message string, opts ...Option) *Def {
 	if domain == "" {
 		panic("errx: empty domain")
@@ -50,6 +58,49 @@ func Define(kind Kind, domain, reason, message string, opts ...Option) *Def {
 		opt(&def.options)
 	}
 	return def
+}
+
+// New declares an error with a kind and a public message but no domain or
+// reason. The error mapper sends its code and message, and a RetryInfo when
+// Retry is declared, but no ErrorInfo. Domain and Reason return "". Fields
+// with a valid key panics on such a definition: public metadata travels only
+// in ErrorInfo. It is matched by identity with errors.Is and takes
+// occurrences with Cause and With like a definition made by Define.
+func New(kind Kind, message string, opts ...Option) *Def {
+	def := &Def{kind: kind, message: message}
+	for _, opt := range opts {
+		opt(&def.options)
+	}
+	def.checkFields()
+	return def
+}
+
+// Derive declares a new definition that keeps the kind, domain and reason of
+// d and applies opts on top of a copy of d's options: Message replaces the
+// public message, Text the private text, Retry the retry delay, and Fields
+// adds keys to those d declares, up to eight in all. The new definition is its
+// own identity, and errors.Is also reports it, and its occurrences, as d and
+// as every definition d was derived from. errors.As finds the new definition,
+// not d, so match a family with errors.Is. Define it once, like d.
+func (d *Def) Derive(opts ...Option) *Def {
+	child := &Def{kind: d.kind, domain: d.domain, reason: d.reason, message: d.message, options: d.options, parent: d}
+	child.options.fields = maps.Clone(d.options.fields)
+	child.options.deriving = true
+	for _, opt := range opts {
+		opt(&child.options)
+	}
+	if child.options.hasMessage {
+		child.message = child.options.message
+	}
+	child.options.deriving, child.options.message, child.options.hasMessage = false, "", false
+	child.checkFields()
+	return child
+}
+
+func (d *Def) checkFields() {
+	if d.reason == "" && len(d.options.fields) > 0 {
+		panic("errx: fields need a reason")
+	}
 }
 
 // Fields declares public metadata keys. The first eight distinct keys that
@@ -82,16 +133,59 @@ func Retry(d time.Duration) Option {
 	}
 }
 
-// Error returns the public message.
-func (d *Def) Error() string { return d.message }
+// Text sets the text Error returns, for logs and wrapping, apart from the
+// public message the error mapper sends. Without it Error returns the public
+// message. It panics if text is empty.
+func Text(text string) Option {
+	return func(opts *definitionOptions) {
+		if text == "" {
+			panic("errx: empty text")
+		}
+		opts.text = text
+	}
+}
+
+// Message replaces the public message of a derived definition. It is valid
+// only in Derive and panics in Define, New and Scope.Define, where the
+// message is an argument.
+func Message(message string) Option {
+	return func(opts *definitionOptions) {
+		if !opts.deriving {
+			panic("errx: Message is valid only in Derive")
+		}
+		opts.message = message
+		opts.hasMessage = true
+	}
+}
+
+// Error returns the definition's text: the one set with Text, otherwise the
+// public message.
+func (d *Def) Error() string {
+	if d.options.text != "" {
+		return d.options.text
+	}
+	return d.message
+}
+
+// Is reports whether target is a definition this one was derived from, at any
+// depth. A definition made by Define or New matches only itself, through the
+// equality check of errors.Is.
+func (d *Def) Is(target error) bool {
+	for ancestor := d.parent; ancestor != nil; ancestor = ancestor.parent {
+		if target == ancestor {
+			return true
+		}
+	}
+	return false
+}
 
 // Kind returns the classification.
 func (d *Def) Kind() Kind { return d.kind }
 
-// Domain returns the domain.
+// Domain returns the domain, or "" for a definition made by New.
 func (d *Def) Domain() string { return d.domain }
 
-// Reason returns the reason.
+// Reason returns the reason, or "" for a definition made by New.
 func (d *Def) Reason() string { return d.reason }
 
 // Message returns the public message.
