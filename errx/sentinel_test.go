@@ -1,6 +1,7 @@
 package errx_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -178,4 +179,24 @@ func TestDerivedIdentityAcrossDepths(t *testing.T) {
 	var def *errx.Def
 	require.ErrorAs(t, fmt.Errorf("w: %w", child), &def)
 	assert.Same(t, child, def)
+}
+
+type wrapper struct{ err error }
+
+func (wrapper) Error() string   { return "wrapper" }
+func (w wrapper) Unwrap() error { return w.err }
+
+// errors.Is on a typed-nil definition or a zero occurrence returned false in
+// 1.5.0 and must not panic now that Def has an Is method.
+func TestNilDefinitionAndZeroOccurrenceMatchNothing(t *testing.T) {
+	var nilDef *errx.Def
+	zero := &errx.Error{}
+	unrelated := errx.Define(errx.Invalid, "example.api", "invalid", "invalid input")
+	for _, err := range []error{nilDef, zero, wrapper{err: nilDef}, wrapper{err: zero}} {
+		assert.NotPanics(t, func() {
+			assert.NotErrorIs(t, err, context.Canceled)
+			assert.NotErrorIs(t, err, unrelated)
+		})
+	}
+	assert.False(t, nilDef.Is(context.Canceled))
 }

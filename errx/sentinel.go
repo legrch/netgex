@@ -169,8 +169,11 @@ func (d *Def) Error() string {
 
 // Is reports whether target is a definition this one was derived from, at any
 // depth. A definition made by Define or New matches only itself, through the
-// equality check of errors.Is.
+// equality check of errors.Is. A nil definition matches nothing.
 func (d *Def) Is(target error) bool {
+	if d == nil {
+		return false
+	}
 	for ancestor := d.parent; ancestor != nil; ancestor = ancestor.parent {
 		if target == ancestor {
 			return true
