@@ -1,0 +1,98 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/legrch/netgex/errx"
+)
+
+type contextStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s contextStream) Context() context.Context { return s.ctx }
+
+func statusBytes(t *testing.T, st *status.Status) []byte {
+	t.Helper()
+	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(st.Proto())
+	require.NoError(t, err)
+	return data
+}
+
+// ErrorStatus and the mapper WithErrorMapper installs give the same bytes, for
+// unary and streaming calls, in every branch of the documented order.
+func TestErrorStatus_IsWhatTheInstalledMapperSends(t *testing.T) {
+	live := t.Context()
+	canceled, cancel := context.WithCancel(live)
+	cancel()
+	expired, stop := context.WithDeadline(live, time.Now().Add(-time.Second))
+	defer stop()
+
+	classified := errx.Define(errx.Exhausted, "example.api", "busy", "try again", errx.Fields("queue"), errx.Retry(time.Second))
+	derived := classified.Derive(errx.Message("try again later"), errx.Text("queue busy: low"))
+	bare := errx.New(errx.Forbidden, "access denied", errx.Text("device revoked"))
+	retried := errx.New(errx.Unavailable, "unavailable for now", errx.Retry(2*time.Second))
+	private := errors.New("private")
+	errs := []error{
+		status.Error(codes.Aborted, "deliberate"),
+		fmt.Errorf("w: %w", status.Error(codes.Aborted, "deliberate")),
+		errors.Join(private, classified),
+		fmt.Errorf("w: %w", classified.Cause(private).With("queue", "low").With("secret", "x")),
+		derived.With("queue", "high"),
+		bare.Cause(private),
+		retried,
+		fmt.Errorf("db: %w", context.DeadlineExceeded),
+		context.Canceled,
+		private,
+	}
+
+	srv := NewServer(WithErrorMapper(ErrorMapperConfig{}))
+	require.NotNil(t, srv.errorMapper)
+	for _, ctx := range []context.Context{live, canceled, expired} {
+		for _, err := range errs {
+			want := statusBytes(t, ErrorStatus(ctx, err))
+			_, unary := srv.errorMapper.Unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: unaryMethod},
+				func(context.Context, any) (any, error) { return nil, err })
+			assert.Equal(t, want, statusBytes(t, status.Convert(unary)), "unary %v", err)
+			stream := srv.errorMapper.Stream(nil, contextStream{ctx: ctx}, &grpc.StreamServerInfo{FullMethod: streamMethod},
+				func(any, grpc.ServerStream) error { return err })
+			assert.Equal(t, want, statusBytes(t, status.Convert(stream)), "stream %v", err)
+		}
+	}
+	assert.Nil(t, ErrorStatus(live, nil))
+}
+
+// A bare definition reaches a gRPC client as code and message, with a lone
+// RetryInfo when it declares one, and the bytes equal ErrorStatus.
+func TestErrorStatus_BareDefinitionOnTheWire(t *testing.T) {
+	plain := errx.New(errx.Forbidden, "access denied", errx.Text("private_marker_77"))
+	retried := errx.New(errx.Unavailable, "unavailable for now", errx.Retry(2*time.Second), errx.Text("private_marker_77"))
+	var current error
+	r := start(t, WithServices(calls{func() error { return current }}), WithErrorMapper(ErrorMapperConfig{}))
+	t.Cleanup(func() { assert.NoError(t, r.stop(t)) })
+	conn := dial(t, r.grpcAddress)
+
+	for _, def := range []*errx.Def{plain, retried} {
+		current = def.Cause(errors.New("private_marker_77"))
+		want := ErrorStatus(t.Context(), current)
+		for _, err := range []error{callUnary(t, conn), callStream(t, conn)} {
+			got := status.Convert(err)
+			assert.Equal(t, statusBytes(t, want), statusBytes(t, got))
+			assert.NotContains(t, got.Proto().String(), "private_marker_77")
+		}
+	}
+	assert.Equal(t, statusBytes(t, status.New(codes.PermissionDenied, "access denied")), statusBytes(t, ErrorStatus(t.Context(), plain)))
+	assert.Len(t, ErrorStatus(t.Context(), retried).Details(), 1)
+}

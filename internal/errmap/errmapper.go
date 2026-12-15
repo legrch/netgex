@@ -94,17 +94,49 @@ func (m *Mapper) mapError(ctx context.Context, method string, err error) error {
 	if err == nil {
 		return nil
 	}
-	if direct, ok := err.(statusError); ok {
-		if resolved := direct.GRPCStatus(); resolved != nil {
-			return &statusWrapper{status: resolved, original: err}
+	var mapped *status.Status
+	var dropped []string
+	if _, neutral := m.neutral[method]; neutral {
+		if direct := outermostStatus(err); direct != nil {
+			return &statusWrapper{status: direct, original: err}
+		}
+		mapped = neutralStatus()
+	} else {
+		var direct bool
+		mapped, dropped, direct = Status(ctx, err)
+		if direct {
+			return &statusWrapper{status: mapped, original: err}
 		}
 	}
 
-	dropped, mapped := m.classify(ctx, method, err)
 	if m.log != nil {
 		m.logSafely(ctx, method, err, dropped)
 	}
 	return &statusWrapper{status: mapped, original: err}
+}
+
+// Status maps err as the mapper does for a method that is not neutral. It
+// logs nothing and reads ctx only through ctx.Err(). dropped holds the keys
+// a classified occurrence discarded, and direct reports that the status is
+// the one the outermost error's GRPCStatus returned. A nil error maps to nil.
+func Status(ctx context.Context, err error) (st *status.Status, dropped []string, direct bool) {
+	if err == nil {
+		return nil, nil, false
+	}
+	if resolved := outermostStatus(err); resolved != nil {
+		return resolved, nil, true
+	}
+	dropped, st = classify(ctx, err)
+	return st, dropped, false
+}
+
+// outermostStatus reads the outermost error's GRPCStatus once; it does not
+// look through wrappers.
+func outermostStatus(err error) *status.Status {
+	if direct, ok := err.(statusError); ok {
+		return direct.GRPCStatus()
+	}
+	return nil
 }
 
 func (m *Mapper) logSafely(ctx context.Context, method string, err error, dropped []string) {
@@ -122,10 +154,7 @@ func (m *Mapper) logSafely(ctx context.Context, method string, err error, droppe
 	completed = true
 }
 
-func (m *Mapper) classify(ctx context.Context, method string, err error) (dropped []string, mapped *status.Status) {
-	if _, neutral := m.neutral[method]; neutral {
-		return nil, neutralStatus()
-	}
+func classify(ctx context.Context, err error) (dropped []string, mapped *status.Status) {
 	for node := err; node != nil; node = errors.Unwrap(node) {
 		if _, multi := node.(multiCause); multi {
 			return nil, neutralStatus()
@@ -193,14 +222,17 @@ func mapClassified(err classifiedError) *status.Status {
 		meta[key] = strings.ToValidUTF8(value, "?")
 	}
 	st := status.New(grpcCodeForKind(err.Kind()), strings.ToValidUTF8(err.Message(), "�"))
-	info := &errdetails.ErrorInfo{
-		Reason: err.Reason(), Domain: strings.ToValidUTF8(err.Domain(), "�"), Metadata: meta,
+	// A definition made by errx.New has no reason and sends no ErrorInfo.
+	if err.Reason() != "" {
+		info := &errdetails.ErrorInfo{
+			Reason: err.Reason(), Domain: strings.ToValidUTF8(err.Domain(), "�"), Metadata: meta,
+		}
+		withInfo, detailErr := st.WithDetails(info)
+		if detailErr != nil {
+			return st
+		}
+		st = withInfo
 	}
-	withInfo, detailErr := st.WithDetails(info)
-	if detailErr != nil {
-		return st
-	}
-	st = withInfo
 	if delay, ok := err.RetryDelay(); ok {
 		withRetry, retryErr := st.WithDetails(&errdetails.RetryInfo{RetryDelay: durationpb.New(delay)})
 		if retryErr == nil {
