@@ -207,6 +207,14 @@ func (s *Server) PreRun(_ context.Context) error {
 // registration fails: Run returns the error.
 func (s *Server) Registered() <-chan struct{} { return s.registered }
 
+// outgoingTrailer passes the trailers of a call on under the default name, except
+// the details of an error. gRPC puts them in a binary trailer, which the gateway
+// writes as it is, and those bytes break the response of a client that asked for
+// trailers. The body of the response carries the details already.
+func outgoingTrailer(key string) (string, bool) {
+	return runtime.MetadataTrailerPrefix + key, !strings.EqualFold(key, "grpc-status-details-bin")
+}
+
 // prepare creates the handler of the server and registers the services on it.
 func (s *Server) prepare(ctx context.Context) error {
 	s.logger.Info("registering the gateway handlers", "grpc_address", s.grpcAddress)
@@ -223,8 +231,8 @@ func (s *Server) prepare(ctx context.Context) error {
 		},
 	})
 
-	// Add JSON options to mux options
-	muxOptions := append([]runtime.ServeMuxOption{jsonOpts}, s.muxOptions...)
+	// The application's options come last, so that they win
+	muxOptions := append([]runtime.ServeMuxOption{jsonOpts, runtime.WithOutgoingTrailerMatcher(outgoingTrailer)}, s.muxOptions...)
 
 	// Create gRPC-Gateway mux
 	gwmux := runtime.NewServeMux(muxOptions...)
