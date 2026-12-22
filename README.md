@@ -433,7 +433,8 @@ os.Exit(commands.Run(ctx, os.Args[1:], os.Stdout, os.Stderr))
   them: without `recovery` a panic ends the process. They keep no log and no
   metric of their own. The functions you pass get the original error, whose text
   is private.
-- `cli` exits with 0 for success, 1 for a failure and 2 for a wrong command line.
+- `cli` exits with 0 for success, 1 for a failure and 64 for a wrong command line,
+  when nothing ran. It does not use 2, the exit code of a Go program that panics.
 
 `transports/mcp` offers methods to assistants through the
 [official MCP SDK](https://github.com/modelcontextprotocol/go-sdk). You create
@@ -443,14 +444,20 @@ the SDK's server and choose its connection, stdio or HTTP:
 err := mcp.Add(server, methods, map[string]mcp.Tool{
 	"get_plan": {
 		Description: "Shows the plan of the signed-in account.",
-		Output:      []string{"plan", "renews_at"}, // nothing else leaves the process
+		Output:      []string{"plan", "seats"}, // nothing else leaves the process
 		Session: func(ctx context.Context, req *sdk.CallToolRequest) context.Context {
-			return withAccount(ctx, req.Extra.TokenInfo.UserID) // verified by the SDK
+			if req.Extra == nil || req.Extra.TokenInfo == nil {
+				return ctx // no account, so the access interceptor refuses
+			}
+			return withAccount(ctx, req.Extra.TokenInfo.UserID)
 		},
 	},
-})
+}, logPanic)
 ```
 
+- Over HTTP, put `auth.RequireBearerToken` of the SDK in front of its handler: it
+  verifies the token on every request and fills `TokenInfo`. Over stdio there is
+  no token, and the caller is the account the process was started for.
 - Take the caller from the process or from a verified token, never from an
   argument: the assistant writes the arguments. Check access in an interceptor or
   in the method, as for any other transport.

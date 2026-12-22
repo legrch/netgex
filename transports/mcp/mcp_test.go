@@ -7,17 +7,26 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
+	_ "google.golang.org/protobuf/types/known/emptypb"
+	_ "google.golang.org/protobuf/types/known/timestamppb"
+	_ "google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/legrch/netgex/errx"
+	"github.com/legrch/netgex/interceptors/recovery"
 	"github.com/legrch/netgex/internal/testapi"
 	"github.com/legrch/netgex/internal/testapi/fake"
 	"github.com/legrch/netgex/internal/testapi/testapiconnect"
@@ -57,6 +66,12 @@ func byName(m protoreflect.MethodDescriptor) string { return strings.ToLower(str
 
 func asOne(ctx context.Context, _ *sdk.CallToolRequest) context.Context {
 	return context.WithValue(ctx, account{}, "one")
+}
+
+func noPanic(t *testing.T) recovery.Report {
+	return func(_ context.Context, procedure string, value any, stack []byte) {
+		t.Errorf("%s: %v\n%s", procedure, value, stack)
+	}
 }
 
 func connected(t *testing.T, server *sdk.Server) *sdk.ClientSession {
@@ -107,7 +122,7 @@ func TestAddRefuses(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, methods := bind(t, func(protoreflect.MethodDescriptor) string { return tc.public }, read)
 			server := sdk.NewServer(impl, &sdk.ServerOptions{Capabilities: &sdk.ServerCapabilities{Tools: &sdk.ToolCapabilities{}}})
-			if err := mcp.Add(server, methods, tc.tools); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if err := mcp.Add(server, methods, tc.tools, noPanic(t)); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("Add() = %v, want %q", err, tc.want)
 			}
 			list, err := connected(t, server).ListTools(t.Context(), nil)
@@ -116,8 +131,12 @@ func TestAddRefuses(t *testing.T) {
 			}
 		})
 	}
-	if err := mcp.Add(sdk.NewServer(impl, nil), map[string]rpc.Method{"read": {}}, map[string]mcp.Tool{"read": good}); err == nil {
+	if err := mcp.Add(sdk.NewServer(impl, nil), map[string]rpc.Method{"read": {}}, map[string]mcp.Tool{"read": good}, noPanic(t)); err == nil {
 		t.Error("Add() took a method that is not bound")
+	}
+	_, methods := bind(t, byName, read)
+	if err := mcp.Add(sdk.NewServer(impl, nil), methods, map[string]mcp.Tool{"read": good}, nil); err == nil {
+		t.Error("Add() took no report of panics")
 	}
 }
 
@@ -128,7 +147,7 @@ func TestTheCheckedListIsKept(t *testing.T) {
 	server := sdk.NewServer(impl, nil)
 	output := []string{"size"}
 	tools := map[string]mcp.Tool{"read": {Description: "Reads", Output: output, Session: asOne}}
-	if err := mcp.Add(server, methods, tools); err != nil {
+	if err := mcp.Add(server, methods, tools, noPanic(t)); err != nil {
 		t.Fatal(err)
 	}
 	output[0] = "content"
@@ -142,6 +161,160 @@ func TestTheCheckedListIsKept(t *testing.T) {
 	}
 }
 
+// Every shape is refused whose schema would promise calls that always fail.
+func TestAddRefusesShapes(t *testing.T) {
+	const (
+		str      = descriptorpb.FieldDescriptorProto_TYPE_STRING
+		optional = descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL
+	)
+	file, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+		Name: new("shapes.proto"), Package: new("shapes"), Syntax: new("proto2"),
+		Dependency: []string{"google/protobuf/wrappers.proto", "google/protobuf/timestamp.proto", "google/protobuf/empty.proto"},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{Name: new("Plain"), Field: []*descriptorpb.FieldDescriptorProto{
+				{Name: new("id"), Number: new(int32(1)), Label: new(optional), Type: new(str)},
+			}},
+			{Name: new("Required"), Field: []*descriptorpb.FieldDescriptorProto{
+				{Name: new("id"), Number: new(int32(1)), Label: new(descriptorpb.FieldDescriptorProto_LABEL_REQUIRED), Type: new(str)},
+			}},
+			{Name: new("Choice"), OneofDecl: []*descriptorpb.OneofDescriptorProto{{Name: new("one")}}, Field: []*descriptorpb.FieldDescriptorProto{
+				{Name: new("id"), Number: new(int32(1)), Label: new(optional), Type: new(str), OneofIndex: new(int32(0))},
+				{Name: new("path"), Number: new(int32(2)), Label: new(optional), Type: new(str), OneofIndex: new(int32(0))},
+			}},
+		},
+		Service: []*descriptorpb.ServiceDescriptorProto{{Name: new("Service"), Method: []*descriptorpb.MethodDescriptorProto{
+			{Name: new("Plain"), InputType: new(".shapes.Plain"), OutputType: new(".shapes.Plain")},
+			{Name: new("Empty"), InputType: new(".google.protobuf.Empty"), OutputType: new(".shapes.Plain")},
+			{Name: new("Required"), InputType: new(".shapes.Required"), OutputType: new(".shapes.Plain")},
+			{Name: new("Choice"), InputType: new(".shapes.Choice"), OutputType: new(".shapes.Plain")},
+			{Name: new("Wrapper"), InputType: new(".google.protobuf.StringValue"), OutputType: new(".shapes.Plain")},
+			{Name: new("Time"), InputType: new(".google.protobuf.Timestamp"), OutputType: new(".shapes.Plain")},
+			{Name: new("Answer"), InputType: new(".shapes.Plain"), OutputType: new(".google.protobuf.StringValue")},
+		}}},
+	}, protoregistry.GlobalFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptors := file.Services().Get(0).Methods()
+	for i := range descriptors.Len() {
+		method := descriptors.Get(i)
+		name, output := string(method.Name()), "id"
+		if name == "Answer" {
+			output = "value"
+		}
+		procedure := "/shapes.Service/" + name
+		srv := connect.NewServer()
+		srv.Register(connect.Method{Spec: connect.Spec{Procedure: procedure, Schema: method}})
+		methods, err := rpc.Bind(srv, func(protoreflect.MethodDescriptor) string { return name }, procedure)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tools := map[string]mcp.Tool{name: {Description: "x", Output: []string{output}, Session: asOne}}
+		err = mcp.Add(sdk.NewServer(impl, nil), methods, tools, noPanic(t))
+		if fine := name == "Plain" || name == "Empty"; fine != (err == nil) {
+			t.Errorf("%s: Add() = %v", name, err)
+		}
+	}
+}
+
+// panicky is an error that panics when it is classified, outside the interceptors.
+type panicky struct{}
+
+func (panicky) Error() string { return "panicky" }
+func (panicky) Unwrap() error { panic("classified") }
+
+func TestPanicsOutsideTheInterceptors(t *testing.T) {
+	for name, tc := range map[string]struct {
+		session func(context.Context, *sdk.CallToolRequest) context.Context
+		err     error
+		value   string
+	}{
+		"in the session":        {func(context.Context, *sdk.CallToolRequest) context.Context { panic("session") }, nil, "session"},
+		"in the classification": {asOne, panicky{}, "classified"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			workspace, methods := bind(t, byName, apply)
+			workspace.OnApply = func(context.Context, *testapi.ApplyRequest) (*testapi.ApplyResponse, error) { return nil, tc.err }
+			server := sdk.NewServer(impl, nil)
+			var reported []string
+			tool := mcp.Tool{Description: "x", Output: []string{"revision"}, Session: tc.session}
+			err := mcp.Add(server, methods, map[string]mcp.Tool{"apply": tool},
+				func(_ context.Context, procedure string, value any, _ []byte) {
+					reported = append(reported, procedure+" "+value.(string))
+					panic("the report itself")
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+			text, ok := call(t, connected(t, server), "apply", nil)
+			if ok || text != "internal error" || !slices.Equal(reported, []string{apply + " " + tc.value}) {
+				t.Errorf("call = %q, %v, reported %q", text, ok, reported)
+			}
+		})
+	}
+}
+
+// The action took effect. A field that nobody offered must not turn that into an
+// internal error.
+func TestAnUnlistedFieldCannotFailTheCall(t *testing.T) {
+	workspace, methods := bind(t, byName, read)
+	workspace.OnRead = func(context.Context, *testapi.ReadRequest) (*testapi.ReadResponse, error) {
+		return &testapi.ReadResponse{Content: "\xff", Size: 7}, nil
+	}
+	server := sdk.NewServer(impl, nil)
+	tools := map[string]mcp.Tool{"read": {Description: "Reads", Output: []string{"size"}, Session: asOne}}
+	if err := mcp.Add(server, methods, tools, noPanic(t)); err != nil {
+		t.Fatal(err)
+	}
+	if text, ok := call(t, connected(t, server), "read", nil); !ok || text != `{"size":"7"}` {
+		t.Errorf("call = %q, %v", text, ok)
+	}
+}
+
+// What the schema of an integer allows, CallJSON takes, and the other way round.
+func TestIntegerSchemas(t *testing.T) {
+	workspace, methods := bind(t, byName, read)
+	server := sdk.NewServer(impl, nil)
+	tools := map[string]mcp.Tool{"read": {Description: "Reads", Output: []string{"size"}, Session: asOne}}
+	if err := mcp.Add(server, methods, tools, noPanic(t)); err != nil {
+		t.Fatal(err)
+	}
+	session := connected(t, server)
+	list, err := session.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(list.Tools[0].InputSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema jsonschema.Schema
+	if err = json.Unmarshal(data, &schema); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := schema.Resolve(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for args, want := range map[string]bool{
+		`{"depth":2147483647}`: true, `{"depth":2147483648}`: false, `{"depth":-2147483648}`: true, `{"depth":-2147483649}`: false,
+		`{"length":4294967295}`: true, `{"length":4294967296}`: false, `{"length":-1}`: false,
+		`{"offset":"18446744073709551615"}`: true, `{"offset":"-1"}`: false, `{"offset":"01"}`: false, `{"offset":"0"}`: true,
+		`{"since":"-9223372036854775808"}`: true, `{"since":"9223372036854775807"}`: true, `{"since":"-01"}`: false,
+	} {
+		var value map[string]any
+		if err := json.Unmarshal([]byte(args), &value); err != nil {
+			t.Fatal(err)
+		}
+		valid := resolved.Validate(value) == nil
+		workspace.Calls.Store(0)
+		_, taken := call(t, session, "read", json.RawMessage(args))
+		if valid != want || taken != want || (workspace.Calls.Load() == 1) != want {
+			t.Errorf("%s: schema %v, call %v, want %v", args, valid, taken, want)
+		}
+	}
+}
+
 func TestTools(t *testing.T) {
 	workspace, methods := bind(t, byName, read, apply, search)
 	server := sdk.NewServer(impl, nil)
@@ -149,7 +322,7 @@ func TestTools(t *testing.T) {
 		"read":   {Description: "Reads", Output: []string{"size", "offset", "owner"}, Session: asOne},
 		"apply":  {Description: "Applies", Output: []string{"revision"}, Session: asOne},
 		"search": {Description: "Searches", Output: []string{"size"}, Session: asOne},
-	})
+	}, noPanic(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,9 +341,10 @@ func TestTools(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := map[string]string{
-			"read": `{"additionalProperties":false,"properties":{"depth":{"type":"integer"},"hidden":{"type":"boolean"},` +
-				`"length":{"minimum":0,"type":"integer"},"mode":{"enum":["MODE_UNSPECIFIED","MODE_FAST"],"type":"string"},` +
-				`"offset":{"pattern":"^[0-9]{1,20}$","type":"string"},"since":{"pattern":"^-?[0-9]{1,19}$","type":"string"},` +
+			"read": `{"additionalProperties":false,"properties":{"depth":{"maximum":2147483647,"minimum":-2147483648,"type":"integer"},` +
+				`"hidden":{"type":"boolean"},` +
+				`"length":{"maximum":4294967295,"minimum":0,"type":"integer"},"mode":{"enum":["MODE_UNSPECIFIED","MODE_FAST"],"type":"string"},` +
+				`"offset":{"pattern":"^(0|[1-9][0-9]{0,19})$","type":"string"},"since":{"pattern":"^(0|-?[1-9][0-9]{0,18})$","type":"string"},` +
 				`"workspaceId":{"type":"string"}},"type":"object"}`,
 			"apply":  `{"additionalProperties":false,"properties":{"change":{"type":"string"}},"type":"object"}`,
 			"search": `{"additionalProperties":false,"properties":{"words":{"items":{"type":"string"},"type":"array"}},"type":"object"}`,
@@ -216,7 +390,7 @@ func TestToolsOverHTTP(t *testing.T) {
 	err := mcp.Add(server, methods, map[string]mcp.Tool{"read": {Description: "Reads", Output: []string{"owner"},
 		Session: func(ctx context.Context, req *sdk.CallToolRequest) context.Context {
 			return context.WithValue(ctx, account{}, req.Extra.TokenInfo.UserID)
-		}}})
+		}}}, noPanic(t))
 	if err != nil {
 		t.Fatal(err)
 	}

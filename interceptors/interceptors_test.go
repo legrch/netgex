@@ -5,6 +5,8 @@ package interceptors_test
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"runtime"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connecthttp"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/legrch/netgex/errx"
@@ -207,6 +210,98 @@ func TestDeadline(t *testing.T) {
 	}
 	if _, err := deadline.New(deadline.Policy{Procedures: limits(-1)}); err == nil || !strings.Contains(err.Error(), apply) {
 		t.Errorf("a negative limit: %v", err)
+	}
+}
+
+// Over HTTP a response that was sent cannot be taken back, so the client and
+// observe agree only if it is held until the call is decided.
+func TestDeadlineOverHTTP(t *testing.T) {
+	limit, err := deadline.New(deadline.Policy{Procedures: map[string]time.Duration{apply: 20 * time.Millisecond}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, workspace := &record{}, &fake.Workspace{}
+	workspace.OnApply = func(ctx context.Context, _ *testapi.ApplyRequest) (*testapi.ApplyResponse, error) {
+		<-ctx.Done()
+		return &testapi.ApplyResponse{Revision: 1}, nil
+	}
+	srv, mux := connect.NewServer(recovery.New(r.onPanic), observe.New(r.onCall), limit), http.NewServeMux()
+	testapiconnect.RegisterWorkspaceHandler(srv, workspace)
+	connecthttp.Mount(mux, srv)
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	client := testapiconnect.NewWorkspaceClient(connect.NewClient(connecthttp.NewTransport(ts.Client(), ts.URL)))
+
+	if resp, err := client.Apply(t.Context(), &testapi.ApplyRequest{}); connect.CodeOf(err) != connect.CodeDeadlineExceeded {
+		t.Errorf("a late success reached the client: %v, %v", resp, err)
+	}
+	if _, err := client.Read(t.Context(), &testapi.ReadRequest{}); err != nil {
+		t.Error(err)
+	}
+	ts.Close() // waits for the handlers, which report after they answered
+	if len(r.calls) != 2 || !errors.Is(r.calls[0].Err, context.DeadlineExceeded) || r.calls[1].Err != nil {
+		t.Errorf("observed %+v", r.calls)
+	}
+}
+
+// sink is a stream that records what reaches the transport.
+type sink struct{ got []string }
+
+func (*sink) Receive(any) error    { return nil }
+func (s *sink) SendHeaders() error { s.got = append(s.got, "headers"); return nil }
+func (s *sink) Send(msg any) error { s.got = append(s.got, msg.(string)); return nil }
+
+func TestDeadlineHoldsTheResponse(t *testing.T) {
+	limit, err := deadline.New(deadline.Policy{Default: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := errors.New("failed")
+	for name, tc := range map[string]struct {
+		err  error
+		want []string
+	}{
+		"success": {nil, []string{"headers", "one"}},
+		"failure": {failed, nil},
+	} {
+		out := &sink{}
+		var late connect.ServerStream
+		err := limit(func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			late = stream
+			if err := errors.Join(stream.SendHeaders(), stream.Send("one")); err != nil {
+				t.Error(err)
+			}
+			if stream.Send("two") == nil {
+				t.Errorf("%s: a second response was taken", name)
+			}
+			if len(out.got) != 0 {
+				t.Errorf("%s: %q was sent before the call was decided", name, out.got)
+			}
+			return tc.err
+		})(t.Context(), connect.Spec{Procedure: "/x/Y"}, out)
+		if !errors.Is(err, tc.err) || !reflect.DeepEqual(out.got, tc.want) {
+			t.Errorf("%s: %v, sent %q", name, err, out.got)
+		}
+		if late.Send("late") == nil || late.SendHeaders() == nil {
+			t.Errorf("%s: the stream works after the call ended", name)
+		}
+	}
+}
+
+// A method that an inner interceptor gave up on answers after the call ended.
+func TestDeadlineRefusesALateResponse(t *testing.T) {
+	limit, err := deadline.New(deadline.Policy{Default: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := &sink{}
+	var late connect.ServerStream
+	err = limit(func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+		late = stream
+		return nil
+	})(t.Context(), connect.Spec{Procedure: "/x/Y"}, out)
+	if err != nil || late.Send("late") == nil || len(out.got) != 0 {
+		t.Errorf("err = %v, sent %q", err, out.got)
 	}
 }
 
