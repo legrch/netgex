@@ -63,7 +63,7 @@ func chain(t *testing.T, policy deadline.Policy, gate func(context.Context) erro
 		}
 	}
 	outer, inner, innermost := recovery.New(r.onPanic), recovery.New(r.onPanic), recovery.New(r.onPanic)
-	srv := connect.NewServer(outer, observe.New(r.onCall), limit, inner, gates, innermost)
+	srv := connect.NewServer(outer, observe.New(r.onCall), inner, limit, gates, innermost)
 	testapiconnect.RegisterWorkspaceHandler(srv, workspace)
 	methods, err := rpc.Bind(srv, func(protoreflect.MethodDescriptor) string { return "apply" }, apply)
 	if err != nil {
@@ -285,6 +285,25 @@ func TestDeadlineHoldsTheResponse(t *testing.T) {
 		if late.Send("late") == nil || late.SendHeaders() == nil {
 			t.Errorf("%s: the stream works after the call ended", name)
 		}
+	}
+}
+
+// deadline sends the response itself, so a panic of the transport comes from there.
+type brokenSink struct{ sink }
+
+func (*brokenSink) Send(any) error { panic("send") }
+
+func TestAPanicOfTheTransportIsObserved(t *testing.T) {
+	r := &record{}
+	limit, err := deadline.New(deadline.Policy{Default: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := connect.NewServer(recovery.New(r.onPanic), observe.New(r.onCall), recovery.New(r.onPanic), limit)
+	testapiconnect.RegisterWorkspaceHandler(srv, &fake.Workspace{})
+	err = srv.Call(t.Context(), apply, &connect.CallInfo{}, &brokenSink{})
+	if !errors.Is(err, recovery.ErrPanic) || len(r.panics) != 1 || len(r.calls) != 1 || !errors.Is(r.calls[0].Err, recovery.ErrPanic) {
+		t.Errorf("err = %v, panics %q, observed %+v", err, r.panics, r.calls)
 	}
 }
 

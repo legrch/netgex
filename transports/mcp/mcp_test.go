@@ -169,7 +169,10 @@ func TestAddRefusesShapes(t *testing.T) {
 	)
 	file, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
 		Name: new("shapes.proto"), Package: new("shapes"), Syntax: new("proto2"),
-		Dependency: []string{"google/protobuf/wrappers.proto", "google/protobuf/timestamp.proto", "google/protobuf/empty.proto"},
+		Dependency: []string{
+			"google/protobuf/wrappers.proto", "google/protobuf/timestamp.proto",
+			"google/protobuf/empty.proto", "google/protobuf/descriptor.proto",
+		},
 		MessageType: []*descriptorpb.DescriptorProto{
 			{Name: new("Plain"), Field: []*descriptorpb.FieldDescriptorProto{
 				{Name: new("id"), Number: new(int32(1)), Label: new(optional), Type: new(str)},
@@ -190,6 +193,7 @@ func TestAddRefusesShapes(t *testing.T) {
 			{Name: new("Wrapper"), InputType: new(".google.protobuf.StringValue"), OutputType: new(".shapes.Plain")},
 			{Name: new("Time"), InputType: new(".google.protobuf.Timestamp"), OutputType: new(".shapes.Plain")},
 			{Name: new("Answer"), InputType: new(".shapes.Plain"), OutputType: new(".google.protobuf.StringValue")},
+			{Name: new("File"), InputType: new(".shapes.Plain"), OutputType: new(".google.protobuf.FileDescriptorProto")},
 		}}},
 	}, protoregistry.GlobalFiles)
 	if err != nil {
@@ -199,8 +203,11 @@ func TestAddRefusesShapes(t *testing.T) {
 	for i := range descriptors.Len() {
 		method := descriptors.Get(i)
 		name, output := string(method.Name()), "id"
-		if name == "Answer" {
+		switch name {
+		case "Answer":
 			output = "value"
+		case "File":
+			output = "name"
 		}
 		procedure := "/shapes.Service/" + name
 		srv := connect.NewServer()
@@ -211,7 +218,7 @@ func TestAddRefusesShapes(t *testing.T) {
 		}
 		tools := map[string]mcp.Tool{name: {Description: "x", Output: []string{output}, Session: asOne}}
 		err = mcp.Add(sdk.NewServer(impl, nil), methods, tools, noPanic(t))
-		if fine := name == "Plain" || name == "Empty"; fine != (err == nil) {
+		if fine := name == "Plain" || name == "Empty" || name == "File"; fine != (err == nil) {
 			t.Errorf("%s: Add() = %v", name, err)
 		}
 	}

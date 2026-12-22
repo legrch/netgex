@@ -120,7 +120,15 @@ func newOffer(name string, method rpc.Method, tool Tool, onPanic recovery.Report
 // specialJSON reports a type such as Timestamp or StringValue, which protobuf JSON
 // does not write as an object of its fields.
 func specialJSON(message protoreflect.MessageDescriptor) bool {
-	return message.ParentFile().Package() == "google.protobuf" && message.Name() != "Empty"
+	switch message.FullName() {
+	case "google.protobuf.Any", "google.protobuf.Timestamp", "google.protobuf.Duration", "google.protobuf.FieldMask",
+		"google.protobuf.Struct", "google.protobuf.Value", "google.protobuf.ListValue",
+		"google.protobuf.BoolValue", "google.protobuf.StringValue", "google.protobuf.BytesValue",
+		"google.protobuf.Int32Value", "google.protobuf.UInt32Value", "google.protobuf.Int64Value", "google.protobuf.UInt64Value",
+		"google.protobuf.FloatValue", "google.protobuf.DoubleValue":
+		return true
+	}
+	return false
 }
 
 func (o *offer) handle(ctx context.Context, req *mcp.CallToolRequest) (res *mcp.CallToolResult, err error) {

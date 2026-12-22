@@ -400,8 +400,8 @@ through the same interceptors. The registry is `connect.Server` of
 srv := connect.NewServer( // the first interceptor is the outermost
 	recovery.New(logPanic), // a panic of anything below
 	observe.New(logCall),   // every call once, refused ones too
-	deadlines,              // from deadline.New(policy)
 	recovery.New(logPanic), // so that observe sees a panic of what follows
+	deadlines,              // from deadline.New(policy), it sends the response
 	auth, access,           // your own
 )
 billingv1connect.RegisterBillingHandler(srv, billing)
