@@ -3,6 +3,7 @@ module github.com/legrch/netgex
 go 1.27.0
 
 require (
+	connectrpc.com/connect/v2 v2.2.0
 	github.com/go-co-op/gocron/v2 v2.21.2
 	github.com/grafana/pyroscope-go v1.2.1
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.26.1
@@ -23,7 +24,7 @@ require (
 	go.opentelemetry.io/otel/trace v1.35.0
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20250219182151-9fdb1cabc7b2
 	google.golang.org/grpc v1.71.0
-	google.golang.org/protobuf v1.36.5
+	google.golang.org/protobuf v1.36.11
 )
 
 require (
@@ -97,6 +98,7 @@ require (
 )
 
 tool (
+	connectrpc.com/connect/v2/cmd/protoc-gen-connect-go
 	github.com/golang/mock/mockgen
 	github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-grpc-gateway
 	github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2

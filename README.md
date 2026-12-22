@@ -28,6 +28,8 @@ This package offers a unified approach to create and manage various server compo
 - `scheduler/pglock/` - Optional PostgreSQL advisory locks for scheduled jobs
 - `config/` - Configuration utilities
 - `errx/` - Transport-neutral error definitions and occurrences
+- `rpc/` - Calls to the methods of a `connect.Server` from transports that are not HTTP
+- `transports/cli/` - The methods of a `connect.Server` as commands of a program
 - `splash/` - Terminal startup display
 - `internal/` - Internal implementation details:
   - `grpc/` - gRPC server implementation
@@ -329,6 +331,11 @@ if errors.Is(err, errBusy) { // errBusy, errBulk and their occurrences
 }
 ```
 
+`errors.As` also looks into the branches of an error with several causes, which
+the mapper does not. To classify an error exactly as the mapper does, use
+`errx.Find(err)`: it returns the occurrence that decides the result, or false
+when the error is not classified.
+
 `server.ErrorStatus(ctx, err)` returns the status the mapper produces for an
 error from a method that is not neutral, without a server and without calling
 `Log`. The mapper calls the same function, so a unit test can pin the bytes the
@@ -380,6 +387,44 @@ existing wire contracts. Metadata keys match
 2–64 ASCII letters, digits or underscores. Retry delays may be zero or
 positive; a negative delay panics while `Define` applies the option. Keep
 causes and sensitive data out of public messages and metadata.
+### One method on several transports
+
+A method written once can serve a pipe, a command line and a test through the
+same interceptors. The registry is `connect.Server` of
+[connect-go v2](https://github.com/connectrpc/connect-go), and
+`protoc-gen-connect-go` generates the registration. This does not change
+`server.Server`; the two can run side by side.
+
+```go
+srv := connect.NewServer(auth, audit) // interceptors, the first is the outermost
+billingv1connect.RegisterBillingHandler(srv, billing)
+
+methods, err := rpc.Bind(srv, commandName, billingv1connect.BillingGetPlanProcedure)
+if err != nil {
+	return err // names the method that is missing, streaming, unnamed or named twice
+}
+commands, err := cli.New(methods)
+if err != nil {
+	return err
+}
+os.Exit(commands.Run(ctx, os.Args[1:], os.Stdout, os.Stderr))
+```
+
+- A method opens on a transport only when the contract names it there and the
+  application lists it. `commandName` reads the name from the method's
+  descriptor, for example from an option of your own.
+- `Method.CallJSON` calls a method with a protobuf JSON request, for a program
+  with its own message loop such as JSON-RPC over a pipe. `rpc.ErrParams` means
+  that the JSON was not a request and the method did not run.
+- The error of the method comes back unchanged, and `errx.Find` tells whether the
+  application classified it. Nothing here repeats a call. Whether an action took
+  effect is for the application to say: after an error it did not classify, such
+  as a deadline, treat the outcome as unknown.
+- Interceptors run before the request is decoded, so a refused caller learns
+  nothing about its request. Install a recovery interceptor of your own: `rpc`
+  does not recover a panic.
+- `cli` exits with 0 for success, 1 for a failure and 2 for a wrong command line.
+
 ### gRPC deadlines
 
 Use `WithDeadlines` to set a unary default and override it by full gRPC method

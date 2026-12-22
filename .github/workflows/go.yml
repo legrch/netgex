@@ -24,6 +24,13 @@ jobs:
     - name: Test
       run: go test -race -v ./...
 
+    - name: Generated code and go.mod are up to date
+      run: |
+        go install github.com/bufbuild/buf/cmd/buf@v1.47.2
+        go generate ./internal/testapi/...
+        go mod tidy
+        test -z "$(git status --porcelain)" || { git status --porcelain; git diff; exit 1; }
+
   # The same tests against the latest OpenTelemetry release, to show breakage that
   # depends on its version. It reports and does not block: the supported floor is
   # the version in go.mod.
