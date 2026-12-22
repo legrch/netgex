@@ -198,3 +198,17 @@ func TestDerivedStatusUsesTheChildValues(t *testing.T) {
 	st, _, _ = Status(t.Context(), bareChild)
 	assert.Equal(t, status.New(codes.PermissionDenied, "device revoked").Proto(), st.Proto())
 }
+
+// Find is only the classification step: the mapper first preserves the status of
+// the outermost error.
+func TestStatusOfTheOutermostErrorPrecedesFind(t *testing.T) {
+	cause := errx.New(errx.Forbidden, "denied")
+	err := &statusWithCause{status: status.New(codes.Aborted, "deliberate"), cause: cause}
+	st, _, direct := Status(t.Context(), err)
+	if !direct || st.Code() != codes.Aborted {
+		t.Errorf("Status() = %v, direct %v", st, direct)
+	}
+	if found, ok := errx.Find(err); !ok || !errors.Is(found, cause) {
+		t.Errorf("Find() = %v, %v", found, ok)
+	}
+}

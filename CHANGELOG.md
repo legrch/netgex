@@ -11,8 +11,8 @@ Code written against 1.6.0 compiles unchanged and a server behaves as before. Th
 needs Go 1.27, and `google.golang.org/protobuf` rises to 1.36.11.
 
 ### Added
-- `errx.Find` returns the classified error that decides how an error is reported. It follows the
-  rule of the error mapper, which now calls it: unlike `errors.As`, it does not look into the
+- `errx.Find` returns the classified error that decides how an error is reported. It is the
+  classification step of the error mapper, which now calls it: unlike `errors.As`, it does not look into the
   branches of an error with several causes.
 - `rpc` calls the methods of a connect-go v2 `connect.Server` from transports that are not HTTP,
   through the server's interceptors. `rpc.Bind` opens the listed methods under the names the

@@ -2,9 +2,10 @@ package errx
 
 import "errors"
 
-// Find returns the classified error that decides how err is reported. The
-// error mapper and every other transport use it, so one error is never
-// classified in two ways.
+// Find returns the classified error that decides how err is reported. It is the
+// rule by which the gRPC error mapper classifies; the mapper applies it after it
+// has preserved an outermost GRPCStatus and answered for its neutral methods,
+// which Find does not know.
 //
 // It walks the single-cause chain of err from the outside in and returns the
 // first *Error, or an occurrence of the first *Def. An error with several

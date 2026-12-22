@@ -332,9 +332,10 @@ if errors.Is(err, errBusy) { // errBusy, errBulk and their occurrences
 ```
 
 `errors.As` also looks into the branches of an error with several causes, which
-the mapper does not. To classify an error exactly as the mapper does, use
-`errx.Find(err)`: it returns the occurrence that decides the result, or false
-when the error is not classified.
+the mapper does not. To find a classified error by the mapper's rule, use
+`errx.Find(err)`. It is step 3 and 4 of the order below: the mapper first
+preserves an outermost `GRPCStatus()` and answers for neutral methods, and
+`Find` knows neither.
 
 `server.ErrorStatus(ctx, err)` returns the status the mapper produces for an
 error from a method that is not neutral, without a server and without calling
@@ -414,8 +415,8 @@ os.Exit(commands.Run(ctx, os.Args[1:], os.Stdout, os.Stderr))
   application lists it. `commandName` reads the name from the method's
   descriptor, for example from an option of your own.
 - `Method.CallJSON` calls a method with a protobuf JSON request, for a program
-  with its own message loop such as JSON-RPC over a pipe. `rpc.ErrParams` means
-  that the JSON was not a request and the method did not run.
+  with its own message loop such as JSON-RPC over a pipe. `rpc.IsInvalidParams`
+  tells that the JSON was not a request and the method did not run.
 - The error of the method comes back unchanged, and `errx.Find` tells whether the
   application classified it. Nothing here repeats a call. Whether an action took
   effect is for the application to say: after an error it did not classify, such

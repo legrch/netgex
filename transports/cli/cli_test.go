@@ -9,7 +9,9 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/descriptorpb"
 
 	"github.com/legrch/netgex/errx"
 	"github.com/legrch/netgex/internal/testapi"
@@ -67,9 +69,44 @@ func TestNewRefuses(t *testing.T) {
 			}
 		})
 	}
+	optional, required := descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL, descriptorpb.FieldDescriptorProto_LABEL_REQUIRED
+	for field, label := range map[string]descriptorpb.FieldDescriptorProto_Label{
+		"_id": optional, "h": optional, "help": optional, "id": required,
+	} {
+		if _, err := cli.New(methodWithField(t, field, label)); err == nil || !strings.Contains(err.Error(), "test.Request."+field) {
+			t.Errorf("New() took the field %s: %v", field, err)
+		}
+	}
+	if _, err := cli.New(methodWithField(t, "id", optional)); err != nil {
+		t.Error(err)
+	}
 	if _, err := cli.New(map[string]rpc.Method{"read": {}}); err == nil {
 		t.Error("New() took a method that is not bound")
 	}
+}
+
+// methodWithField binds a method whose request has one bool field, in proto2.
+func methodWithField(t *testing.T, field string, label descriptorpb.FieldDescriptorProto_Label) map[string]rpc.Method {
+	t.Helper()
+	file, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+		Name: new("test.proto"), Package: new("test"), Syntax: new("proto2"),
+		MessageType: []*descriptorpb.DescriptorProto{{Name: new("Request"), Field: []*descriptorpb.FieldDescriptorProto{{
+			Name: new(field), Number: new(int32(1)), Label: new(label), Type: new(descriptorpb.FieldDescriptorProto_TYPE_BOOL),
+		}}}},
+		Service: []*descriptorpb.ServiceDescriptorProto{{Name: new("Service"), Method: []*descriptorpb.MethodDescriptorProto{{
+			Name: new("Do"), InputType: new(".test.Request"), OutputType: new(".test.Request"),
+		}}}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := connect.NewServer()
+	srv.Register(connect.Method{Spec: connect.Spec{Procedure: "/test.Service/Do", Schema: file.Services().Get(0).Methods().Get(0)}})
+	methods, err := rpc.Bind(srv, func(protoreflect.MethodDescriptor) string { return "do" }, "/test.Service/Do")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return methods
 }
 
 func TestRun(t *testing.T) {

@@ -103,7 +103,6 @@ func TestCallRunsTheChainOnce(t *testing.T) {
 	workspace, methods := serve(t, step("outer"), step("inner"))
 	workspace.OnRead = func(ctx context.Context, req *testapi.ReadRequest) (*testapi.ReadResponse, error) {
 		info, _ := connect.CallInfoForServerContext(ctx)
-		info.ResponseHeader().Set("x-revision", "7")
 		return &testapi.ReadResponse{Content: info.Protocol + " " + req.GetWorkspaceId()}, nil
 	}
 	info := &connect.CallInfo{Protocol: "pipe"}
@@ -116,9 +115,6 @@ func TestCallRunsTheChainOnce(t *testing.T) {
 	}
 	if got := resp.(*testapi.ReadResponse).GetContent(); got != "pipe w1" {
 		t.Errorf("response %q", got)
-	}
-	if got := info.ResponseHeader().Get("x-revision"); got != "7" {
-		t.Errorf("response header %q", got)
 	}
 	if want := []string{"outer " + read, "inner " + read}; !slices.Equal(steps, want) || workspace.Calls.Load() != 1 {
 		t.Errorf("steps %v, calls %d", steps, workspace.Calls.Load())
@@ -150,7 +146,7 @@ func TestCallJSON(t *testing.T) {
 			if tc.ok && (err != nil || ran != 1) {
 				t.Errorf("CallJSON() = %v, ran %d times", err, ran)
 			}
-			if !tc.ok && (!errors.Is(err, rpc.ErrParams) || resp != nil || ran != 0) {
+			if !tc.ok && (!rpc.IsInvalidParams(err) || resp != nil || ran != 0) {
 				t.Errorf("CallJSON() = %v, %v, ran %d times", resp, err, ran)
 			}
 		})
@@ -179,7 +175,7 @@ func TestErrorsComeBackAsTheyAre(t *testing.T) {
 func TestAGateRunsBeforeTheRequestIsRead(t *testing.T) {
 	workspace, methods := serve(t, before(func(context.Context, connect.Spec) error { return errDenied }))
 	for _, body := range []string{`{}`, `{"nope":1}`, `not json`} {
-		if _, err := methods["apply"].CallJSON(t.Context(), nil, []byte(body)); !errors.Is(err, errDenied) || errors.Is(err, rpc.ErrParams) {
+		if _, err := methods["apply"].CallJSON(t.Context(), nil, []byte(body)); !errors.Is(err, errDenied) || rpc.IsInvalidParams(err) {
 			t.Errorf("%s: %v", body, err)
 		}
 	}
@@ -272,24 +268,117 @@ func TestCallAbandonedByAnInterceptor(t *testing.T) {
 	}
 }
 
-// The abandoned call may even read a malformed request after CallJSON returned.
-func TestRequestReadAfterTheCallEnded(t *testing.T) {
+// The transport reuses its buffer once CallJSON returned. A method that an
+// interceptor abandoned before it read the request must not read the next one.
+func TestNoRequestIsReadAfterTheCallEnded(t *testing.T) {
 	var late sync.WaitGroup
+	release := make(chan struct{})
 	abandon := func(next connect.ServerFunc) connect.ServerFunc {
 		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
-			late.Go(func() { _ = next(ctx, spec, stream) })
+			late.Go(func() {
+				<-release
+				_ = next(ctx, spec, stream)
+			})
 			return context.DeadlineExceeded
 		}
 	}
 	workspace, methods := serve(t, abandon)
-	for range 20 {
-		if _, err := methods["apply"].CallJSON(t.Context(), nil, []byte(`nope`)); err == nil {
-			t.Error("CallJSON() succeeded")
-		}
+	body := []byte(`{"change":"first"}`)
+	if _, err := methods["apply"].CallJSON(t.Context(), nil, body); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("CallJSON() = %v", err)
 	}
+	copy(body, `{"change":"other"}`)
+	close(release)
 	late.Wait()
 	if workspace.Calls.Load() != 0 {
-		t.Error("the method ran")
+		t.Error("the method ran with the request of another call")
+	}
+}
+
+// The same end of the call, met while the request is being read.
+func TestTheCallWaitsForItsDecoder(t *testing.T) {
+	var late sync.WaitGroup
+	decoding := make(chan struct{})
+	abandon := func(next connect.ServerFunc) connect.ServerFunc {
+		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
+			late.Go(func() { _ = next(ctx, spec, stream) })
+			<-decoding
+			return context.DeadlineExceeded
+		}
+	}
+	_, methods := serve(t, abandon)
+	done := false // unguarded: the race detector reports a decoder that outlives Call
+	_, err := methods["apply"].Call(t.Context(), nil, func(proto.Message) error {
+		close(decoding)
+		time.Sleep(10 * time.Millisecond)
+		done = true
+		return nil
+	})
+	if err == nil || !done {
+		t.Errorf("Call() = %v, decoder done: %v", err, done)
+	}
+	late.Wait()
+}
+
+func TestCallInfoBelongsToTheCall(t *testing.T) {
+	var seen []string
+	look := func(ctx context.Context) *connect.CallInfo {
+		info, ok := connect.CallInfoForServerContext(ctx)
+		if !ok {
+			t.Fatal("no call info")
+		}
+		seen = append(seen, info.Spec.Procedure+" "+info.RequestHeader().Get("tenant"))
+		return info
+	}
+	workspace, methods := serve(t, before(func(ctx context.Context, _ connect.Spec) error { look(ctx); return nil }))
+	workspace.OnApply = func(ctx context.Context, _ *testapi.ApplyRequest) (*testapi.ApplyResponse, error) {
+		info := look(ctx)
+		info.ResponseHeader().Set("late", "1")
+		info.RequestHeader().Set("tenant", "changed")
+		return &testapi.ApplyResponse{}, nil
+	}
+	stale := &connect.CallInfo{Spec: connect.Spec{Procedure: read}}
+	stale.RequestHeader().Set("tenant", "one")
+	for _, info := range []*connect.CallInfo{stale, {}, nil} {
+		seen = nil
+		if _, err := methods["apply"].CallJSON(t.Context(), info, []byte(`{}`)); err != nil {
+			t.Fatal(err)
+		}
+		if len(seen) != 2 || seen[0] != seen[1] || !strings.HasPrefix(seen[0], apply+" ") {
+			t.Errorf("the chain saw %q", seen)
+		}
+	}
+	if stale.Spec.Procedure != read || stale.RequestHeader().Get("tenant") != "one" || stale.ResponseHeader().Get("late") != "" {
+		t.Error("the caller's info changed")
+	}
+}
+
+// The method took effect and then failed on a call of its own. A transport that
+// took this for invalid params would tell the client that nothing happened.
+func TestNestedInvalidParams(t *testing.T) {
+	refused := errx.New(errx.Invalid, "refused")
+	for name, wrap := range map[string]func(error) error{
+		"as it is":   func(err error) error { return err },
+		"wrapped":    func(err error) error { return errors.Join(err) },
+		"classified": func(err error) error { return refused.Cause(err) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			workspace, methods := serve(t)
+			workspace.OnApply = func(ctx context.Context, _ *testapi.ApplyRequest) (*testapi.ApplyResponse, error) {
+				_, err := methods["read"].CallJSON(ctx, nil, []byte(`nope`))
+				if !rpc.IsInvalidParams(err) {
+					t.Errorf("the nested call returned %v", err)
+				}
+				return nil, wrap(err)
+			}
+			_, err := methods["apply"].CallJSON(t.Context(), nil, []byte(`{}`))
+			if err == nil || rpc.IsInvalidParams(err) || workspace.Calls.Load() != 1 {
+				t.Errorf("CallJSON() = %v, calls %d", err, workspace.Calls.Load())
+			}
+			if _, ok := errx.Find(err); ok != (name == "classified") {
+				t.Errorf("classified: %v", ok)
+			}
+		})
 	}
 }
 

@@ -13,17 +13,13 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"sync/atomic"
+	"sync"
 
 	"connectrpc.com/connect/v2"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
-
-// ErrParams reports that the JSON given to CallJSON is not a request of the
-// method. The method did not run. The interceptors before it did.
-var ErrParams = errors.New("rpc: invalid params")
 
 // Method is a unary method opened on one transport. Bind makes it; the zero
 // Method fails every call.
@@ -79,9 +75,13 @@ func Bind(srv *connect.Server, name func(protoreflect.MethodDescriptor) string, 
 
 // Call runs the method once through the server's interceptors. decode fills the
 // typed request; it runs when the method asks for the request, so a call that an
-// interceptor refuses is never decoded. info describes the call to interceptors
-// and handlers, and may be nil. Response headers set by the method are in info
-// afterwards.
+// interceptor refuses is never decoded. info describes the caller to interceptors
+// and handlers, may be nil, and is only read. What a method puts in the response
+// headers and trailers is dropped: these transports have none.
+//
+// When an interceptor gives up on a method and returns first, the call is over:
+// decode does not run after Call returned, and a method that had not received its
+// request by then never starts. One that had may still take effect.
 //
 // The response belongs to the method, which may keep it: do not change it.
 func (m Method) Call(ctx context.Context, info *connect.CallInfo, decode func(proto.Message) error) (proto.Message, error) {
@@ -89,47 +89,93 @@ func (m Method) Call(ctx context.Context, info *connect.CallInfo, decode func(pr
 		return nil, errors.New("rpc: the method is not bound")
 	}
 	stream := &unary{decode: decode}
-	if err := m.srv.Call(ctx, m.spec.Procedure, info, stream); err != nil {
+	err := m.srv.Call(ctx, m.spec.Procedure, m.callInfo(info), stream)
+	response := stream.end()
+	if err != nil {
 		return nil, err
 	}
-	if stream.response == nil {
+	if response == nil {
 		return nil, fmt.Errorf("rpc: %s returned neither a response nor an error", m.spec.Procedure)
 	}
-	return stream.response, nil
+	return response, nil
 }
 
-// CallJSON is Call for a request in protobuf JSON. It returns ErrParams when body
-// is not a request of the method: malformed, of a wrong type, or with an unknown
-// field. An empty body is not a request; a request without fields is {}. The
-// caller limits the size of body.
-func (m Method) CallJSON(ctx context.Context, info *connect.CallInfo, body []byte) (proto.Message, error) {
-	if info == nil {
-		info = &connect.CallInfo{}
+// callInfo gives the call its own copy, which an abandoned method may go on
+// using, with the specification of this method whatever the caller wrote there.
+func (m Method) callInfo(from *connect.CallInfo) *connect.CallInfo {
+	own := &connect.CallInfo{Spec: m.spec}
+	if from != nil {
+		own.PeerAddr, own.Protocol, own.Codec, own.TransportInfo = from.PeerAddr, from.Protocol, from.Codec, from.TransportInfo
+		for key, values := range from.RequestHeader().All() {
+			own.RequestHeader().SetValues(key, slices.Clone(values))
+		}
 	}
-	info.Codec = "json"
-	// An interceptor may give up on a method that still runs, hence the atomic.
-	var malformed atomic.Bool
+	return own
+}
+
+// CallJSON is Call for a request in protobuf JSON. When body is not a request of
+// the method, because it is malformed, of a wrong type or has an unknown field,
+// the method does not run and IsInvalidParams reports the error. An empty body is
+// not a request; a request without fields is {}. The caller limits the size of
+// body and may reuse it once CallJSON returned.
+func (m Method) CallJSON(ctx context.Context, info *connect.CallInfo, body []byte) (proto.Message, error) {
+	malformed := false // written by decode, which ends before Call returns
 	resp, err := m.Call(ctx, info, func(req proto.Message) error {
 		if err := protojson.Unmarshal(body, req); err != nil {
-			malformed.Store(true)
-			return ErrParams
+			malformed = true
+			return invalidParams{}
 		}
 		return nil
 	})
-	if malformed.Load() {
-		return nil, ErrParams
+	if malformed {
+		return nil, invalidParams{}
+	}
+	if IsInvalidParams(err) {
+		// The method ran, and this is the answer to a call it made itself.
+		return nil, fmt.Errorf("rpc: inside %s: %w", m.spec.Procedure, err)
 	}
 	return resp, err
 }
 
-// unary is the stream of one unary call in memory.
+// IsInvalidParams reports whether err, as CallJSON returned it, means that the
+// JSON was not a request of the method and the method did not run. It does not
+// unwrap: a method that fails because a call of its own had invalid params did
+// run, and may have taken effect.
+func IsInvalidParams(err error) bool {
+	_, ok := err.(invalidParams) // not errors.As, see above
+	return ok
+}
+
+type invalidParams struct{}
+
+func (invalidParams) Error() string { return "rpc: invalid params" }
+
+// unary is the stream of one unary call in memory. The lock makes the end of the
+// call final for a method that still runs.
 type unary struct {
-	decode   func(proto.Message) error
+	decode func(proto.Message) error
+
+	mu       sync.Mutex
 	received bool
+	ended    bool
 	response proto.Message
 }
 
+var errEnded = errors.New("rpc: the call has ended")
+
+func (s *unary) end() proto.Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ended = true
+	return s.response
+}
+
 func (s *unary) Receive(msg any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		return errEnded
+	}
 	if s.received {
 		return io.EOF
 	}
@@ -147,6 +193,11 @@ func (s *unary) Send(msg any) error {
 	resp, ok := msg.(proto.Message)
 	if !ok || !resp.ProtoReflect().IsValid() {
 		return fmt.Errorf("rpc: the response %T is not a protobuf message", msg)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		return errEnded
 	}
 	if s.response != nil {
 		return errors.New("rpc: a unary method sent two responses")

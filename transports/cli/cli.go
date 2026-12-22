@@ -41,7 +41,7 @@ type Commands struct {
 // of a request become flags: workspace_id is --workspace-id. A field may be a
 // string, a bool, an integer or an enum, which takes the name of its value. New
 // fails for a request with any other field, so that no field is silently out of
-// reach.
+// reach, and for a field named like the flags that show help.
 func New(methods map[string]rpc.Method) (*Commands, error) {
 	for name, method := range methods {
 		words := strings.Fields(name)
@@ -126,7 +126,7 @@ func parse(name string, fields protoreflect.FieldDescriptors, args []string, std
 		if field.Kind() == protoreflect.BoolKind {
 			define = flags.BoolFunc
 		}
-		define(strings.ReplaceAll(string(field.Name()), "_", "-"), field.Kind().String(), func(text string) error {
+		define(flagName(field), field.Kind().String(), func(text string) error {
 			value, err := parseValue(field, text)
 			given[field] = value
 			return err
@@ -147,8 +147,16 @@ func parse(name string, fields protoreflect.FieldDescriptors, args []string, std
 	}, nil
 }
 
+func flagName(field protoreflect.FieldDescriptor) string {
+	return strings.ReplaceAll(string(field.Name()), "_", "-")
+}
+
 func supported(field protoreflect.FieldDescriptor) bool {
-	if field.Cardinality() == protoreflect.Repeated {
+	// A required field, which proto3 does not have, would need a check of its own.
+	if field.Cardinality() != protoreflect.Optional {
+		return false
+	}
+	if name := flagName(field); name == "h" || name == "help" || strings.HasPrefix(name, "-") {
 		return false
 	}
 	// The members of a oneof exclude each other, and flags cannot say so.
