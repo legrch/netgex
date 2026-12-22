@@ -166,6 +166,8 @@ type ReadResponse struct {
 	Content       string                 `protobuf:"bytes,1,opt,name=content,proto3" json:"content,omitempty"`
 	Size          uint64                 `protobuf:"varint,2,opt,name=size,proto3" json:"size,omitempty"`
 	Offset        *uint64                `protobuf:"varint,3,opt,name=offset,proto3,oneof" json:"offset,omitempty"`
+	Owner         string                 `protobuf:"bytes,4,opt,name=owner,proto3" json:"owner,omitempty"`
+	Detail        *ApplyResponse         `protobuf:"bytes,5,opt,name=detail,proto3" json:"detail,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -219,6 +221,20 @@ func (x *ReadResponse) GetOffset() uint64 {
 		return *x.Offset
 	}
 	return 0
+}
+
+func (x *ReadResponse) GetOwner() string {
+	if x != nil {
+		return x.Owner
+	}
+	return ""
+}
+
+func (x *ReadResponse) GetDetail() *ApplyResponse {
+	if x != nil {
+		return x.Detail
+	}
+	return nil
 }
 
 type ApplyRequest struct {
@@ -366,11 +382,13 @@ const file_testapi_proto_rawDesc = "" +
 	"\x05depth\x18\x05 \x01(\x05R\x05depth\x12\x16\n" +
 	"\x06hidden\x18\x06 \x01(\bR\x06hidden\x12+\n" +
 	"\x04mode\x18\a \x01(\x0e2\x17.netgex.testapi.v1.ModeR\x04modeB\t\n" +
-	"\a_offset\"d\n" +
+	"\a_offset\"\xb4\x01\n" +
 	"\fReadResponse\x12\x18\n" +
 	"\acontent\x18\x01 \x01(\tR\acontent\x12\x12\n" +
 	"\x04size\x18\x02 \x01(\x04R\x04size\x12\x1b\n" +
-	"\x06offset\x18\x03 \x01(\x04H\x00R\x06offset\x88\x01\x01B\t\n" +
+	"\x06offset\x18\x03 \x01(\x04H\x00R\x06offset\x88\x01\x01\x12\x14\n" +
+	"\x05owner\x18\x04 \x01(\tR\x05owner\x128\n" +
+	"\x06detail\x18\x05 \x01(\v2 .netgex.testapi.v1.ApplyResponseR\x06detailB\t\n" +
 	"\a_offset\"&\n" +
 	"\fApplyRequest\x12\x16\n" +
 	"\x06change\x18\x01 \x01(\tR\x06change\"+\n" +
@@ -411,19 +429,20 @@ var file_testapi_proto_goTypes = []any{
 }
 var file_testapi_proto_depIdxs = []int32{
 	0, // 0: netgex.testapi.v1.ReadRequest.mode:type_name -> netgex.testapi.v1.Mode
-	1, // 1: netgex.testapi.v1.Workspace.Read:input_type -> netgex.testapi.v1.ReadRequest
-	3, // 2: netgex.testapi.v1.Workspace.Apply:input_type -> netgex.testapi.v1.ApplyRequest
-	5, // 3: netgex.testapi.v1.Workspace.Search:input_type -> netgex.testapi.v1.SearchRequest
-	1, // 4: netgex.testapi.v1.Workspace.Watch:input_type -> netgex.testapi.v1.ReadRequest
-	2, // 5: netgex.testapi.v1.Workspace.Read:output_type -> netgex.testapi.v1.ReadResponse
-	4, // 6: netgex.testapi.v1.Workspace.Apply:output_type -> netgex.testapi.v1.ApplyResponse
-	2, // 7: netgex.testapi.v1.Workspace.Search:output_type -> netgex.testapi.v1.ReadResponse
-	2, // 8: netgex.testapi.v1.Workspace.Watch:output_type -> netgex.testapi.v1.ReadResponse
-	5, // [5:9] is the sub-list for method output_type
-	1, // [1:5] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	4, // 1: netgex.testapi.v1.ReadResponse.detail:type_name -> netgex.testapi.v1.ApplyResponse
+	1, // 2: netgex.testapi.v1.Workspace.Read:input_type -> netgex.testapi.v1.ReadRequest
+	3, // 3: netgex.testapi.v1.Workspace.Apply:input_type -> netgex.testapi.v1.ApplyRequest
+	5, // 4: netgex.testapi.v1.Workspace.Search:input_type -> netgex.testapi.v1.SearchRequest
+	1, // 5: netgex.testapi.v1.Workspace.Watch:input_type -> netgex.testapi.v1.ReadRequest
+	2, // 6: netgex.testapi.v1.Workspace.Read:output_type -> netgex.testapi.v1.ReadResponse
+	4, // 7: netgex.testapi.v1.Workspace.Apply:output_type -> netgex.testapi.v1.ApplyResponse
+	2, // 8: netgex.testapi.v1.Workspace.Search:output_type -> netgex.testapi.v1.ReadResponse
+	2, // 9: netgex.testapi.v1.Workspace.Watch:output_type -> netgex.testapi.v1.ReadResponse
+	6, // [6:10] is the sub-list for method output_type
+	2, // [2:6] is the sub-list for method input_type
+	2, // [2:2] is the sub-list for extension type_name
+	2, // [2:2] is the sub-list for extension extendee
+	0, // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_testapi_proto_init() }

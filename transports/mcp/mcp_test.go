@@ -1,0 +1,280 @@
+package mcp_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect/v2"
+	"github.com/modelcontextprotocol/go-sdk/auth"
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+	"google.golang.org/protobuf/reflect/protoreflect"
+
+	"github.com/legrch/netgex/errx"
+	"github.com/legrch/netgex/internal/testapi"
+	"github.com/legrch/netgex/internal/testapi/fake"
+	"github.com/legrch/netgex/internal/testapi/testapiconnect"
+	"github.com/legrch/netgex/rpc"
+	"github.com/legrch/netgex/transports/mcp"
+)
+
+const (
+	read   = testapiconnect.WorkspaceReadProcedure
+	apply  = testapiconnect.WorkspaceApplyProcedure
+	search = testapiconnect.WorkspaceSearchProcedure
+)
+
+type account struct{}
+
+var impl = &sdk.Implementation{Name: "test", Version: "0"}
+
+func bind(
+	t *testing.T, name func(protoreflect.MethodDescriptor) string, procedures ...string,
+) (workspace *fake.Workspace, methods map[string]rpc.Method) {
+	t.Helper()
+	srv := connect.NewServer()
+	workspace = &fake.Workspace{}
+	testapiconnect.RegisterWorkspaceHandler(srv, workspace)
+	workspace.OnRead = func(ctx context.Context, req *testapi.ReadRequest) (*testapi.ReadResponse, error) {
+		owner, _ := ctx.Value(account{}).(string)
+		return &testapi.ReadResponse{Content: "private", Offset: req.Offset, Owner: owner}, nil
+	}
+	methods, err := rpc.Bind(srv, name, procedures...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return workspace, methods
+}
+
+func byName(m protoreflect.MethodDescriptor) string { return strings.ToLower(string(m.Name())) }
+
+func asOne(ctx context.Context, _ *sdk.CallToolRequest) context.Context {
+	return context.WithValue(ctx, account{}, "one")
+}
+
+func connected(t *testing.T, server *sdk.Server) *sdk.ClientSession {
+	t.Helper()
+	ours, theirs := sdk.NewInMemoryTransports()
+	if _, err := server.Connect(t.Context(), ours, nil); err != nil {
+		t.Fatal(err)
+	}
+	session, err := sdk.NewClient(impl, nil).Connect(t.Context(), theirs, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	return session
+}
+
+func call(t *testing.T, session *sdk.ClientSession, tool string, args any) (text string, ok bool) {
+	t.Helper()
+	res, err := session.CallTool(t.Context(), &sdk.CallToolParams{Name: tool, Arguments: args})
+	if err != nil {
+		return err.Error(), false
+	}
+	return res.Content[0].(*sdk.TextContent).Text, !res.IsError
+}
+
+func TestAddRefuses(t *testing.T) {
+	good := mcp.Tool{Description: "Reads", Output: []string{"size"}, Session: asOne}
+	with := func(change func(*mcp.Tool)) map[string]mcp.Tool {
+		tool := good
+		change(&tool)
+		return map[string]mcp.Tool{"read": tool}
+	}
+	for name, tc := range map[string]struct {
+		public string
+		tools  map[string]mcp.Tool
+		want   string
+	}{
+		"no tool for a method": {"read", nil, "read: a tool needs"},
+		"no method for a tool": {"read", map[string]mcp.Tool{"read": good, "raed": good}, "the tool raed has no method"},
+		"no description":       {"read", with(func(x *mcp.Tool) { x.Description = "" }), "needs a description"},
+		"no output":            {"read", with(func(x *mcp.Tool) { x.Output = nil }), "needs a description"},
+		"no session":           {"read", with(func(x *mcp.Tool) { x.Session = nil }), "needs a description"},
+		"unknown output":       {"read", with(func(x *mcp.Tool) { x.Output = []string{"sise"} }), "no plain response field sise"},
+		"a message in output":  {"read", with(func(x *mcp.Tool) { x.Output = []string{"detail"} }), "no plain response field detail"},
+		"a name with a dot":    {"a.read", map[string]mcp.Tool{"a.read": good}, "a.read: not a name of a tool"},
+		"a name that is a lie": {strings.Repeat("r", 65), map[string]mcp.Tool{strings.Repeat("r", 65): good}, "not a name of a tool"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, methods := bind(t, func(protoreflect.MethodDescriptor) string { return tc.public }, read)
+			server := sdk.NewServer(impl, &sdk.ServerOptions{Capabilities: &sdk.ServerCapabilities{Tools: &sdk.ToolCapabilities{}}})
+			if err := mcp.Add(server, methods, tc.tools); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Add() = %v, want %q", err, tc.want)
+			}
+			list, err := connected(t, server).ListTools(t.Context(), nil)
+			if err != nil || len(list.Tools) != 0 {
+				t.Errorf("a refused Add left %d tools, %v", len(list.Tools), err)
+			}
+		})
+	}
+	if err := mcp.Add(sdk.NewServer(impl, nil), map[string]rpc.Method{"read": {}}, map[string]mcp.Tool{"read": good}); err == nil {
+		t.Error("Add() took a method that is not bound")
+	}
+}
+
+func TestTools(t *testing.T) {
+	workspace, methods := bind(t, byName, read, apply, search)
+	server := sdk.NewServer(impl, nil)
+	err := mcp.Add(server, methods, map[string]mcp.Tool{
+		"read":   {Description: "Reads", Output: []string{"size", "offset", "owner"}, Session: asOne},
+		"apply":  {Description: "Applies", Output: []string{"revision"}, Session: asOne},
+		"search": {Description: "Searches", Output: []string{"size"}, Session: asOne},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := connected(t, server)
+
+	list, err := session.ListTools(t.Context(), nil)
+	if err != nil || len(list.Tools) != 3 {
+		t.Fatalf("ListTools() = %v, %v", list, err)
+	}
+	for _, tool := range list.Tools {
+		if tool.Annotations == nil || tool.Annotations.ReadOnlyHint != (tool.Name == "read") {
+			t.Errorf("%s: annotations %+v", tool.Name, tool.Annotations)
+		}
+		schema, err := json.Marshal(tool.InputSchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]string{
+			"read": `{"additionalProperties":false,"properties":{"depth":{"type":"integer"},"hidden":{"type":"boolean"},` +
+				`"length":{"minimum":0,"type":"integer"},"mode":{"enum":["MODE_UNSPECIFIED","MODE_FAST"],"type":"string"},` +
+				`"offset":{"pattern":"^[0-9]{1,20}$","type":"string"},"since":{"pattern":"^-?[0-9]{1,19}$","type":"string"},` +
+				`"workspaceId":{"type":"string"}},"type":"object"}`,
+			"apply":  `{"additionalProperties":false,"properties":{"change":{"type":"string"}},"type":"object"}`,
+			"search": `{"additionalProperties":false,"properties":{"words":{"items":{"type":"string"},"type":"array"}},"type":"object"}`,
+		}[tool.Name]
+		if string(schema) != want {
+			t.Errorf("%s: schema %s", tool.Name, schema)
+		}
+	}
+
+	private := errors.New("password=1")
+	for name, tc := range map[string]struct {
+		tool string
+		args any
+		err  error // of apply
+		want string
+		ok   bool
+		ran  int64
+	}{
+		"only listed fields":  {"read", map[string]any{"offset": "0"}, nil, `{"offset":"0","owner":"one","size":"0"}`, true, 1},
+		"no arguments":        {"read", nil, nil, `{"owner":"one","size":"0"}`, true, 1},
+		"a list":              {"search", map[string]any{"words": []string{"a"}}, nil, `{"size":"0"}`, true, 1},
+		"an extra argument":   {"read", map[string]any{"account": "two"}, nil, "invalid arguments", false, 0},
+		"a wrong type":        {"read", map[string]any{"hidden": "yes"}, nil, "invalid arguments", false, 0},
+		"a classified error":  {"apply", nil, errx.New(errx.Forbidden, "access denied").Cause(private), "access denied", false, 1},
+		"an unexpected error": {"apply", nil, private, "internal error", false, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			workspace.Calls.Store(0)
+			workspace.OnApply = func(context.Context, *testapi.ApplyRequest) (*testapi.ApplyResponse, error) { return nil, tc.err }
+			text, ok := call(t, session, tc.tool, tc.args)
+			if text != tc.want || ok != tc.ok || workspace.Calls.Load() != tc.ran {
+				t.Errorf("call = %q, %v, ran %d times", text, ok, workspace.Calls.Load())
+			}
+		})
+	}
+}
+
+// Over HTTP the caller is the one the token names. Two accounts call at once, and a
+// token that was revoked stops at once.
+func TestToolsOverHTTP(t *testing.T) {
+	workspace, methods := bind(t, byName, read)
+	server := sdk.NewServer(impl, nil)
+	err := mcp.Add(server, methods, map[string]mcp.Tool{"read": {Description: "Reads", Output: []string{"owner"},
+		Session: func(ctx context.Context, req *sdk.CallToolRequest) context.Context {
+			return context.WithValue(ctx, account{}, req.Extra.TokenInfo.UserID)
+		}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var revoked sync.Map
+	verify := func(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
+		if _, gone := revoked.Load(token); gone || token == "" {
+			return nil, auth.ErrInvalidToken
+		}
+		return &auth.TokenInfo{UserID: "owner of " + token, Expiration: time.Now().Add(time.Hour)}, nil
+	}
+	handler := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return server }, &sdk.StreamableHTTPOptions{Stateless: true})
+	ts := httptest.NewServer(auth.RequireBearerToken(verify, nil)(handler))
+	t.Cleanup(ts.Close)
+	dial := func(token string) (*sdk.ClientSession, error) {
+		return sdk.NewClient(impl, nil).Connect(t.Context(), &sdk.StreamableClientTransport{
+			Endpoint: ts.URL, MaxRetries: -1, DisableStandaloneSSE: true, HTTPClient: &http.Client{Transport: bearer(token)},
+		}, nil)
+	}
+
+	if _, err := dial(""); err == nil {
+		t.Error("a client without a token connected")
+	}
+	sessions := map[string]*sdk.ClientSession{}
+	for _, token := range []string{"a", "b"} {
+		session, err := dial(token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = session.Close() })
+		sessions[token] = session
+	}
+	var wg sync.WaitGroup
+	for token, session := range sessions {
+		for range 10 {
+			wg.Go(func() {
+				if text, ok := call(t, session, "read", nil); !ok || text != `{"owner":"owner of `+token+`"}` {
+					t.Errorf("%s got %s", token, text)
+				}
+			})
+		}
+	}
+	wg.Wait()
+
+	rawCalls(t, ts.URL)
+
+	ran := workspace.Calls.Load()
+	revoked.Store("b", true)
+	if text, ok := call(t, sessions["b"], "read", nil); ok || workspace.Calls.Load() != ran {
+		t.Errorf("after the token was revoked: %s", text)
+	}
+}
+
+// The SDK's client always sends arguments. Others leave them out or send null.
+func rawCalls(t *testing.T, url string) {
+	t.Helper()
+	for _, params := range []string{`{"name":"read"}`, `{"name":"read","arguments":null}`} {
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":` + params + `}`
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		res, err := (&http.Client{Transport: bearer("a")}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		answer, err := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		if err != nil || !strings.Contains(string(answer), `"structuredContent":{"owner":"owner of a"}`) {
+			t.Errorf("%s: %s, %v", params, answer, err)
+		}
+	}
+}
+
+type bearer string
+
+func (b bearer) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", "Bearer "+string(b))
+	return http.DefaultTransport.RoundTrip(r)
+}
