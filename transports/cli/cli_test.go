@@ -126,12 +126,12 @@ func TestRun(t *testing.T) {
 	}{
 		"every kind of flag": {
 			"plan show --workspace-id w1 --offset 0 --length 4294967295 --since -9 --depth=-2 --hidden --mode MODE_FAST", cli.OK,
-			`{"content":"<a> b","size":"0","offset":"0"}` + "\n", "", 1,
+			`{"content":"<a> b","size":"0","offset":"0","owner":""}` + "\n", "", 1,
 			&testapi.ReadRequest{
 				WorkspaceId: "w1", Offset: new(uint64(0)), Length: 4294967295, Since: -9, Depth: -2, Hidden: true, Mode: testapi.Mode_MODE_FAST,
 			},
 		},
-		"no flags":           {"plan show", cli.OK, `{"content":"<a> b","size":"0"}` + "\n", "", 1, &testapi.ReadRequest{}},
+		"no flags":           {"plan show", cli.OK, `{"content":"<a> b","size":"0","owner":""}` + "\n", "", 1, &testapi.ReadRequest{}},
 		"shorter name":       {"plan", cli.OK, `{"revision":"1"}` + "\n", "", 1, nil},
 		"help":               {"plan show --help", cli.OK, "", usage, 0, nil},
 		"nothing":            {"", cli.Usage, "", "  plan\n  plan show\n", 0, nil},

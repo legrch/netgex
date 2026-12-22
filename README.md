@@ -333,7 +333,7 @@ if errors.Is(err, errBusy) { // errBusy, errBulk and their occurrences
 
 `errors.As` also looks into the branches of an error with several causes, which
 the mapper does not. To find a classified error by the mapper's rule, use
-`errx.Find(err)`. It is step 3 and 4 of the order below: the mapper first
+`errx.Find(err)`. It is steps 3 and 4 of the order below: the mapper first
 preserves an outermost `GRPCStatus()` and answers for neutral methods, and
 `Find` knows neither.
 
@@ -390,14 +390,20 @@ positive; a negative delay panics while `Define` applies the option. Keep
 causes and sensitive data out of public messages and metadata.
 ### One method on several transports
 
-A method written once can serve a pipe, a command line and a test through the
-same interceptors. The registry is `connect.Server` of
+A method written once can serve a pipe, a command line, an assistant and a test
+through the same interceptors. The registry is `connect.Server` of
 [connect-go v2](https://github.com/connectrpc/connect-go), and
 `protoc-gen-connect-go` generates the registration. This does not change
 `server.Server`; the two can run side by side.
 
 ```go
-srv := connect.NewServer(auth, audit) // interceptors, the first is the outermost
+srv := connect.NewServer( // the first interceptor is the outermost
+	recovery.New(logPanic), // a panic of anything below
+	observe.New(logCall),   // every call once, refused ones too
+	recovery.New(logPanic), // so that observe sees a panic of what follows
+	deadlines,              // from deadline.New(policy), it sends the response
+	auth, access,           // your own
+)
 billingv1connect.RegisterBillingHandler(srv, billing)
 
 methods, err := rpc.Bind(srv, commandName, billingv1connect.BillingGetPlanProcedure)
@@ -422,9 +428,42 @@ os.Exit(commands.Run(ctx, os.Args[1:], os.Stdout, os.Stderr))
   effect is for the application to say: after an error it did not classify, such
   as a deadline, treat the outcome as unknown.
 - Interceptors run before the request is decoded, so a refused caller learns
-  nothing about its request. Install a recovery interceptor of your own: `rpc`
-  does not recover a panic.
-- `cli` exits with 0 for success, 1 for a failure and 2 for a wrong command line.
+  nothing about its request.
+- The interceptors in `interceptors/` are optional, and `rpc` installs none of
+  them: without `recovery` a panic ends the process. They keep no log and no
+  metric of their own. The functions you pass get the original error, whose text
+  is private.
+- `cli` exits with 0 for success, 1 for a failure and 64 for a wrong command line,
+  when nothing ran. It does not use 2, the exit code of a Go program that panics.
+
+`transports/mcp` offers methods to assistants through the
+[official MCP SDK](https://github.com/modelcontextprotocol/go-sdk). You create
+the SDK's server and choose its connection, stdio or HTTP:
+
+```go
+err := mcp.Add(server, methods, map[string]mcp.Tool{
+	"get_plan": {
+		Description: "Shows the plan of the signed-in account.",
+		Output:      []string{"plan", "seats"}, // nothing else leaves the process
+		Session: func(ctx context.Context, req *sdk.CallToolRequest) context.Context {
+			if req.Extra == nil || req.Extra.TokenInfo == nil {
+				return ctx // no account, so the access interceptor refuses
+			}
+			return withAccount(ctx, req.Extra.TokenInfo.UserID)
+		},
+	},
+}, logPanic)
+```
+
+- Over HTTP, put `auth.RequireBearerToken` of the SDK in front of its handler: it
+  verifies the token on every request and fills `TokenInfo`. Over stdio there is
+  no token, and the caller is the account the process was started for.
+- Take the caller from the process or from a verified token, never from an
+  argument: the assistant writes the arguments. Check access in an interceptor or
+  in the method, as for any other transport.
+- A tool is marked read-only when its method declares `idempotency_level =
+  NO_SIDE_EFFECTS`. That is a hint. If a tool must not write, give it a method
+  that does not write, and test that.
 
 ### gRPC deadlines
 

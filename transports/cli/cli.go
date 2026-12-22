@@ -26,9 +26,9 @@ import (
 
 // Exit codes of Run.
 const (
-	OK     = 0 // the method succeeded and its response is on stdout
-	Failed = 1 // the method was refused or failed, or its response was not written
-	Usage  = 2 // the command line is wrong and nothing ran
+	OK     = 0  // the method succeeded and its response is on stdout
+	Failed = 1  // the method was refused or failed, or its response was not written
+	Usage  = 64 // the command line is wrong and nothing ran; not 2, which a Go program that panics exits with
 )
 
 // Commands are the methods a program offers on its command line.
