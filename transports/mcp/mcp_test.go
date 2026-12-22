@@ -261,6 +261,50 @@ func TestPanicsOutsideTheInterceptors(t *testing.T) {
 	}
 }
 
+// A tool with an empty request, whose caller is decided before the method runs.
+func TestAccessIsDecidedBeforeTheMethod(t *testing.T) {
+	denied := errx.New(errx.Forbidden, "access denied")
+	access := func(next connect.ServerFunc) connect.ServerFunc {
+		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
+			if ctx.Value(account{}) != "one" {
+				return denied
+			}
+			return next(ctx, spec, stream)
+		}
+	}
+	for name, tc := range map[string]struct {
+		session func(context.Context, *sdk.CallToolRequest) context.Context
+		args    any
+		want    string
+		ran     int64
+	}{
+		"allowed": {asOne, nil, `{"plan":"free"}`, 1},
+		"another account": {func(ctx context.Context, _ *sdk.CallToolRequest) context.Context {
+			return context.WithValue(ctx, account{}, "two")
+		}, nil, "access denied", 0},
+		"no account":               {func(ctx context.Context, _ *sdk.CallToolRequest) context.Context { return ctx }, nil, "access denied", 0},
+		"account in the arguments": {asOne, map[string]any{"account": "two"}, "invalid arguments", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			accounts := &fake.Account{}
+			srv := connect.NewServer(access)
+			testapiconnect.RegisterAccountHandler(srv, accounts)
+			methods, err := rpc.Bind(srv, byName, testapiconnect.AccountShowProcedure)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := sdk.NewServer(impl, nil)
+			tools := map[string]mcp.Tool{"show": {Description: "Shows the plan", Output: []string{"plan"}, Session: tc.session}}
+			if err := mcp.Add(server, methods, tools, noPanic(t)); err != nil {
+				t.Fatal(err)
+			}
+			if text, _ := call(t, connected(t, server), "show", tc.args); text != tc.want || accounts.Calls.Load() != tc.ran {
+				t.Errorf("call = %q, ran %d times", text, accounts.Calls.Load())
+			}
+		})
+	}
+}
+
 // The action took effect. A field that nobody offered must not turn that into an
 // internal error.
 func TestAnUnlistedFieldCannotFailTheCall(t *testing.T) {

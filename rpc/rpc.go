@@ -77,7 +77,7 @@ func Bind(srv *connect.Server, name func(protoreflect.MethodDescriptor) string, 
 // typed request; it runs when the method asks for the request, so a call that an
 // interceptor refuses is never decoded. info describes the caller to interceptors
 // and handlers, may be nil, and is only read. What a method puts in the response
-// headers and trailers is dropped: these transports have none.
+// headers and trailers is dropped; see CallWithHeaders.
 //
 // When an interceptor gives up on a method and returns first, the call is over:
 // decode does not run after Call returned, and a method that had not received its
@@ -85,19 +85,38 @@ func Bind(srv *connect.Server, name func(protoreflect.MethodDescriptor) string, 
 //
 // The response belongs to the method, which may keep it: do not change it.
 func (m Method) Call(ctx context.Context, info *connect.CallInfo, decode func(proto.Message) error) (proto.Message, error) {
-	if m.srv == nil {
-		return nil, errors.New("rpc: the method is not bound")
-	}
-	stream := &unary{decode: decode}
-	err := m.srv.Call(ctx, m.spec.Procedure, m.callInfo(info), stream)
-	response := stream.end()
+	resp, err := m.CallWithHeaders(ctx, info, decode)
 	if err != nil {
 		return nil, err
 	}
-	if response == nil {
+	return resp.Message, nil
+}
+
+// Response is what a method answered.
+type Response struct {
+	Message proto.Message
+	// Header and Trailer are what the method set in the connect.CallInfo of its
+	// context. An error comes without them: the method may still run then.
+	Header, Trailer *connect.Header
+}
+
+// CallWithHeaders is Call for a transport that has response headers.
+func (m Method) CallWithHeaders(
+	ctx context.Context, info *connect.CallInfo, decode func(proto.Message) error,
+) (*Response, error) {
+	if m.srv == nil {
+		return nil, errors.New("rpc: the method is not bound")
+	}
+	stream, own := &unary{decode: decode}, m.callInfo(info)
+	err := m.srv.Call(ctx, m.spec.Procedure, own, stream)
+	message := stream.end()
+	if err != nil {
+		return nil, err
+	}
+	if message == nil {
 		return nil, fmt.Errorf("rpc: %s returned neither a response nor an error", m.spec.Procedure)
 	}
-	return response, nil
+	return &Response{Message: message, Header: own.ResponseHeader(), Trailer: own.ResponseTrailer()}, nil
 }
 
 // callInfo gives the call its own copy, which an abandoned method may go on

@@ -1,9 +1,11 @@
-// Package fake implements the service of testapi and records what happened.
+// Package fake implements the services of testapi and records what happened.
 package fake
 
 import (
 	"context"
 	"sync/atomic"
+
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/legrch/netgex/internal/testapi"
 	"github.com/legrch/netgex/internal/testapi/testapiconnect"
@@ -45,4 +47,31 @@ func (w *Workspace) Search(context.Context, *testapi.SearchRequest) (*testapi.Re
 func (w *Workspace) Watch(context.Context, *testapi.ReadRequest, testapiconnect.WorkspaceWatchServerStream) error {
 	w.Calls.Add(1)
 	return nil
+}
+
+// Account implements the service, for connect and for grpc-go alike. Its hooks may
+// be nil.
+type Account struct {
+	Calls atomic.Int64
+	// OnShow and OnRename replace the answer of a method.
+	OnShow   func(context.Context) (*testapi.AccountResponse, error)
+	OnRename func(context.Context, *testapi.RenameRequest) (*testapi.AccountResponse, error)
+}
+
+// Show implements the service.
+func (a *Account) Show(ctx context.Context, _ *emptypb.Empty) (*testapi.AccountResponse, error) {
+	a.Calls.Add(1)
+	if a.OnShow != nil {
+		return a.OnShow(ctx)
+	}
+	return &testapi.AccountResponse{Name: "one", Plan: "free"}, nil
+}
+
+// Rename implements the service.
+func (a *Account) Rename(ctx context.Context, req *testapi.RenameRequest) (*testapi.AccountResponse, error) {
+	a.Calls.Add(1)
+	if a.OnRename != nil {
+		return a.OnRename(ctx, req)
+	}
+	return &testapi.AccountResponse{Name: req.GetName(), Plan: "free"}, nil
 }

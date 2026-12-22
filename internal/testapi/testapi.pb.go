@@ -11,6 +11,7 @@ package testapi
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	emptypb "google.golang.org/protobuf/types/known/emptypb"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
@@ -69,6 +70,102 @@ func (Mode) EnumDescriptor() ([]byte, []int) {
 	return file_testapi_proto_rawDescGZIP(), []int{0}
 }
 
+type RenameRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RenameRequest) Reset() {
+	*x = RenameRequest{}
+	mi := &file_testapi_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RenameRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RenameRequest) ProtoMessage() {}
+
+func (x *RenameRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_testapi_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RenameRequest.ProtoReflect.Descriptor instead.
+func (*RenameRequest) Descriptor() ([]byte, []int) {
+	return file_testapi_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *RenameRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+type AccountResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Plan          string                 `protobuf:"bytes,2,opt,name=plan,proto3" json:"plan,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AccountResponse) Reset() {
+	*x = AccountResponse{}
+	mi := &file_testapi_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AccountResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AccountResponse) ProtoMessage() {}
+
+func (x *AccountResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_testapi_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AccountResponse.ProtoReflect.Descriptor instead.
+func (*AccountResponse) Descriptor() ([]byte, []int) {
+	return file_testapi_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *AccountResponse) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *AccountResponse) GetPlan() string {
+	if x != nil {
+		return x.Plan
+	}
+	return ""
+}
+
 type ReadRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	WorkspaceId   string                 `protobuf:"bytes,1,opt,name=workspace_id,json=workspaceId,proto3" json:"workspace_id,omitempty"`
@@ -84,7 +181,7 @@ type ReadRequest struct {
 
 func (x *ReadRequest) Reset() {
 	*x = ReadRequest{}
-	mi := &file_testapi_proto_msgTypes[0]
+	mi := &file_testapi_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -96,7 +193,7 @@ func (x *ReadRequest) String() string {
 func (*ReadRequest) ProtoMessage() {}
 
 func (x *ReadRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_testapi_proto_msgTypes[0]
+	mi := &file_testapi_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -109,7 +206,7 @@ func (x *ReadRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadRequest.ProtoReflect.Descriptor instead.
 func (*ReadRequest) Descriptor() ([]byte, []int) {
-	return file_testapi_proto_rawDescGZIP(), []int{0}
+	return file_testapi_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *ReadRequest) GetWorkspaceId() string {
@@ -174,7 +271,7 @@ type ReadResponse struct {
 
 func (x *ReadResponse) Reset() {
 	*x = ReadResponse{}
-	mi := &file_testapi_proto_msgTypes[1]
+	mi := &file_testapi_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -186,7 +283,7 @@ func (x *ReadResponse) String() string {
 func (*ReadResponse) ProtoMessage() {}
 
 func (x *ReadResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_testapi_proto_msgTypes[1]
+	mi := &file_testapi_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -199,7 +296,7 @@ func (x *ReadResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadResponse.ProtoReflect.Descriptor instead.
 func (*ReadResponse) Descriptor() ([]byte, []int) {
-	return file_testapi_proto_rawDescGZIP(), []int{1}
+	return file_testapi_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *ReadResponse) GetContent() string {
@@ -246,7 +343,7 @@ type ApplyRequest struct {
 
 func (x *ApplyRequest) Reset() {
 	*x = ApplyRequest{}
-	mi := &file_testapi_proto_msgTypes[2]
+	mi := &file_testapi_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -258,7 +355,7 @@ func (x *ApplyRequest) String() string {
 func (*ApplyRequest) ProtoMessage() {}
 
 func (x *ApplyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_testapi_proto_msgTypes[2]
+	mi := &file_testapi_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -271,7 +368,7 @@ func (x *ApplyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyRequest.ProtoReflect.Descriptor instead.
 func (*ApplyRequest) Descriptor() ([]byte, []int) {
-	return file_testapi_proto_rawDescGZIP(), []int{2}
+	return file_testapi_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *ApplyRequest) GetChange() string {
@@ -290,7 +387,7 @@ type ApplyResponse struct {
 
 func (x *ApplyResponse) Reset() {
 	*x = ApplyResponse{}
-	mi := &file_testapi_proto_msgTypes[3]
+	mi := &file_testapi_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -302,7 +399,7 @@ func (x *ApplyResponse) String() string {
 func (*ApplyResponse) ProtoMessage() {}
 
 func (x *ApplyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_testapi_proto_msgTypes[3]
+	mi := &file_testapi_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -315,7 +412,7 @@ func (x *ApplyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyResponse.ProtoReflect.Descriptor instead.
 func (*ApplyResponse) Descriptor() ([]byte, []int) {
-	return file_testapi_proto_rawDescGZIP(), []int{3}
+	return file_testapi_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ApplyResponse) GetRevision() uint64 {
@@ -334,7 +431,7 @@ type SearchRequest struct {
 
 func (x *SearchRequest) Reset() {
 	*x = SearchRequest{}
-	mi := &file_testapi_proto_msgTypes[4]
+	mi := &file_testapi_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -346,7 +443,7 @@ func (x *SearchRequest) String() string {
 func (*SearchRequest) ProtoMessage() {}
 
 func (x *SearchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_testapi_proto_msgTypes[4]
+	mi := &file_testapi_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -359,7 +456,7 @@ func (x *SearchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchRequest.ProtoReflect.Descriptor instead.
 func (*SearchRequest) Descriptor() ([]byte, []int) {
-	return file_testapi_proto_rawDescGZIP(), []int{4}
+	return file_testapi_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *SearchRequest) GetWords() []string {
@@ -373,7 +470,12 @@ var File_testapi_proto protoreflect.FileDescriptor
 
 const file_testapi_proto_rawDesc = "" +
 	"\n" +
-	"\rtestapi.proto\x12\x11netgex.testapi.v1\"\xe1\x01\n" +
+	"\rtestapi.proto\x12\x11netgex.testapi.v1\x1a\x1bgoogle/protobuf/empty.proto\"#\n" +
+	"\rRenameRequest\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\"9\n" +
+	"\x0fAccountResponse\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
+	"\x04plan\x18\x02 \x01(\tR\x04plan\"\xe1\x01\n" +
 	"\vReadRequest\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x1b\n" +
 	"\x06offset\x18\x02 \x01(\x04H\x00R\x06offset\x88\x01\x01\x12\x16\n" +
@@ -403,7 +505,10 @@ const file_testapi_proto_rawDesc = "" +
 	"\x04Read\x12\x1e.netgex.testapi.v1.ReadRequest\x1a\x1f.netgex.testapi.v1.ReadResponse\"\x03\x90\x02\x01\x12J\n" +
 	"\x05Apply\x12\x1f.netgex.testapi.v1.ApplyRequest\x1a .netgex.testapi.v1.ApplyResponse\x12K\n" +
 	"\x06Search\x12 .netgex.testapi.v1.SearchRequest\x1a\x1f.netgex.testapi.v1.ReadResponse\x12J\n" +
-	"\x05Watch\x12\x1e.netgex.testapi.v1.ReadRequest\x1a\x1f.netgex.testapi.v1.ReadResponse0\x01B3Z1github.com/legrch/netgex/internal/testapi;testapib\x06proto3"
+	"\x05Watch\x12\x1e.netgex.testapi.v1.ReadRequest\x1a\x1f.netgex.testapi.v1.ReadResponse0\x012\xa2\x01\n" +
+	"\aAccount\x12G\n" +
+	"\x04Show\x12\x16.google.protobuf.Empty\x1a\".netgex.testapi.v1.AccountResponse\"\x03\x90\x02\x01\x12N\n" +
+	"\x06Rename\x12 .netgex.testapi.v1.RenameRequest\x1a\".netgex.testapi.v1.AccountResponseB3Z1github.com/legrch/netgex/internal/testapi;testapib\x06proto3"
 
 var (
 	file_testapi_proto_rawDescOnce sync.Once
@@ -418,28 +523,35 @@ func file_testapi_proto_rawDescGZIP() []byte {
 }
 
 var file_testapi_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_testapi_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_testapi_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_testapi_proto_goTypes = []any{
-	(Mode)(0),             // 0: netgex.testapi.v1.Mode
-	(*ReadRequest)(nil),   // 1: netgex.testapi.v1.ReadRequest
-	(*ReadResponse)(nil),  // 2: netgex.testapi.v1.ReadResponse
-	(*ApplyRequest)(nil),  // 3: netgex.testapi.v1.ApplyRequest
-	(*ApplyResponse)(nil), // 4: netgex.testapi.v1.ApplyResponse
-	(*SearchRequest)(nil), // 5: netgex.testapi.v1.SearchRequest
+	(Mode)(0),               // 0: netgex.testapi.v1.Mode
+	(*RenameRequest)(nil),   // 1: netgex.testapi.v1.RenameRequest
+	(*AccountResponse)(nil), // 2: netgex.testapi.v1.AccountResponse
+	(*ReadRequest)(nil),     // 3: netgex.testapi.v1.ReadRequest
+	(*ReadResponse)(nil),    // 4: netgex.testapi.v1.ReadResponse
+	(*ApplyRequest)(nil),    // 5: netgex.testapi.v1.ApplyRequest
+	(*ApplyResponse)(nil),   // 6: netgex.testapi.v1.ApplyResponse
+	(*SearchRequest)(nil),   // 7: netgex.testapi.v1.SearchRequest
+	(*emptypb.Empty)(nil),   // 8: google.protobuf.Empty
 }
 var file_testapi_proto_depIdxs = []int32{
 	0, // 0: netgex.testapi.v1.ReadRequest.mode:type_name -> netgex.testapi.v1.Mode
-	4, // 1: netgex.testapi.v1.ReadResponse.detail:type_name -> netgex.testapi.v1.ApplyResponse
-	1, // 2: netgex.testapi.v1.Workspace.Read:input_type -> netgex.testapi.v1.ReadRequest
-	3, // 3: netgex.testapi.v1.Workspace.Apply:input_type -> netgex.testapi.v1.ApplyRequest
-	5, // 4: netgex.testapi.v1.Workspace.Search:input_type -> netgex.testapi.v1.SearchRequest
-	1, // 5: netgex.testapi.v1.Workspace.Watch:input_type -> netgex.testapi.v1.ReadRequest
-	2, // 6: netgex.testapi.v1.Workspace.Read:output_type -> netgex.testapi.v1.ReadResponse
-	4, // 7: netgex.testapi.v1.Workspace.Apply:output_type -> netgex.testapi.v1.ApplyResponse
-	2, // 8: netgex.testapi.v1.Workspace.Search:output_type -> netgex.testapi.v1.ReadResponse
-	2, // 9: netgex.testapi.v1.Workspace.Watch:output_type -> netgex.testapi.v1.ReadResponse
-	6, // [6:10] is the sub-list for method output_type
-	2, // [2:6] is the sub-list for method input_type
+	6, // 1: netgex.testapi.v1.ReadResponse.detail:type_name -> netgex.testapi.v1.ApplyResponse
+	3, // 2: netgex.testapi.v1.Workspace.Read:input_type -> netgex.testapi.v1.ReadRequest
+	5, // 3: netgex.testapi.v1.Workspace.Apply:input_type -> netgex.testapi.v1.ApplyRequest
+	7, // 4: netgex.testapi.v1.Workspace.Search:input_type -> netgex.testapi.v1.SearchRequest
+	3, // 5: netgex.testapi.v1.Workspace.Watch:input_type -> netgex.testapi.v1.ReadRequest
+	8, // 6: netgex.testapi.v1.Account.Show:input_type -> google.protobuf.Empty
+	1, // 7: netgex.testapi.v1.Account.Rename:input_type -> netgex.testapi.v1.RenameRequest
+	4, // 8: netgex.testapi.v1.Workspace.Read:output_type -> netgex.testapi.v1.ReadResponse
+	6, // 9: netgex.testapi.v1.Workspace.Apply:output_type -> netgex.testapi.v1.ApplyResponse
+	4, // 10: netgex.testapi.v1.Workspace.Search:output_type -> netgex.testapi.v1.ReadResponse
+	4, // 11: netgex.testapi.v1.Workspace.Watch:output_type -> netgex.testapi.v1.ReadResponse
+	2, // 12: netgex.testapi.v1.Account.Show:output_type -> netgex.testapi.v1.AccountResponse
+	2, // 13: netgex.testapi.v1.Account.Rename:output_type -> netgex.testapi.v1.AccountResponse
+	8, // [8:14] is the sub-list for method output_type
+	2, // [2:8] is the sub-list for method input_type
 	2, // [2:2] is the sub-list for extension type_name
 	2, // [2:2] is the sub-list for extension extendee
 	0, // [0:2] is the sub-list for field type_name
@@ -450,17 +562,17 @@ func file_testapi_proto_init() {
 	if File_testapi_proto != nil {
 		return
 	}
-	file_testapi_proto_msgTypes[0].OneofWrappers = []any{}
-	file_testapi_proto_msgTypes[1].OneofWrappers = []any{}
+	file_testapi_proto_msgTypes[2].OneofWrappers = []any{}
+	file_testapi_proto_msgTypes[3].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_testapi_proto_rawDesc), len(file_testapi_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   5,
+			NumMessages:   7,
 			NumExtensions: 0,
-			NumServices:   1,
+			NumServices:   2,
 		},
 		GoTypes:           file_testapi_proto_goTypes,
 		DependencyIndexes: file_testapi_proto_depIdxs,

@@ -9,12 +9,15 @@ import (
 	connect "connectrpc.com/connect/v2"
 	context "context"
 	testapi "github.com/legrch/netgex/internal/testapi"
+	emptypb "google.golang.org/protobuf/types/known/emptypb"
 	sync "sync"
 )
 
 const (
 	// WorkspaceName is the fully-qualified name of the Workspace service.
 	WorkspaceName = "netgex.testapi.v1.Workspace"
+	// AccountName is the fully-qualified name of the Account service.
+	AccountName = "netgex.testapi.v1.Account"
 )
 
 // These constants are the procedure names of the RPCs defined in this package. They're exposed at
@@ -33,6 +36,10 @@ const (
 	WorkspaceSearchProcedure = "/netgex.testapi.v1.Workspace/Search"
 	// WorkspaceWatchProcedure is the procedure name of the Workspace's Watch RPC.
 	WorkspaceWatchProcedure = "/netgex.testapi.v1.Workspace/Watch"
+	// AccountShowProcedure is the procedure name of the Account's Show RPC.
+	AccountShowProcedure = "/netgex.testapi.v1.Account/Show"
+	// AccountRenameProcedure is the procedure name of the Account's Rename RPC.
+	AccountRenameProcedure = "/netgex.testapi.v1.Account/Rename"
 )
 
 var (
@@ -243,4 +250,110 @@ func (h workspaceHandler) watch(ctx context.Context, _ connect.Spec, stream conn
 		return err
 	}
 	return h.svc.Watch(ctx, &req, WorkspaceWatchServerStream{stream: stream})
+}
+
+var (
+	accountShowSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           testapi.File_testapi_proto.Services().ByName("Account").Methods().ByName("Show"),
+			Procedure:        AccountShowProcedure,
+			IdempotencyLevel: connect.IdempotencyNoSideEffects,
+		}
+	})
+	accountRenameSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     testapi.File_testapi_proto.Services().ByName("Account").Methods().ByName("Rename"),
+			Procedure:  AccountRenameProcedure,
+		}
+	})
+)
+
+// AccountClient is a client for the netgex.testapi.v1.Account service.
+type AccountClient interface {
+	// Show has an empty request and no effect.
+	Show(context.Context, *emptypb.Empty) (*testapi.AccountResponse, error)
+	// Rename has an effect.
+	Rename(context.Context, *testapi.RenameRequest) (*testapi.AccountResponse, error)
+}
+
+// NewAccountClient constructs a client for the netgex.testapi.v1.Account service. Multiple service
+// clients may share a single connect.Client.
+func NewAccountClient(client *connect.Client) AccountClient {
+	return &accountClient{client: client}
+}
+
+// AccountHandler is an implementation of the netgex.testapi.v1.Account service.
+type AccountHandler interface {
+	// Show has an empty request and no effect.
+	Show(context.Context, *emptypb.Empty) (*testapi.AccountResponse, error)
+	// Rename has an effect.
+	Rename(context.Context, *testapi.RenameRequest) (*testapi.AccountResponse, error)
+}
+
+// RegisterAccountHandler registers svc as the netgex.testapi.v1.Account implementation on server.
+func RegisterAccountHandler(server *connect.Server, svc AccountHandler) {
+	adapter := accountHandler{svc: svc}
+	server.Register(
+		connect.Method{Spec: accountShowSpec(), Handler: adapter.show},
+		connect.Method{Spec: accountRenameSpec(), Handler: adapter.rename},
+	)
+}
+
+// UnimplementedAccountHandler returns CodeUnimplemented from all methods.
+type UnimplementedAccountHandler struct{}
+
+func (UnimplementedAccountHandler) Show(context.Context, *emptypb.Empty) (*testapi.AccountResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "netgex.testapi.v1.Account.Show is not implemented")
+}
+
+func (UnimplementedAccountHandler) Rename(context.Context, *testapi.RenameRequest) (*testapi.AccountResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "netgex.testapi.v1.Account.Rename is not implemented")
+}
+
+type accountClient struct {
+	client *connect.Client
+}
+
+func (c *accountClient) Show(ctx context.Context, req *emptypb.Empty) (*testapi.AccountResponse, error) {
+	var res testapi.AccountResponse
+	if err := c.client.CallUnary(ctx, accountShowSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *accountClient) Rename(ctx context.Context, req *testapi.RenameRequest) (*testapi.AccountResponse, error) {
+	var res testapi.AccountResponse
+	if err := c.client.CallUnary(ctx, accountRenameSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+type accountHandler struct{ svc AccountHandler }
+
+func (h accountHandler) show(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req emptypb.Empty
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.Show(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h accountHandler) rename(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req testapi.RenameRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.Rename(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
 }

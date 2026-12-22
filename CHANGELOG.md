@@ -21,8 +21,16 @@ the minimum versions of the `golang.org/x` modules; a program links it only with
 - `transports/cli` runs such methods as commands, with the fields of the request as flags.
 - `transports/mcp` offers such methods to assistants as tools of an MCP server. Each tool lists the
   response fields that may leave the process and says where its caller comes from.
+- `transports/grpc` serves such methods on a gRPC server, with the interceptors of that server around
+  them and the original error passed on. `rpc.Method.CallWithHeaders` returns the headers and trailers
+  a method set.
 - `interceptors/recovery`, `interceptors/observe` and `interceptors/deadline` are optional
   interceptors for a `connect.Server`.
+
+### Fixed
+- An HTTP client that sends `TE: trailers` can read an error with details. The gateway sent the
+  binary `grpc-status-details-bin` trailer as text, which made the response malformed. It is no
+  longer sent over HTTP; the body carries the details, and gRPC clients still get the trailer.
 
 ### Changed
 - The module needs Go 1.27.
