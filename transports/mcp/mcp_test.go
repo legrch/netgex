@@ -121,6 +121,27 @@ func TestAddRefuses(t *testing.T) {
 	}
 }
 
+// The list that was checked is the list that is used, or a later write to the
+// caller's slice would let another field out.
+func TestTheCheckedListIsKept(t *testing.T) {
+	_, methods := bind(t, byName, read)
+	server := sdk.NewServer(impl, nil)
+	output := []string{"size"}
+	tools := map[string]mcp.Tool{"read": {Description: "Reads", Output: output, Session: asOne}}
+	if err := mcp.Add(server, methods, tools); err != nil {
+		t.Fatal(err)
+	}
+	output[0] = "content"
+	res, err := connected(t, server).CallTool(t.Context(), &sdk.CallToolParams{Name: "read"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	structured, err := json.Marshal(res.StructuredContent)
+	if text := res.Content[0].(*sdk.TextContent).Text; err != nil || text != `{"size":"0"}` || string(structured) != text {
+		t.Errorf("content %s, structured %s, %v", text, structured, err)
+	}
+}
+
 func TestTools(t *testing.T) {
 	workspace, methods := bind(t, byName, read, apply, search)
 	server := sdk.NewServer(impl, nil)

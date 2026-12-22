@@ -55,6 +55,12 @@ func Add(server *mcp.Server, methods map[string]rpc.Method, tools map[string]Too
 			return fmt.Errorf("mcp: the tool %s has no method", name)
 		}
 	}
+	// Handlers keep what was checked, whatever the caller does with its slices.
+	tools = maps.Clone(tools)
+	for name, tool := range tools {
+		tool.Output = slices.Clone(tool.Output)
+		tools[name] = tool
+	}
 	names := slices.Sorted(maps.Keys(methods))
 	schemas := make(map[string]json.RawMessage, len(names))
 	for _, name := range names {
