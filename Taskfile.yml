@@ -14,14 +14,21 @@ tasks:
   tools:setup:
     desc: Set up tool dependencies in go.mod
     cmds:
-      - go get -tool github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.8
       - go get -tool github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-grpc-gateway@v2.19.1
       - go get -tool google.golang.org/protobuf/cmd/protoc-gen-go@v1.32.0
       - go get -tool google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.3.0
       - go get -tool github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2@v2.19.1
+      - go get -tool connectrpc.com/connect/v2/cmd/protoc-gen-connect-go@v2.2.0
       - go get -tool golang.org/x/tools/cmd/goimports@v0.20.0
       - go get -tool github.com/vektra/mockery/v2@v2.53.3
       - go get -tool github.com/golang/mock/mockgen@v1.6.0
+
+  # golangci-lint is not in go.mod: its dependencies would be ours. Install the
+  # version the CI uses, built with the Go version of go.mod.
+  tools:lint:
+    desc: Install golangci-lint
+    cmds:
+      - go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
   # Install all tools in go.mod
   tools:install:
@@ -42,7 +49,7 @@ tasks:
       - go mod tidy
       - go fmt ./...
       - task: imports
-      - golangci-lint run ./...
+      - golangci-lint run --config=.golangci-lint.yml ./...
       
       
   mock:
@@ -51,6 +58,11 @@ tasks:
       - rm -rf internal/mocks
       - mockery
       
+  proto:
+    desc: Generate the code of the test service with Buf
+    cmds:
+      - go generate ./internal/testapi/...
+
   imports:
     desc: Format imports
     cmds:

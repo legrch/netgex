@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Code written against 1.6.0 compiles unchanged and a server behaves as before. The module now
+needs Go 1.27, and `google.golang.org/protobuf` rises to 1.36.11.
+
+### Added
+- `errx.Find` returns the classified error that decides how an error is reported. It is the
+  classification step of the error mapper, which now calls it: unlike `errors.As`, it does not look into the
+  branches of an error with several causes.
+- `rpc` calls the methods of a connect-go v2 `connect.Server` from transports that are not HTTP,
+  through the server's interceptors. `rpc.Bind` opens the listed methods under the names the
+  contract gives them, and `Method.CallJSON` takes a protobuf JSON request.
+- `transports/cli` runs such methods as commands, with the fields of the request as flags.
+
+### Changed
+- The module needs Go 1.27.
+- golangci-lint is no longer a tool dependency in `go.mod`, which drops about 140 indirect
+  requirements. The CI uses version 2.16.0.
+
 ## [1.6.0] - 2026-12-15
 
 Code written against 1.5.0 compiles unchanged. Every addition is opt-in: definitions made by
