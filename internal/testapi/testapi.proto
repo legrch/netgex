@@ -32,6 +32,7 @@ service Account {
 
 message RenameRequest {
   string name = 1;
+  repeated string tags = 2;
 }
 
 message AccountResponse {

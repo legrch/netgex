@@ -441,7 +441,7 @@ grpc-gateway on HTTP. Call it where you register a service with gRPC:
 
 ```go
 func (b Billing) RegisterGRPC(s *grpc.Server) {
-	if err := netgexgrpc.Register(s, b.srv, "billing.v1.Billing"); err != nil {
+	if err := netgexgrpc.Register(s, b.srv, netgexgrpc.Service{Name: "billing.v1.Billing", Implementation: b.api}); err != nil {
 		panic(err) // names the method that is missing or streams
 	}
 }

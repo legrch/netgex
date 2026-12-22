@@ -55,7 +55,7 @@ func bridged(t *testing.T, account *fake.Account, chain ...connect.ServerInterce
 	return func(s *grpc.Server) {
 		srv := connect.NewServer(chain...)
 		testapiconnect.RegisterAccountHandler(srv, account)
-		if err := bridge.Register(s, srv, service); err != nil {
+		if err := bridge.Register(s, srv, bridge.Service{Name: service, Implementation: account}); err != nil {
 			t.Error(err)
 		}
 	}
@@ -272,7 +272,10 @@ func TestConnectHeaders(t *testing.T) {
 			t.Errorf("call info %+v, tenant %q", info, info.RequestHeader().Get("tenant"))
 		}
 		info.ResponseHeader().Set("Cache-Control", "no-store")
-		info.ResponseTrailer().Set("proof-bin", connect.EncodeBinaryHeader([]byte(raw)))
+		encoded := connect.EncodeBinaryHeader([]byte(raw))
+		info.ResponseHeader().Set("joined-bin", encoded+", "+encoded+"=")
+		info.ResponseHeader().Set("wrong-bin", "?")
+		info.ResponseTrailer().Set("proof-bin", encoded)
 		return &testapi.AccountResponse{Name: req.GetName()}, nil
 	}}
 	client := start(t, bridged(t, account)).client
@@ -282,8 +285,9 @@ func TestConnectHeaders(t *testing.T) {
 	if err != nil || resp.GetName() != "two" {
 		t.Fatalf("Rename() = %v, %v", resp, err)
 	}
-	if got := fmt.Sprint(header["cache-control"], trailer["proof-bin"]); got != fmt.Sprint([]string{"no-store"}, []string{raw}) {
-		t.Errorf("response metadata %q", got)
+	got := [][]string{header["cache-control"], header["joined-bin"], header["wrong-bin"], trailer["proof-bin"]}
+	if want := [][]string{{"no-store"}, {raw, raw}, {"?"}, {raw}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("response metadata %q, want %q", got, want)
 	}
 }
 
@@ -380,21 +384,103 @@ func TestPoliciesRunOnce(t *testing.T) {
 	}
 }
 
+// An interceptor may ask the implementation of the service for its own policy.
+func TestInterceptorsSeeTheImplementation(t *testing.T) {
+	account := &fake.Account{}
+	for name, r := range map[string]registrar{"direct": direct(account), "bridged": bridged(t, account)} {
+		var seen any
+		policy := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+			seen = info.Server
+			return next(ctx, req)
+		}
+		if _, err := start(t, r, server.WithGRPCUnaryInterceptors(policy)).client.Show(t.Context(), &emptypb.Empty{}); err != nil {
+			t.Error(err)
+		}
+		if seen != any(account) {
+			t.Errorf("%s: the interceptor saw %T", name, seen)
+		}
+	}
+}
+
+// The method still runs when the call has ended, and the gRPC side may then do
+// what it likes with the request.
+func TestAnAbandonedMethodKeepsItsRequest(t *testing.T) {
+	entered, release, got := make(chan struct{}), make(chan struct{}), make(chan string, 1)
+	account := &fake.Account{OnRename: func(_ context.Context, req *testapi.RenameRequest) (*testapi.AccountResponse, error) {
+		close(entered)
+		<-release
+		got <- strings.Join(req.GetTags(), " ")
+		return &testapi.AccountResponse{}, nil
+	}}
+	abandon := func(next connect.ServerFunc) connect.ServerFunc {
+		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
+			go func() { _ = next(ctx, spec, stream) }()
+			<-entered
+			return context.DeadlineExceeded
+		}
+	}
+	reuse := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		resp, err := next(ctx, req)
+		req.(*testapi.RenameRequest).Tags[0] = "changed"
+		close(release)
+		return resp, err
+	}
+	r := start(t, bridged(t, account, abandon), server.WithGRPCUnaryInterceptors(reuse))
+	if _, err := r.client.Rename(t.Context(), &testapi.RenameRequest{Tags: []string{"first"}}); err == nil {
+		t.Error("the call succeeded")
+	}
+	if tags := <-got; tags != "first" {
+		t.Errorf("the method read %q", tags)
+	}
+}
+
 func TestRegisterRefuses(t *testing.T) {
+	const workspace = "netgex.testapi.v1.Workspace"
+	named := func(names ...string) []bridge.Service {
+		services := make([]bridge.Service, len(names))
+		for i, name := range names {
+			services[i] = bridge.Service{Name: name, Implementation: &fake.Account{}}
+		}
+		return services
+	}
 	srv := connect.NewServer()
 	testapiconnect.RegisterAccountHandler(srv, &fake.Account{})
 	testapiconnect.RegisterWorkspaceHandler(srv, &fake.Workspace{})
+
+	// Methods registered by hand may carry any schema.
+	schemas := map[string]connect.Spec{}
+	for spec := range srv.Specs() {
+		schemas[spec.Procedure] = spec
+	}
+	byHand := func(show, watch string) *connect.Server {
+		srv := connect.NewServer()
+		for procedure, spec := range schemas {
+			switch procedure {
+			case testapiconnect.AccountShowProcedure:
+				spec.Schema = schemas[show].Schema
+			case testapiconnect.WorkspaceWatchProcedure:
+				spec.Schema, spec.StreamType = schemas[watch].Schema, connect.StreamTypeUnary
+			}
+			srv.Register(connect.Method{Spec: spec})
+		}
+		return srv
+	}
+	other := byHand(testapiconnect.AccountRenameProcedure, testapiconnect.WorkspaceReadProcedure)
+
 	for name, tc := range map[string]struct {
 		srv      *connect.Server
-		services []string
+		services []bridge.Service
 		want     string
 	}{
 		"no services":           {srv, nil, "no services"},
-		"a stream":              {srv, []string{service, "netgex.testapi.v1.Workspace"}, "Workspace/Watch is not a unary"},
-		"an unknown service":    {srv, []string{service, "netgex.testapi.v1.Acount"}, "netgex.testapi.v1.Acount"},
-		"a message":             {srv, []string{"netgex.testapi.v1.ReadRequest"}, "is not a service"},
-		"a service named twice": {srv, []string{service, service}, "named twice"},
-		"not on the server":     {connect.NewServer(), []string{service}, "Account/Show is not registered"},
+		"no implementation":     {srv, []bridge.Service{{Name: service}}, "has no implementation"},
+		"a stream":              {srv, named(service, workspace), "Workspace/Watch streams"},
+		"a stream called unary": {other, named(workspace), "Workspace/Watch streams"},
+		"another schema":        {other, named(service), "Account/Show has the schema of another method"},
+		"an unknown service":    {srv, named(service, "netgex.testapi.v1.Acount"), "netgex.testapi.v1.Acount"},
+		"a message":             {srv, named("netgex.testapi.v1.ReadRequest"), "is not a service"},
+		"a service named twice": {srv, named(service, service), "named twice"},
+		"not on the server":     {connect.NewServer(), named(service), "Account/Show is not registered"},
 	} {
 		g := grpc.NewServer()
 		if err := bridge.Register(g, tc.srv, tc.services...); err == nil || !strings.Contains(err.Error(), tc.want) {

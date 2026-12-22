@@ -73,6 +73,7 @@ func (Mode) EnumDescriptor() ([]byte, []int) {
 type RenameRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Tags          []string               `protobuf:"bytes,2,rep,name=tags,proto3" json:"tags,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -112,6 +113,13 @@ func (x *RenameRequest) GetName() string {
 		return x.Name
 	}
 	return ""
+}
+
+func (x *RenameRequest) GetTags() []string {
+	if x != nil {
+		return x.Tags
+	}
+	return nil
 }
 
 type AccountResponse struct {
@@ -470,9 +478,10 @@ var File_testapi_proto protoreflect.FileDescriptor
 
 const file_testapi_proto_rawDesc = "" +
 	"\n" +
-	"\rtestapi.proto\x12\x11netgex.testapi.v1\x1a\x1bgoogle/protobuf/empty.proto\"#\n" +
+	"\rtestapi.proto\x12\x11netgex.testapi.v1\x1a\x1bgoogle/protobuf/empty.proto\"7\n" +
 	"\rRenameRequest\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\"9\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
+	"\x04tags\x18\x02 \x03(\tR\x04tags\"9\n" +
 	"\x0fAccountResponse\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
 	"\x04plan\x18\x02 \x01(\tR\x04plan\"\xe1\x01\n" +
