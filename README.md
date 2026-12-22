@@ -436,6 +436,27 @@ os.Exit(commands.Run(ctx, os.Args[1:], os.Stdout, os.Stderr))
 - `cli` exits with 0 for success, 1 for a failure and 64 for a wrong command line,
   when nothing ran. It does not use 2, the exit code of a Go program that panics.
 
+`transports/grpc` serves whole services of the same server on gRPC, and through
+grpc-gateway on HTTP. Call it where you register a service with gRPC:
+
+```go
+func (b Billing) RegisterGRPC(s *grpc.Server) {
+	if err := netgexgrpc.Register(s, b.srv, netgexgrpc.Service{Name: "billing.v1.Billing", Implementation: b.api}); err != nil {
+		panic(err) // names the method that is missing or streams
+	}
+}
+```
+
+- For gRPC nothing else changes. The interceptors of the gRPC server, the error
+  mapper among them, run around the chain and get the typed request and the
+  original error. Install a policy there or on the `connect.Server`, not on both:
+  it would run twice.
+- `grpc.SetHeader` and `grpc.SetTrailer` work in a method as before, but fail when
+  another transport calls it. A method on several transports sets the headers of
+  `connect.CallInfoForServerContext(ctx)` instead; gRPC sends them on success, and
+  a transport without headers drops them.
+- A service with a streaming method is refused. Register it with gRPC directly.
+
 `transports/mcp` offers methods to assistants through the
 [official MCP SDK](https://github.com/modelcontextprotocol/go-sdk). You create
 the SDK's server and choose its connection, stdio or HTTP:
@@ -464,6 +485,16 @@ err := mcp.Add(server, methods, map[string]mcp.Tool{
 - A tool is marked read-only when its method declares `idempotency_level =
   NO_SIDE_EFFECTS`. That is a hint. If a tool must not write, give it a method
   that does not write, and test that.
+
+### Trailers over HTTP
+
+A client that sends `TE: trailers` gets the trailers of the call as
+`Grpc-Trailer-<key>`. `grpc-status-details-bin` is left out: the body carries the
+details of an error, and the gateway writes the bytes of a binary trailer as they
+are, which breaks the response. The same holds for a binary trailer of your own:
+do not send one to HTTP clients, or choose the trailers with
+`runtime.WithOutgoingTrailerMatcher` in `WithGatewayMuxOptions`, which replaces
+this rule.
 
 ### gRPC deadlines
 

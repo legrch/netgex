@@ -31,6 +31,27 @@ jobs:
         go mod tidy
         test -z "$(git status --porcelain)" || { git status --porcelain; git diff; exit 1; }
 
+  # Programs select newer versions than the floor in go.mod, and the gateway's
+  # handling of errors and trailers differs between them.
+  newer-grpc:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v3
+
+    - name: Set up Go
+      uses: actions/setup-go@v4
+      with:
+        go-version: '1.27'
+        check-latest: true
+
+    - name: Use newer gRPC and gateway versions
+      run: |
+        go get google.golang.org/grpc@v1.85.0 github.com/grpc-ecosystem/grpc-gateway/v2@v2.34.0
+        go mod tidy
+
+    - name: Test
+      run: go test -race ./...
+
   # The same tests against the latest OpenTelemetry release, to show breakage that
   # depends on its version. It reports and does not block: the supported floor is
   # the version in go.mod.

@@ -1,0 +1,9 @@
+type: google.api.Service
+config_version: 3
+http:
+  rules:
+    - selector: netgex.testapi.v1.Account.Show
+      get: /v1/account
+    - selector: netgex.testapi.v1.Account.Rename
+      post: /v1/account
+      body: "*"

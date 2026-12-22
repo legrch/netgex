@@ -3,6 +3,8 @@ syntax = "proto3";
 // Synthetic services for the tests of this repository.
 package netgex.testapi.v1;
 
+import "google/protobuf/empty.proto";
+
 option go_package = "github.com/legrch/netgex/internal/testapi;testapi";
 
 service Workspace {
@@ -16,6 +18,26 @@ service Workspace {
   rpc Search(SearchRequest) returns (ReadResponse);
   // Watch is not unary.
   rpc Watch(ReadRequest) returns (stream ReadResponse);
+}
+
+// Account has only unary methods.
+service Account {
+  // Show has an empty request and no effect.
+  rpc Show(google.protobuf.Empty) returns (AccountResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // Rename has an effect.
+  rpc Rename(RenameRequest) returns (AccountResponse);
+}
+
+message RenameRequest {
+  string name = 1;
+  repeated string tags = 2;
+}
+
+message AccountResponse {
+  string name = 1;
+  string plan = 2;
 }
 
 enum Mode {

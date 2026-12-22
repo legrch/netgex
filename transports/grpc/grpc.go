@@ -1,0 +1,193 @@
+// Package grpc serves the methods of a connect.Server on a grpc-go server, so
+// that gRPC, and grpc-gateway in front of it, share one implementation and one
+// interceptor chain with the other transports.
+package grpc
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"connectrpc.com/connect/v2"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+
+	"github.com/legrch/netgex/rpc"
+)
+
+// Service is a service to register.
+type Service struct {
+	// Name is its full name in the contract, such as "acme.v1.Billing".
+	Name string
+	// Implementation is what was registered on the connect.Server. Calls do not go
+	// to it directly: gRPC interceptors find it in grpc.UnaryServerInfo.Server.
+	Implementation any
+}
+
+// Register serves services of srv on registrar. It fails, naming the method, when
+// a method of a service is missing on srv or streams, and registers nothing then.
+// Call it before the server runs.
+//
+// To gRPC the methods look as if they were registered there directly. The
+// interceptors of the gRPC server run around the chain of srv, once for each
+// call, and get the typed request. An error comes to them unchanged, so the
+// server needs what every gRPC server needs to keep private text off the wire,
+// such as the error mapper of server.Server. Do not install the same policy both
+// there and on srv: it would run twice.
+//
+// A method can set response metadata the gRPC way, with grpc.SetHeader and
+// grpc.SetTrailer, which fail on the other transports. What it sets in the
+// connect.CallInfo of its context is sent too, when the method succeeds.
+func Register(registrar grpc.ServiceRegistrar, srv *connect.Server, services ...Service) error {
+	if len(services) == 0 {
+		return errors.New("grpc: no services to register")
+	}
+	descriptions := make([]*grpc.ServiceDesc, len(services))
+	for i, service := range services {
+		if slices.ContainsFunc(services[:i], func(other Service) bool { return other.Name == service.Name }) {
+			return fmt.Errorf("grpc: %s is named twice", service.Name)
+		}
+		if service.Implementation == nil {
+			return fmt.Errorf("grpc: %s has no implementation", service.Name)
+		}
+		var err error
+		if descriptions[i], err = describe(srv, service.Name); err != nil {
+			return fmt.Errorf("grpc: %w", err)
+		}
+	}
+	for i, description := range descriptions {
+		registrar.RegisterService(description, services[i].Implementation)
+	}
+	return nil
+}
+
+func describe(srv *connect.Server, name string) (*grpc.ServiceDesc, error) {
+	found, err := protoregistry.GlobalFiles.FindDescriptorByName(protoreflect.FullName(name))
+	if err != nil {
+		return nil, fmt.Errorf("service %s: %w", name, err)
+	}
+	service, ok := found.(protoreflect.ServiceDescriptor)
+	if !ok {
+		return nil, fmt.Errorf("%s is not a service", name)
+	}
+	description := &grpc.ServiceDesc{
+		ServiceName: name, HandlerType: (*any)(nil), Metadata: service.ParentFile().Path(),
+	}
+	for i := range service.Methods().Len() {
+		contract := service.Methods().Get(i)
+		public := string(contract.Name())
+		procedure := "/" + name + "/" + public
+		if contract.IsStreamingClient() || contract.IsStreamingServer() {
+			return nil, fmt.Errorf("%s streams", procedure)
+		}
+		bound, err := rpc.Bind(srv, func(protoreflect.MethodDescriptor) string { return public }, procedure)
+		if err != nil {
+			return nil, err
+		}
+		if bound[public].Descriptor() != contract { // possible for a method registered by hand
+			return nil, fmt.Errorf("%s has the schema of another method", procedure)
+		}
+		request, err := protoregistry.GlobalTypes.FindMessageByName(contract.Input().FullName())
+		if err != nil {
+			return nil, fmt.Errorf("the request of %s: %w", procedure, err)
+		}
+		description.Methods = append(description.Methods, grpc.MethodDesc{
+			MethodName: public, Handler: handler(bound[public], request),
+		})
+	}
+	return description, nil
+}
+
+func handler(method rpc.Method, request protoreflect.MessageType) grpc.MethodHandler {
+	return func(srv any, ctx context.Context, decode func(any) error, outer grpc.UnaryServerInterceptor) (any, error) {
+		req := request.New().Interface()
+		if err := decode(req); err != nil {
+			return nil, err
+		}
+		call := func(ctx context.Context, req any) (any, error) { return invoke(ctx, method, req) }
+		if outer == nil {
+			return call(ctx, req)
+		}
+		return outer(ctx, req, &grpc.UnaryServerInfo{Server: srv, FullMethod: method.Spec().Procedure}, call)
+	}
+}
+
+func invoke(ctx context.Context, method rpc.Method, req any) (any, error) {
+	from, ok := req.(proto.Message)
+	if !ok {
+		return nil, fmt.Errorf("grpc: the request %T is not a protobuf message", req)
+	}
+	resp, err := method.CallWithHeaders(ctx, callInfo(ctx), func(to proto.Message) error { return clone(to, from) })
+	if err != nil {
+		return nil, err
+	}
+	// Both fail only after the method sent its headers itself. The method has
+	// succeeded, and an error now would say that it did not.
+	if md := outgoing(resp.Header); len(md) > 0 {
+		_ = grpc.SetHeader(ctx, md)
+	}
+	if md := outgoing(resp.Trailer); len(md) > 0 {
+		_ = grpc.SetTrailer(ctx, md)
+	}
+	return resp.Message, nil
+}
+
+// clone gives the method a request of its own: an interceptor of the chain may
+// return before the method, and one of gRPC may then change the request it saw.
+func clone(to, from proto.Message) error {
+	want, got := to.ProtoReflect().Descriptor(), from.ProtoReflect().Descriptor()
+	if want != got {
+		return fmt.Errorf("grpc: the request is a %s, want a %s", got.FullName(), want.FullName())
+	}
+	proto.Merge(to, from)
+	return nil
+}
+
+// Binary values are bytes in gRPC metadata and base64 in connect headers.
+const binary = "-bin"
+
+func callInfo(ctx context.Context) *connect.CallInfo {
+	info := &connect.CallInfo{Protocol: connect.ProtocolNameGRPC, Codec: connect.CodecNameProto}
+	if from, ok := peer.FromContext(ctx); ok && from.Addr != nil {
+		info.PeerAddr = from.Addr.String()
+	}
+	md, _ := metadata.FromIncomingContext(ctx)
+	for key, values := range md {
+		values = slices.Clone(values)
+		if strings.HasSuffix(key, binary) {
+			for i, value := range values {
+				values[i] = connect.EncodeBinaryHeader([]byte(value))
+			}
+		}
+		info.RequestHeader().SetValues(key, values)
+	}
+	return info
+}
+
+func outgoing(header *connect.Header) metadata.MD {
+	md := metadata.MD{}
+	for key, values := range header.All() {
+		key = strings.ToLower(key)
+		if !strings.HasSuffix(key, binary) {
+			md.Append(key, values...)
+			continue
+		}
+		for _, value := range values {
+			for part := range strings.SplitSeq(value, ",") { // connect may join values
+				// The method has succeeded, so what is not base64 goes as it is.
+				part = strings.TrimSpace(part)
+				if data, err := connect.DecodeBinaryHeader(part); err == nil {
+					part = string(data)
+				}
+				md.Append(key, part)
+			}
+		}
+	}
+	return md
+}
