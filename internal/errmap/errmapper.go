@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"strings"
-	"time"
 
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
@@ -157,48 +156,15 @@ func (m *Mapper) logSafely(ctx context.Context, method string, err error, droppe
 }
 
 func classify(ctx context.Context, err error) (dropped []string, mapped *status.Status) {
+	if failure, ok := errx.Find(err); ok {
+		return failure.Dropped(), mapClassified(failure)
+	}
 	for node := err; node != nil; node = errors.Unwrap(node) {
 		if _, multi := node.(multiCause); multi {
 			return nil, neutralStatus()
 		}
-		switch failure := classifiedNode(node).(type) {
-		case *errx.Error:
-			return failure.Dropped(), mapClassified(failure)
-		case *errx.Def:
-			return nil, mapClassified(failure)
-		}
 	}
 	return nil, mapContextOrUnknown(ctx, err)
-}
-
-type classifiedError interface {
-	Kind() errx.Kind
-	Domain() string
-	Reason() string
-	Message() string
-	Metadata() map[string]string
-	RetryDelay() (time.Duration, bool)
-}
-
-// classifiedNode performs errors.As's checks for this node. The caller
-// controls traversal so classification cannot cross a multi-cause boundary.
-func classifiedNode(node error) classifiedError {
-	switch failure := node.(type) {
-	case *errx.Error:
-		return failure
-	case *errx.Def:
-		return failure
-	case interface{ As(any) bool }:
-		var occurrence *errx.Error
-		if failure.As(&occurrence) && occurrence != nil {
-			return occurrence
-		}
-		var def *errx.Def
-		if failure.As(&def) && def != nil {
-			return def
-		}
-	}
-	return nil
 }
 
 func neutralStatus() *status.Status { return status.New(codes.Unavailable, "unavailable") }
@@ -216,7 +182,7 @@ func mapContextOrUnknown(ctx context.Context, err error) *status.Status {
 	}
 }
 
-func mapClassified(err classifiedError) *status.Status {
+func mapClassified(err *errx.Error) *status.Status {
 	// Protobuf wire strings require UTF-8. Keep the classification and details
 	// if an application supplied a string containing invalid bytes.
 	meta := err.Metadata()

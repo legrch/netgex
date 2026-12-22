@@ -1,0 +1,46 @@
+package errx
+
+import "errors"
+
+// Find returns the classified error that decides how err is reported. The
+// error mapper and every other transport use it, so one error is never
+// classified in two ways.
+//
+// It walks the single-cause chain of err from the outside in and returns the
+// first *Error, or an occurrence of the first *Def. An error with several
+// causes, such as one made by errors.Join, ends the walk: Find reports false
+// even when a branch is classified, because no branch speaks for the others.
+// errors.As does look into the branches, so it can disagree with what a client
+// is told.
+func Find(err error) (*Error, bool) {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if _, multi := err.(interface{ Unwrap() []error }); multi {
+			return nil, false
+		}
+		if failure := classified(err); failure != nil {
+			return failure, true
+		}
+	}
+	return nil, false
+}
+
+// classified makes the checks of errors.As for one node of the chain.
+func classified(node error) *Error {
+	var failure *Error
+	var def *Def
+	switch e := node.(type) {
+	case *Error:
+		failure = e
+	case *Def:
+		def = e
+	case interface{ As(any) bool }:
+		if !e.As(&failure) || failure == nil {
+			failure = nil
+			_ = e.As(&def)
+		}
+	}
+	if failure == nil && def != nil {
+		return &Error{def: def}
+	}
+	return failure
+}
