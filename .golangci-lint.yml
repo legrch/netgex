@@ -12,11 +12,11 @@
 # See the file `.golangci.reference.yml` to have a list of all available configuration options.
 # https://github.com/golangci/golangci-lint/blob/master/.golangci.reference.yml
 
+version: "2"
+run:
+  go: "1.27"
 linters:
-  disable-all: true
-  # This list of linters is not a recommendation (same thing for all this configuration file).
-  # We intentionally use a limited set of linters.
-  # See the comment on top of this file.
+  default: none
   enable:
     - bodyclose
     - copyloopvar
@@ -32,147 +32,173 @@ linters:
     - gocritic
     - gocyclo
     - godox
-    - gofmt
-    - goimports
-    - mnd
     - goprintffuncname
     - gosec
-    - gosimple
     - govet
-    - intrange
     - ineffassign
+    - intrange
     - lll
     - misspell
+    - mnd
     - nakedret
     - noctx
     - nolintlint
     - revive
     - staticcheck
-    - stylecheck
     - testifylint
     - unconvert
     - unparam
     - unused
     - whitespace
-
-
-linters-settings:
-  depguard:
+  settings:
+    depguard:
+      rules:
+        logger:
+          files:
+            - '!**/pkg/logutils/**.go'
+          deny:
+            - pkg: github.com/sirupsen/logrus
+              desc: logging is allowed only by logutils.Log.
+            - pkg: github.com/pkg/errors
+              desc: Should be replaced by standard lib errors package.
+            - pkg: github.com/instana/testify
+              desc: It's a fork of github.com/stretchr/testify.
+    dupl:
+      threshold: 100
+    errorlint:
+      asserts: false
+    funlen:
+      lines: -1
+      statements: 50
+    goconst:
+      min-len: 2
+      min-occurrences: 3
+    gocritic:
+      disabled-checks:
+        - dupImport
+        - ifElseChain
+        - octalLiteral
+        - whyNoLint
+      enabled-tags:
+        - diagnostic
+        - experimental
+        - opinionated
+        - performance
+        - style
+    gocyclo:
+      min-complexity: 15
+    godox:
+      keywords:
+        - FIXME
+    govet:
+      enable:
+        - nilness
+        - shadow
+      settings:
+        printf:
+          funcs:
+            - (github.com/golangci/golangci-lint/pkg/logutils.Log).Infof
+            - (github.com/golangci/golangci-lint/pkg/logutils.Log).Warnf
+            - (github.com/golangci/golangci-lint/pkg/logutils.Log).Errorf
+            - (github.com/golangci/golangci-lint/pkg/logutils.Log).Fatalf
+    lll:
+      line-length: 140
+    misspell:
+      locale: US
+      ignore-rules:
+        - importas
+    mnd:
+      checks:
+        - argument
+        - case
+        - condition
+        - return
+      ignored-numbers:
+        - "0"
+        - "1"
+        - "2"
+        - "3"
+      ignored-functions:
+        - strings.SplitN
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+      allow-unused: false
+    revive:
+      rules:
+        - name: indent-error-flow
+        - name: unexported-return
+          disabled: true
+        - name: unused-parameter
+        - name: unused-receiver
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
     rules:
-      logger:
-        deny:
-          # logging is allowed only by logutils.Log,
-          - pkg: "github.com/sirupsen/logrus"
-            desc: logging is allowed only by logutils.Log.
-          - pkg: "github.com/pkg/errors"
-            desc: Should be replaced by standard lib errors package.
-          - pkg: "github.com/instana/testify"
-            desc: It's a fork of github.com/stretchr/testify.
-        files:
-          # logrus is allowed to use only in logutils package.
-          - "!**/pkg/logutils/**.go"
-  dupl:
-    threshold: 100
-  funlen:
-    lines: -1 # the number of lines (code + empty lines) is not a right metric and leads to code without empty line or one-liner.
-    statements: 50
-  goconst:
-    min-len: 2
-    min-occurrences: 3
-  gocritic:
-    enabled-tags:
-      - diagnostic
-      - experimental
-      - opinionated
-      - performance
-      - style
-    disabled-checks:
-      - dupImport # https://github.com/go-critic/go-critic/issues/845
-      - ifElseChain
-      - octalLiteral
-      - whyNoLint
-  gocyclo:
-    min-complexity: 15
-  godox:
-    keywords:
-      - FIXME
-  gofmt:
-    rewrite-rules:
-      - pattern: 'interface{}'
-        replacement: 'any'
-  goimports:
-    local-prefixes: github.com/legrch/netgex
-  mnd:
-    # don't include the "operation" and "assign"
-    checks:
-      - argument
-      - case
-      - condition
-      - return
-    ignored-numbers:
-      - '0'
-      - '1'
-      - '2'
-      - '3'
-    ignored-functions:
-      - strings.SplitN
-  govet:
-    settings:
-      printf:
-        funcs:
-          - (github.com/golangci/golangci-lint/pkg/logutils.Log).Infof
-          - (github.com/golangci/golangci-lint/pkg/logutils.Log).Warnf
-          - (github.com/golangci/golangci-lint/pkg/logutils.Log).Errorf
-          - (github.com/golangci/golangci-lint/pkg/logutils.Log).Fatalf
-    enable:
-      - nilness
-      - shadow
-  errorlint:
-    asserts: false
-  lll:
-    line-length: 140
-  misspell:
-    locale: US
-    ignore-words:
-      - "importas" # linter name
-  nolintlint:
-    allow-unused: false # report any unused nolint directives
-    require-explanation: true # require an explanation for nolint directives
-    require-specific: true # require nolint directives to be specific about which linter is being skipped
-  revive:
-    rules:
-      - name: indent-error-flow
-      - name: unexported-return
-        disabled: true
-      - name: unused-parameter
-      - name: unused-receiver
-
-issues:
-  exclude-rules:
-    # Exclude test files from certain linters
-    - path: "_test\\.go"
-      linters:
-        - dupl
-        - goconst
-        - gosec
-        - govet
-        - typecheck
-
-    # Exclude mock files from all linters
-    - path: "mocks/"
-      linters:
-        - all
-  
-  # Skip files containing "mock" in their name (moved from run.skip-files)
-  exclude-files:
-    - ".*mock.*\\.go$"
-    - ".*_mock\\.go$"
-  
-  # Skip directories (moved from run.skip-dirs)
-  exclude-dirs:
-    - internal/mocks
-    - ".*mocks.*"
-
-run:
-  timeout: 5m
-  go: '1.24'
+      - linters:
+          - dupl
+          - goconst
+          - gosec
+          - govet
+        path: _test\.go
+      - linters:
+          - all
+        path: mocks/
+      # What version 2 of golangci-lint newly reports in code older than it.
+      - linters:
+          - noctx
+        text: ^net\.Listen must not be called
+      - linters:
+          - noctx
+        path: _test\.go
+        text: ^(net\.Dial|net/http/httptest\.NewRequest|os/exec\.Command)
+      - linters:
+          - goconst
+        path: ^(config/config|internal/telemetry/interceptors)\.go$
+      - linters:
+          - gocritic
+        text: ^(importShadow|dupOption)
+      - linters:
+          - gosec
+        path: ^scheduler/process\.go$
+        text: G118
+      - linters:
+          - staticcheck
+        text: ^(QF1011|SA1019.*pyroscope-go\.Config\)\.SampleRate)
+      - linters:
+          - errcheck
+        path: ^server/health_test\.go$
+    paths:
+      - .*mock.*\.go$
+      - .*_mock\.go$
+      - internal/mocks
+      - .*mocks.*
+      - third_party$
+      - builtin$
+      - ^examples/
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    gofmt:
+      rewrite-rules:
+        - pattern: interface{}
+          replacement: any
+    goimports:
+      local-prefixes:
+        - github.com/legrch/netgex
+  exclusions:
+    generated: lax
+    paths:
+      - .*mock.*\.go$
+      - .*_mock\.go$
+      - internal/mocks
+      - .*mocks.*
+      - third_party$
+      - builtin$
+      - ^examples/

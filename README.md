@@ -40,7 +40,7 @@ This package offers a unified approach to create and manage various server compo
 ## Usage
 
 ### Prerequisites
-- Go 1.24+
+- Go 1.27+
 - Protocol buffer compiler (for gRPC services)
 - gRPC Gateway (for HTTP/REST support)
 

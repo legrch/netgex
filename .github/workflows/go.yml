@@ -15,7 +15,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v4
       with:
-        go-version: '1.24'
+        go-version: '1.27'
         check-latest: true
 
     - name: Build
@@ -55,16 +55,16 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v4
       with:
-        go-version: '1.24'
+        go-version: '1.27'
         check-latest: true
         
     - name: Download dependencies
       run: go mod download
       
     - name: golangci-lint
-      uses: golangci/golangci-lint-action@v6
+      uses: golangci/golangci-lint-action@v10
       with:
-        version: v1.64.8
+        version: v2.16.0
         args: --config=.golangci-lint.yml
         install-mode: binary
         skip-cache: true 
