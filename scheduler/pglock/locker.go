@@ -6,8 +6,10 @@ package pglock
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -85,7 +87,10 @@ func (l *Locker) Lock(ctx context.Context, key string) (gocron.Lock, error) {
 	}
 	acquired, err := queryLock(ctx, conn, tryLockSQL, lockID)
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("try advisory lock (id=%d): %w", lockID, err), discard(ctx, conn))
+		// Lock stays within the caller's context. Close drops the socket even when it has ended.
+		closeCtx, cancel := context.WithTimeout(ctx, cleanupTimeout)
+		defer cancel()
+		return nil, errors.Join(fmt.Errorf("try advisory lock (id=%d): %w", lockID, err), discard(closeCtx, conn))
 	}
 	if !acquired {
 		conn.Release()
@@ -100,6 +105,7 @@ type lock struct {
 }
 
 func (l *lock) Unlock(ctx context.Context) error {
+	// One deadline for the query and the discard after it.
 	unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
 	released, err := queryLock(unlockCtx, l.conn, unlockSQL, l.lockID)
@@ -107,7 +113,7 @@ func (l *lock) Unlock(ctx context.Context) error {
 		err = errors.New("session did not hold the advisory lock")
 	}
 	if err != nil {
-		return errors.Join(fmt.Errorf("advisory unlock (id=%d): %w", l.lockID, err), discard(ctx, l.conn))
+		return errors.Join(fmt.Errorf("advisory unlock (id=%d): %w", l.lockID, err), discard(unlockCtx, l.conn))
 	}
 	l.conn.Release()
 	return nil
@@ -134,13 +140,26 @@ type poolConnection struct {
 
 func (c poolConnection) Discard(ctx context.Context) error {
 	// Remove the session from the pool before closing it.
-	return c.Hijack().Close(ctx)
+	conn := c.Hijack()
+	socket := conn.PgConn().Conn()
+	if secure, ok := socket.(*tls.Conn); ok {
+		socket = secure.NetConn() // Closing TLS may wait for a write of its own.
+	}
+	stop := context.AfterFunc(ctx, func() { _ = socket.Close() })
+	defer stop()
+	err := conn.Close(ctx)
+	// After a query that timed out pgx has marked the connection closed and closes it in the
+	// background, up to 15 seconds later. PostgreSQL ends the session, and frees the lock, once
+	// it sees the socket closed. The cancel request of pgx has a connection of its own.
+	_ = socket.Close()
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
 }
 
 func discard(ctx context.Context, conn connection) error {
-	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
-	defer cancel()
-	if err := conn.Discard(closeCtx); err != nil {
+	if err := conn.Discard(ctx); err != nil {
 		return fmt.Errorf("discard advisory lock connection: %w", err)
 	}
 	return nil

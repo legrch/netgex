@@ -68,16 +68,16 @@ func (s *Scheduler) isStopping() bool {
 }
 
 // Shutdown stops scheduling work, cancels running jobs and waits for them to finish.
-// It can be called before Run. Waiting is bounded by the caller's context and WithShutdownTimeout.
+// It can be called before Run. Waiting is bounded by the caller's context; WithShutdownTimeout
+// bounds the wait for jobs, which begins after any preparation in progress.
 func (s *Scheduler) Shutdown(ctx context.Context) error {
 	s.admissionClosed.Store(true)
-	s.mu.Lock()
-	if !s.isStopping() {
+	// mu is not taken: a slow preparation or start holds it, and ctx must bound this call.
+	s.stopOnce.Do(func() {
 		close(s.stopping)
 		// Shutdown outlives the caller's context on purpose; ctx bounds only the wait.
 		go s.stop()
-	}
-	s.mu.Unlock()
+	})
 
 	select {
 	case <-s.shutdownDone:
@@ -88,11 +88,13 @@ func (s *Scheduler) Shutdown(ctx context.Context) error {
 }
 
 func (s *Scheduler) stop() {
-	ctx, cancel := context.WithTimeout(context.Background(), s.shutdownTimeout)
-	defer cancel()
+	// Waits for a preparation or start in progress. Later ones see stopping and do nothing.
 	s.mu.Lock()
 	inner := s.inner
 	s.mu.Unlock()
+	// Created after the wait for mu, so that wait does not eat the time given to the jobs.
+	ctx, cancel := context.WithTimeout(context.Background(), s.shutdownTimeout)
+	defer cancel()
 	if inner != nil {
 		if err := inner.ShutdownWithContext(ctx); err != nil {
 			s.shutdownErr = fmt.Errorf("scheduler shutdown: %w", err)
