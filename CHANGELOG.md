@@ -7,8 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Code written against 1.6.0 compiles unchanged and a server behaves as before. The module now
-needs Go 1.27, and `google.golang.org/protobuf` rises to 1.36.11. The new MCP SDK dependency raises
+Code written against 1.6.0 compiles unchanged, except a `DeadlinePolicy` or `ErrorMapperConfig`
+literal without field names, and a server behaves as before. The module now needs Go 1.27, and `google.golang.org/protobuf` rises to 1.36.11. The new MCP SDK dependency raises
 the minimum versions of the `golang.org/x` modules; a program links it only with `transports/mcp`.
 
 ### Added
