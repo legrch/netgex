@@ -6,51 +6,13 @@ on:
   pull_request:
     branches: [ main ]
 
+# What is checked is in Taskfile.yml, so that the same command does it here and on the
+# machine of a developer.
+env:
+  TASK: go run github.com/go-task/task/v3/cmd/task@v3.55.0
+
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports: [ '5432:5432' ]
-        options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 30
-    steps:
-    - uses: actions/checkout@v3
-
-    - name: Set up Go
-      uses: actions/setup-go@v4
-      with:
-        go-version: '1.27'
-        check-latest: true
-
-    - name: Build
-      run: go build -v ./...
-
-    - name: Test
-      env:
-        NETGEX_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
-      run: go test -race -v -coverpkg=./... -coverprofile=coverage.out ./...
-
-    - name: Coverage
-      run: ./scripts/check-coverage.sh coverage.out 90
-
-    - name: Fuzz
-      run: |
-        go test -run '^$' -fuzz '^FuzzCallJSON$' -fuzztime 20s ./rpc
-        go test -run '^$' -fuzz '^FuzzRun$' -fuzztime 20s ./transports/cli
-
-    - name: Generated code and go.mod are up to date
-      run: |
-        go install github.com/bufbuild/buf/cmd/buf@v1.47.2
-        go generate ./internal/testkit/testapi/...
-        go mod tidy
-        test -z "$(git status --porcelain)" || { git status --porcelain; git diff; exit 1; }
-
-  # Programs select newer versions than the floor in go.mod, and the gateway's
-  # handling of errors and trailers differs between them.
-  newer-grpc:
+  ci:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v3
@@ -61,17 +23,11 @@ jobs:
         go-version: '1.27'
         check-latest: true
 
-    - name: Use newer gRPC and gateway versions
-      run: |
-        go get google.golang.org/grpc@v1.85.0 github.com/grpc-ecosystem/grpc-gateway/v2@v2.34.0
-        go mod tidy
+    - name: task ci
+      run: $TASK ci
 
-    - name: Test
-      run: go test -race ./...
-
-  # The same tests against the latest OpenTelemetry release, to show breakage that
-  # depends on its version. It reports and does not block: the supported floor is
-  # the version in go.mod.
+  # It reports breakage that depends on the version of OpenTelemetry, and does not block:
+  # the supported floor is the version in go.mod.
   otel-latest:
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -81,35 +37,8 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v4
       with:
-        go-version: 'stable'
-        check-latest: true
-
-    - name: Use the latest OpenTelemetry
-      run: |
-        go get $(go list -m all | awk '{print $1}' | grep '^go.opentelemetry.io/otel' | sed 's/$/@latest/')
-        go mod tidy
-
-    - name: Test
-      run: go test -race -v ./...
-
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v3
-    
-    - name: Set up Go
-      uses: actions/setup-go@v4
-      with:
         go-version: '1.27'
         check-latest: true
-        
-    - name: Download dependencies
-      run: go mod download
-      
-    - name: golangci-lint
-      uses: golangci/golangci-lint-action@v10.0.0
-      with:
-        version: v2.16.0
-        args: --config=.golangci-lint.yml
-        install-mode: binary
-        skip-cache: true 
+
+    - name: task test:otel
+      run: $TASK test:otel

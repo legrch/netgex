@@ -1,89 +1,104 @@
 version: '3'
-#
-# Tasks
-#
+
+# Every tool runs at the version given here, here and on GitHub alike, and needs no
+# installing: only Go, Docker and Task itself have to be there.
+vars:
+  BUF: go run github.com/bufbuild/buf/cmd/buf@v1.47.2
+  GOLANGCI_LINT: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+
+env:
+  GOTOOLCHAIN: go1.27.5
+
 tasks:
-  #
-  # Main Tasks
-  #
   default:
-    cmds:
-      - task: run
+    cmds: [task --list]
 
-  # Add tools to go.mod using the new -tool flag in Go 1.24
-  tools:setup:
-    desc: Set up tool dependencies in go.mod
+  # The slow parts go one after another: many tests measure time, and would fail on a
+  # machine busy with the others.
+  ci:
+    desc: Everything a pull request has to pass; GitHub runs this very command
     cmds:
-      - go get -tool github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-grpc-gateway@v2.19.1
-      - go get -tool google.golang.org/protobuf/cmd/protoc-gen-go@v1.32.0
-      - go get -tool google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.3.0
-      - go get -tool github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2@v2.19.1
-      - go get -tool connectrpc.com/connect/v2/cmd/protoc-gen-connect-go@v2.2.0
-      - go get -tool golang.org/x/tools/cmd/goimports@v0.20.0
+      - go version
+      - task: check
+      - task: test:coverage
+      - task: test:newer
+      - task: test:fuzz
 
-  # golangci-lint is not in go.mod: its dependencies would be ours. Install the
-  # version the CI uses, built with the Go version of go.mod.
-  tools:lint:
-    desc: Install golangci-lint
-    cmds:
-      - go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+  check:
+    desc: Everything that runs no tests
+    deps: [build, lint, generated]
 
-  # Install all tools in go.mod
-  tools:install:
-    desc: Install all tool dependencies from go.mod
+  build:
+    desc: Build everything, the examples included
     cmds:
-      - go install tool
+      - go build ./...
 
-  # List all tools in go.mod
-  tools:list:
-    desc: List all tool dependencies in go.mod
-    cmds:
-      - grep -A 20 "^tool (" go.mod || echo "No tool dependencies found"
-      
-  # Run specific tools using go tool
   lint:
-    desc: Run golangci-lint
+    desc: Run the linter, which checks the formatting as well
+    cmds:
+      - '{{.GOLANGCI_LINT}} run --config=.golangci-lint.yml ./...'
+
+  generated:
+    desc: Check that go.mod and the generated code are up to date
+    cmds:
+      - go mod tidy -diff
+      - ./scripts/check-generated.sh internal/testkit/testapi {{.BUF}} generate
+
+  fix:
+    desc: Tidy go.mod, format the code and fix what the linter can
     cmds:
       - go mod tidy
-      - go fmt ./...
-      - task: imports
-      - golangci-lint run --config=.golangci-lint.yml ./...
-      
-      
-  proto:
-    desc: Generate the code of the test service with Buf
-    cmds:
-      - go generate ./internal/testkit/testapi/...
+      - '{{.GOLANGCI_LINT}} run --config=.golangci-lint.yml --fix ./...'
 
-  imports:
-    desc: Format imports
+  proto:
+    desc: Generate the code of the test service
+    dir: internal/testkit/testapi
     cmds:
-      - goimports -w .
-      
-  # Testing tasks
+      - '{{.BUF}} generate'
+
   test:
-    desc: Run all tests
+    desc: Run the tests, those that need PostgreSQL only with NETGEX_TEST_DATABASE_URL set
     cmds:
-      - go test -race -v ./...
-      
+      - go test -race ./...
+
   test:unit:
-    desc: Run unit tests only
+    desc: Run the unit tests only
     cmds:
-      - go test -race -v $(go list ./... | grep -v /tests/)
-      
+      - go test -race $(go list ./... | grep -v /tests/)
+
   test:coverage:
-    desc: Run tests with coverage and generate report
+    desc: Run all the tests, with PostgreSQL, and check how much of the library they cover
     cmds:
-      - go test -race -coverpkg=./... -coverprofile=coverage.out -covermode=atomic ./...
+      - ./scripts/with-postgres.sh go test -race -coverpkg=./... -coverprofile=coverage.out ./...
       - ./scripts/check-coverage.sh coverage.out 90
       - go tool cover -html=coverage.out -o coverage.html
-      - echo "Coverage report generated at coverage.html"
+
+  # Programs select newer versions than the floor in go.mod, and the gateway's handling of
+  # errors and trailers differs between them.
+  test:newer:
+    desc: Run all the tests, with PostgreSQL, against newer versions of gRPC and its gateway
+    cmds:
+      - >-
+        ./scripts/with-modules.sh
+        'google.golang.org/grpc@v1.85.0 github.com/grpc-ecosystem/grpc-gateway/v2@v2.34.0'
+        ./scripts/with-postgres.sh go test -race ./...
+
+  # It is not a part of `ci`: a new release of OpenTelemetry must not block a change here.
+  test:otel:
+    desc: Run the tests against the latest release of OpenTelemetry
+    vars:
+      MODULES:
+        sh: go list -m all | awk '$1 ~ "^go.opentelemetry.io/otel" { printf "%s@latest ", $1 }'
+    cmds:
+      - ./scripts/with-modules.sh '{{.MODULES}}' ./scripts/with-postgres.sh go test -race ./...
 
   test:fuzz:
     desc: Fuzz the parsers of requests
+    vars:
+      TIME: '{{.TIME | default "20s"}}'
     cmds:
-      - go test -run '^$' -fuzz '^FuzzCallJSON$' -fuzztime 1m ./rpc
-      - go test -run '^$' -fuzz '^FuzzRun$' -fuzztime 1m ./transports/cli
+      - go test -run '^$' -fuzz '^FuzzCallJSON$' -fuzztime {{.TIME}} ./rpc
+      - go test -run '^$' -fuzz '^FuzzRun$' -fuzztime {{.TIME}} ./transports/cli
 
   # Release tasks
   prepare-release:

@@ -940,11 +940,19 @@ This project uses [Task](https://taskfile.dev) as a task runner instead of Make.
 1. Install Task: `go install github.com/go-task/task/v3/cmd/task@latest`
 2. Run `task` to see available commands
 
-Common tasks:
-- `task lint` - Run linters
-- `task test` - Run tests
-- `task test:coverage` - Run tests with coverage report
-- `task test:fuzz` - Fuzz the parsers of requests
+`task ci` runs everything a pull request has to pass, and GitHub runs the same command: the build, the
+linter, the check of `go.mod` and of the generated code, all the tests with the race detector and
+PostgreSQL, the coverage, the tests again with newer versions of gRPC, and the fuzzing. It takes a few
+minutes and needs Go, Docker and Task; every other tool runs at the version `Taskfile.yml` names.
+
+Its parts, while you work:
+- `task check` - Everything that runs no tests: `build`, `lint` and `generated`
+- `task fix` - Tidy `go.mod`, format the code and fix what the linter can
+- `task proto` - Generate the code of the test service
+- `task test` - Run the tests; `task test:unit` runs only those next to the code
+- `task test:coverage` - Run all the tests, with PostgreSQL, and write `coverage.html`
+- `task test:newer` - Run the tests with newer versions of gRPC and its gateway
+- `task test:fuzz` - Fuzz the parsers of requests, for longer with `TIME=5m`
 
 ### Tests
 
@@ -958,9 +966,9 @@ Common tasks:
   replica that takes over a job.
 - `tests/arch` checks these rules.
 
-`task test` runs all but the fuzzing. The tests that need PostgreSQL are skipped unless
-`NETGEX_TEST_DATABASE_URL` names a test database; CI always runs them. CI fails when less than 90 % of
-the statements of the library are covered.
+`task test` skips the tests that need PostgreSQL unless `NETGEX_TEST_DATABASE_URL` names a test
+database. `task test:coverage`, and so `task ci`, starts one in Docker when it is not set, and fails when
+less than 90 % of the statements of the library are covered.
 
 ### Release Process
 
