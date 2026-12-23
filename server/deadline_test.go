@@ -3,15 +3,18 @@ package server
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
@@ -284,4 +287,91 @@ func TestDeadlinePolicyLateHandlerResults(t *testing.T) {
 		}
 		require.NoError(t, r.stop(t))
 	})
+}
+
+// With KeepStatus a deliberate gRPC status outlives the budget, details included,
+// through the error mapper too. Anything else is still DeadlineExceeded.
+func TestDeadlinePolicyKeepStatus(t *testing.T) {
+	refusal, err := status.New(codes.Unavailable, "try again").WithDetails(&errdetails.RetryInfo{RetryDelay: durationpb.New(time.Second)})
+	require.NoError(t, err)
+	for _, tt := range []struct {
+		name   string
+		err    error
+		mapped bool
+		want   *status.Status
+	}{
+		{"status", refusal.Err(), false, refusal},
+		{"status, mapped", refusal.Err(), true, refusal},
+		{"wrapped status", fmt.Errorf("w: %w", refusal.Err()), false, status.New(codes.DeadlineExceeded, "")},
+		{"no status", noStatusError{}, false, status.New(codes.DeadlineExceeded, "")},
+		{"context error", context.DeadlineExceeded, false, status.New(codes.DeadlineExceeded, "")},
+		{"success", nil, false, status.New(codes.DeadlineExceeded, "")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := []Option{
+				WithDeadlines(DeadlinePolicy{Unary: 40 * time.Millisecond, KeepStatus: true}),
+				WithServices(deadlineService{handle: func(ctx context.Context) error {
+					<-ctx.Done()
+					return tt.err
+				}}),
+			}
+			if tt.mapped {
+				opts = append(opts, WithErrorMapper(ErrorMapperConfig{}))
+			}
+			r := start(t, opts...)
+			got := status.Convert(invokeDeadlineUnary(t, dial(t, r.grpcAddress), deadlineTestCallContext(t)))
+			require.NoError(t, r.stop(t))
+			assert.Equal(t, tt.want.Code(), got.Code())
+			assert.Len(t, got.Details(), len(tt.want.Details()))
+		})
+	}
+}
+
+// noStatusError has the method of a status error and no status.
+type noStatusError struct{}
+
+func (noStatusError) Error() string              { return "no status" }
+func (noStatusError) GRPCStatus() *status.Status { return nil }
+
+// The status of a kept error is read once, whether or not a mapper is outside, and
+// the request log still gets the error of the application.
+func TestDeadlinePolicyKeepStatusReadsOnce(t *testing.T) {
+	for _, mapped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mapper %t", mapped), func(t *testing.T) {
+			late := &onceStatusError{status: status.New(codes.Unavailable, "try again")}
+			logs := &logBuffer{}
+			opts := []Option{
+				WithLogger(logs.logger()), WithRequestLogging(true), WithRequestLogErrors(true),
+				WithDeadlines(DeadlinePolicy{Unary: 40 * time.Millisecond, KeepStatus: true}),
+				WithServices(deadlineService{handle: func(ctx context.Context) error {
+					<-ctx.Done()
+					return late
+				}}),
+			}
+			if mapped {
+				opts = append(opts, WithErrorMapper(ErrorMapperConfig{}))
+			}
+			r := start(t, opts...)
+			got := status.Convert(invokeDeadlineUnary(t, dial(t, r.grpcAddress), deadlineTestCallContext(t)))
+			require.NoError(t, r.stop(t))
+			assert.Equal(t, late.status.Proto().String(), got.Proto().String())
+			assert.EqualValues(t, 1, late.reads.Load())
+			assert.Equal(t, 1, countLines(logs.String(), "msg=rpc", "code=Unavailable", "application text"))
+		})
+	}
+}
+
+// onceStatusError panics when its status is read again.
+type onceStatusError struct {
+	status *status.Status
+	reads  atomic.Int32
+}
+
+func (*onceStatusError) Error() string { return "application text" }
+
+func (e *onceStatusError) GRPCStatus() *status.Status {
+	if e.reads.Add(1) > 1 {
+		panic("status read again")
+	}
+	return e.status
 }

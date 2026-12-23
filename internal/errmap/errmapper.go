@@ -18,21 +18,23 @@ import (
 )
 
 type Mapper struct {
-	log      func(context.Context, string, error, []string)
-	logPanic func(any)
-	neutral  map[string]struct{}
+	log           func(context.Context, string, error, []string)
+	logPanic      func(any)
+	neutral       map[string]struct{}
+	inspectJoined bool
 }
 
 func New(
 	log func(context.Context, string, error, []string),
 	logPanic func(any),
 	neutralMethods []string,
+	inspectJoined bool,
 ) *Mapper {
 	neutral := make(map[string]struct{}, len(neutralMethods))
 	for _, method := range neutralMethods {
 		neutral[method] = struct{}{}
 	}
-	return &Mapper{log: log, logPanic: logPanic, neutral: neutral}
+	return &Mapper{log: log, logPanic: logPanic, neutral: neutral, inspectJoined: inspectJoined}
 }
 
 func (m *Mapper) Unary(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
@@ -83,6 +85,26 @@ func (e *statusWrapper) Error() string {
 func (e *statusWrapper) GRPCStatus() *status.Status { return e.status }
 func (e *statusWrapper) Unwrap() error              { return e.original }
 
+// KeepStatus returns err with the status its GRPCStatus method returns, and false
+// when it has none. The method is called once: a mapper outside, and whoever reads
+// the error after it, use the status read here.
+func KeepStatus(err error) (error, bool) {
+	kept := outermostStatus(err)
+	if kept == nil {
+		return nil, false
+	}
+	return &statusWrapper{status: kept, original: err}, true
+}
+
+// Original returns the error the application gave for err, the error of a call: err
+// itself when neither the mapper nor KeepStatus made it.
+func Original(err error) error {
+	if mapped, ok := err.(*statusWrapper); ok {
+		return mapped.original
+	}
+	return err
+}
+
 // reportingStream is a stream whose context carries the observers of the call.
 type reportingStream struct {
 	grpc.ServerStream
@@ -95,6 +117,9 @@ func (m *Mapper) mapError(ctx context.Context, method string, err error) error {
 	if err == nil {
 		return nil
 	}
+	if kept, ok := err.(*statusWrapper); ok {
+		return kept
+	}
 	var mapped *status.Status
 	var dropped []string
 	if _, neutral := m.neutral[method]; neutral {
@@ -104,7 +129,7 @@ func (m *Mapper) mapError(ctx context.Context, method string, err error) error {
 		mapped = neutralStatus()
 	} else {
 		var direct bool
-		mapped, dropped, direct = Status(ctx, err)
+		mapped, dropped, direct = Status(ctx, err, m.inspectJoined)
 		if direct {
 			return &statusWrapper{status: mapped, original: err}
 		}
@@ -119,15 +144,17 @@ func (m *Mapper) mapError(ctx context.Context, method string, err error) error {
 // Status maps err as the mapper does for a method that is not neutral. It
 // logs nothing and reads ctx only through ctx.Err(). dropped holds the keys
 // a classified occurrence discarded, and direct reports that the status is
-// the one the outermost error's GRPCStatus returned. A nil error maps to nil.
-func Status(ctx context.Context, err error) (st *status.Status, dropped []string, direct bool) {
+// the one the outermost error's GRPCStatus returned. inspectJoined answers an
+// error with several causes by its context and causes, like one with a single
+// cause. A nil error maps to nil.
+func Status(ctx context.Context, err error, inspectJoined bool) (st *status.Status, dropped []string, direct bool) {
 	if err == nil {
 		return nil, nil, false
 	}
 	if resolved := outermostStatus(err); resolved != nil {
 		return resolved, nil, true
 	}
-	dropped, st = classify(ctx, err)
+	dropped, st = classify(ctx, err, inspectJoined)
 	return st, dropped, false
 }
 
@@ -155,9 +182,12 @@ func (m *Mapper) logSafely(ctx context.Context, method string, err error, droppe
 	completed = true
 }
 
-func classify(ctx context.Context, err error) (dropped []string, mapped *status.Status) {
+func classify(ctx context.Context, err error, inspectJoined bool) (dropped []string, mapped *status.Status) {
 	if failure, ok := errx.Find(err); ok {
 		return failure.Dropped(), mapClassified(failure)
+	}
+	if inspectJoined {
+		return nil, mapContextOrUnknown(ctx, err)
 	}
 	for node := err; node != nil; node = errors.Unwrap(node) {
 		if _, multi := node.(multiCause); multi {

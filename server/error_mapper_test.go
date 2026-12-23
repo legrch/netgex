@@ -238,3 +238,38 @@ func TestErrorMapper_PanickingLogCallbackDoesNotChangeMappedStatus(t *testing.T)
 	assert.Equal(t, 2, countLines(logs.String(), "msg=\"error mapper log callback panicked\""))
 	assert.NotContains(t, logs.String(), "private callback detail")
 }
+
+func TestErrorMapper_InspectJoined(t *testing.T) {
+	ordinary := errors.Join(errors.New("a"), errors.New("b"))
+	timeout := errors.Join(errors.New("a"), context.DeadlineExceeded)
+	unavailable := status.New(codes.Unavailable, "unavailable")
+	for _, tt := range []struct {
+		name string
+		cfg  ErrorMapperConfig
+		err  error
+		want *status.Status
+	}{
+		{"default", ErrorMapperConfig{}, ordinary, unavailable},
+		{"default, context error", ErrorMapperConfig{}, timeout, unavailable},
+		{"inspected", ErrorMapperConfig{InspectJoined: true}, ordinary, status.New(codes.Internal, "internal error")},
+		{
+			"inspected, context error", ErrorMapperConfig{InspectJoined: true}, timeout,
+			status.New(codes.Unavailable, "service temporarily unavailable"),
+		},
+		{
+			"inspected, neutral method", ErrorMapperConfig{InspectJoined: true, NeutralMethods: []string{unaryMethod, streamMethod}},
+			ordinary, unavailable,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := start(t, WithServices(calls{func() error { return tt.err }}), WithErrorMapper(tt.cfg))
+			conn := dial(t, r.grpcAddress)
+			for _, err := range []error{callUnary(t, conn), callStream(t, conn)} {
+				got := status.Convert(err)
+				assert.Equal(t, tt.want.Code(), got.Code())
+				assert.Equal(t, tt.want.Message(), got.Message())
+			}
+			require.NoError(t, r.stop(t))
+		})
+	}
+}

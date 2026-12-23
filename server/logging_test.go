@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -9,6 +11,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/legrch/netgex/errx"
 )
 
 func rpcLines(logs *logBuffer) []string {
@@ -64,3 +68,57 @@ func TestServer_RequestLoggingIsOptIn(t *testing.T) {
 	require.NoError(t, r.stop(t))
 	assert.Empty(t, rpcLines(logs))
 }
+
+// The line of a failed call has the original error when asked for, also when the
+// mapper hides it from the client. The code and the level stay what they were.
+func TestServer_RequestLogErrors(t *testing.T) {
+	const private = "private_marker"
+	mapped := []Option{WithRequestLogErrors(true), WithErrorMapper(ErrorMapperConfig{})}
+	for _, tt := range []struct {
+		name  string
+		opts  []Option
+		err   error
+		level string
+		want  bool
+	}{
+		{"mapped", mapped, errors.New(private), "ERROR", true},
+		{"classified", mapped, errx.New(errx.NotFound, "missing", errx.Text(private)), "INFO", true},
+		{"no mapper", []Option{WithRequestLogErrors(true)}, status.Error(codes.NotFound, private), "INFO", true},
+		{"off", []Option{WithErrorMapper(ErrorMapperConfig{})}, errors.New(private), "ERROR", false},
+		{"success", mapped, nil, "INFO", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := &logBuffer{}
+			r := start(t, append(slices.Clip(tt.opts), WithLogger(logs.logger()), WithRequestLogging(true),
+				WithServices(calls{func() error { return tt.err }}))...)
+			conn := dial(t, r.grpcAddress)
+			for _, err := range []error{callUnary(t, conn), callStream(t, conn)} {
+				if tt.name == "mapped" {
+					assert.NotContains(t, status.Convert(err).Message(), private)
+				}
+			}
+			require.NoError(t, r.stop(t))
+
+			lines := rpcLines(logs)
+			require.Len(t, lines, 2)
+			for _, line := range lines {
+				assert.Contains(t, line, "level="+tt.level)
+				assert.Equal(t, tt.want, strings.Contains(line, " error="), line)
+				assert.Equal(t, tt.want, strings.Contains(line, private), line)
+			}
+		})
+	}
+}
+
+// An error whose text panics costs its own line and nothing else.
+func TestServer_RequestLogErrorsSurvivesTheError(t *testing.T) {
+	logs := &logBuffer{}
+	r := start(t, WithLogger(logs.logger()), WithRequestLogging(true), WithRequestLogErrors(true),
+		WithErrorMapper(ErrorMapperConfig{}), WithServices(calls{func() error { return panickyError{} }}))
+	assert.Equal(t, codes.Internal, status.Code(callUnary(t, dial(t, r.grpcAddress))))
+	require.NoError(t, r.stop(t))
+}
+
+type panickyError struct{}
+
+func (panickyError) Error() string { panic("text") }

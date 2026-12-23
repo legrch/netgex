@@ -7,8 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Code written against 1.6.0 compiles unchanged and a server behaves as before. The module now
-needs Go 1.27, and `google.golang.org/protobuf` rises to 1.36.11. The new MCP SDK dependency raises
+Code written against 1.6.0 compiles unchanged, except a `DeadlinePolicy` or `ErrorMapperConfig`
+literal without field names, and a server behaves as before. The module now needs Go 1.27, and `google.golang.org/protobuf` rises to 1.36.11. The new MCP SDK dependency raises
 the minimum versions of the `golang.org/x` modules; a program links it only with `transports/mcp`.
 
 ### Added
@@ -25,6 +25,12 @@ the minimum versions of the `golang.org/x` modules; a program links it only with
 - `transports/grpc` serves such methods on a gRPC server, with the interceptors of that server around
   them and the original error passed on. `rpc.Method.CallWithHeaders` returns the headers and trailers
   a method set.
+- `server.WithRequestLogErrors` adds the original error of a failed call to its line of
+  `WithRequestLogging`. It may contain private information.
+- `DeadlinePolicy.KeepStatus` keeps an error that is itself a gRPC status when the budget of the
+  call has fired, instead of answering `DeadlineExceeded`.
+- `ErrorMapperConfig.InspectJoined` answers an error with several causes by the caller's context and
+  its causes, `Unavailable` for a context error and `Internal` otherwise, instead of `Unavailable` for all.
 - `interceptors/recovery`, `interceptors/observe` and `interceptors/deadline` are optional
   interceptors for a `connect.Server`.
 

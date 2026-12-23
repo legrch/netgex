@@ -10,7 +10,8 @@ import (
 
 // ErrorStatus returns the status the error mapper installed by
 // WithErrorMapper produces for err from a method that is not listed in
-// NeutralMethods. It is the function the mapper calls, so a test can pin the
+// NeutralMethods, unless ErrorMapperConfig.InspectJoined is set and the error has
+// several causes. It is the function the mapper calls, so a test can pin the
 // mapper's output without a server. It never calls Log and changes nothing;
 // it reads ctx only through ctx.Err(). It returns nil for a nil error, as
 // status.FromError does.
@@ -42,9 +43,13 @@ import (
 //     Unavailable "service temporarily unavailable".
 //  5. Anything else gives Internal "internal error".
 //
+// With ErrorMapperConfig.InspectJoined, which ErrorStatus does not know, the
+// mapper leaves rule 2a out: rules 3 to 5 answer such an error. Test those
+// answers through a server with the mapper.
+//
 // For a method in NeutralMethods the mapper applies rule 1 and otherwise
 // answers Unavailable "unavailable".
 func ErrorStatus(ctx context.Context, err error) *status.Status {
-	st, _, _ := errmap.Status(ctx, err)
+	st, _, _ := errmap.Status(ctx, err, false)
 	return st
 }

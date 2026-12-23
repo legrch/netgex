@@ -57,7 +57,7 @@ func TestErrorMapper_Decisions(t *testing.T) {
 				assert.Equal(t, tc.method, method)
 				assert.Equal(t, tc.err, err)
 				assert.Empty(t, dropped)
-			}, nil, []string{neutralMethod})
+			}, nil, []string{neutralMethod}, false)
 			mapped := mapper.mapError(ctx, tc.method, tc.err)
 			st := status.Convert(mapped)
 			assert.Equal(t, tc.code, st.Code())
@@ -91,7 +91,7 @@ func TestErrorMapper_Context(t *testing.T) {
 		{expired, context.Canceled, codes.DeadlineExceeded, "deadline exceeded"},
 		{expired, errors.New("private transport error"), codes.DeadlineExceeded, "deadline exceeded"},
 	}
-	mapper := New(nil, nil, nil)
+	mapper := New(nil, nil, nil, false)
 	for _, tc := range cases {
 		st := status.Convert(mapper.mapError(tc.ctx, unaryMethod, tc.err))
 		assert.Equal(t, tc.code, st.Code())
@@ -108,7 +108,7 @@ func TestErrorMapper_LogsDroppedKeys(t *testing.T) {
 	mapper := New(func(_ context.Context, _ string, err error, dropped []string) {
 		logged = err
 		droppedKeys = dropped
-	}, nil, nil)
+	}, nil, nil, false)
 	mapped := mapper.mapError(t.Context(), unaryMethod, original)
 	require.Equal(t, codes.InvalidArgument, status.Code(mapped))
 	assert.Same(t, original, logged)
@@ -128,7 +128,7 @@ func (e *statusWithCause) GRPCStatus() *status.Status { e.reads++; return e.stat
 func TestErrorMapper_PreservesTheOutermostStatusWithACause(t *testing.T) {
 	private := errors.New("private cause")
 	logged := 0
-	mapper := New(func(context.Context, string, error, []string) { logged++ }, nil, []string{neutralMethod})
+	mapper := New(func(context.Context, string, error, []string) { logged++ }, nil, []string{neutralMethod}, false)
 
 	for _, method := range []string{unaryMethod, neutralMethod} {
 		original := &statusWithCause{status: status.New(codes.Aborted, "deliberate public status"), cause: private}
@@ -159,6 +159,6 @@ func (e forwardingMulti) As(target any) bool {
 func TestErrorMapper_DoesNotClassifyThroughAMultiCauseAs(t *testing.T) {
 	classified := errx.Define(errx.NotFound, "example.api", "missing", "record not found")
 	joined := forwardingMulti{children: []error{classified}}
-	mapped := New(nil, nil, nil).mapError(t.Context(), unaryMethod, joined)
+	mapped := New(nil, nil, nil, false).mapError(t.Context(), unaryMethod, joined)
 	assert.Equal(t, codes.Unavailable, status.Code(mapped))
 }

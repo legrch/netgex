@@ -9,15 +9,17 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/legrch/netgex/internal/errmap"
 	"github.com/legrch/netgex/internal/rpcstatus"
 )
 
-// UnaryLogging writes one line per unary call: method, code and duration.
-// Messages and metadata are never logged.
-func UnaryLogging(logger *slog.Logger) grpc.UnaryServerInterceptor {
+// UnaryLogging writes one line per unary call: method, code and duration, and with
+// logErrors the original error of a call that failed. Messages and metadata are
+// never logged.
+func UnaryLogging(logger *slog.Logger, logErrors bool) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
 		var resp any
-		err := logged(ctx, logger, info.FullMethod, func() (err error) {
+		err := logged(ctx, logger, logErrors, info.FullMethod, func() (err error) {
 			resp, err = next(ctx, req)
 			return err
 		})
@@ -26,9 +28,9 @@ func UnaryLogging(logger *slog.Logger) grpc.UnaryServerInterceptor {
 }
 
 // StreamLogging writes one line per streaming call, when the stream ends.
-func StreamLogging(logger *slog.Logger) grpc.StreamServerInterceptor {
+func StreamLogging(logger *slog.Logger, logErrors bool) grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) error {
-		return logged(ss.Context(), logger, info.FullMethod, func() error { return next(srv, ss) })
+		return logged(ss.Context(), logger, logErrors, info.FullMethod, func() error { return next(srv, ss) })
 	}
 }
 
@@ -36,24 +38,24 @@ func StreamLogging(logger *slog.Logger) grpc.StreamServerInterceptor {
 // an interceptor or a handler further in, still gets its line: the call ends as an
 // Internal error, which the recovery outside tells the observer once it has
 // recovered the panic, and the panic goes on to it.
-func logged(ctx context.Context, logger *slog.Logger, method string, call func() error) error {
+func logged(ctx context.Context, logger *slog.Logger, logErrors bool, method string, call func() error) error {
 	start := time.Now()
 	returned := false
 	defer func() {
 		if !returned {
-			_ = logCall(ctx, logger, method, start, status.Error(codes.Internal, "internal error"))
+			_ = logCall(ctx, logger, logErrors, method, start, status.Error(codes.Internal, "internal error"))
 		}
 	}()
 	err := call()
 	returned = true
-	return logCall(ctx, logger, method, start, err)
+	return logCall(ctx, logger, logErrors, method, start, err)
 }
 
 // logCall writes the line of a call once the call has been answered, and returns
 // err as it is. The error is not read here: the recovery that stands outside reads
 // it, once, and tells what was made of it, so the code logged is the one on the
 // wire. Without that recovery the error is read here, once.
-func logCall(ctx context.Context, logger *slog.Logger, method string, start time.Time, err error) error {
+func logCall(ctx context.Context, logger *slog.Logger, logErrors bool, method string, start time.Time, err error) error {
 	duration := time.Since(start)
 	rpcstatus.Observe(ctx, err, func(rep rpcstatus.Report) {
 		code := rep.Status.Code()
@@ -65,7 +67,11 @@ func logCall(ctx context.Context, logger *slog.Logger, method string, start time
 			level = slog.LevelError
 		}
 		writeSafely(func() {
-			logger.Log(ctx, level, "rpc", "method", method, "code", code.String(), "duration", duration)
+			attrs := []slog.Attr{slog.String("method", method), slog.String("code", code.String()), slog.Duration("duration", duration)}
+			if logErrors && err != nil {
+				attrs = append(attrs, slog.Any("error", errmap.Original(err)))
+			}
+			logger.LogAttrs(ctx, level, "rpc", attrs...)
 		})
 	})
 	return err

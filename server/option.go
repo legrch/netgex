@@ -150,6 +150,13 @@ type ErrorMapperConfig struct {
 	// that return Unavailable for errors other than an outermost deliberate gRPC
 	// status. A status error wrapped with %w is not outermost.
 	NeutralMethods []string
+
+	// InspectJoined answers an error with several causes (errors.Join, fmt.Errorf
+	// with two %w) like one with a single unclassified cause: by the caller's
+	// context, then Unavailable when any cause is a context error, and Internal
+	// otherwise. Without it such an error is Unavailable "unavailable", whatever its
+	// causes. A classified error in a branch is not used in either case.
+	InspectJoined bool
 }
 
 // WithErrorMapper installs the mapper for unary and streaming calls. From
@@ -170,7 +177,7 @@ func WithErrorMapper(cfg ErrorMapperConfig) Option {
 	return func(s *Server) {
 		s.errorMapper = errmap.New(cfg.Log, func(any) {
 			s.logSafely(func() { s.logger.Warn("error mapper log callback panicked") })
-		}, cfg.NeutralMethods)
+		}, cfg.NeutralMethods, cfg.InspectJoined)
 	}
 }
 
@@ -320,7 +327,8 @@ func WithPanicHandler(handler func(ctx context.Context, method string, p any)) O
 // WithRequestLogging enables or disables logging one line per gRPC call through
 // the server's logger:
 // "rpc" with the method, code and duration, at error level for Internal,
-// Unknown, DataLoss and Unavailable. Messages and metadata are never logged. The
+// Unknown, DataLoss and Unavailable. Messages and metadata are never logged, and the
+// error only with WithRequestLogErrors. The
 // line reports what the handler chain returned: a call gRPC refuses before it,
 // such as an unknown method or an undecodable request, is not logged, and a
 // failure to send the response afterwards does not show. A
@@ -329,6 +337,19 @@ func WithPanicHandler(handler func(ctx context.Context, method string, p any)) O
 func WithRequestLogging(enabled bool) Option {
 	return func(s *Server) {
 		s.cfg.RequestLogging = enabled
+	}
+}
+
+// WithRequestLogErrors adds the error of a failed call to its line of
+// WithRequestLogging, as the attribute "error", at the level the line has. It is
+// the original error, the one WithErrorMapper was given, and may contain private
+// information. A classified error is written as its text, without its cause: use
+// ErrorMapperConfig.Log to record that. It is off by default, and does nothing
+// without request logging.
+// When a budget of WithDeadlines replaced the error, the line has the replacement.
+func WithRequestLogErrors(enabled bool) Option {
+	return func(s *Server) {
+		s.requestLogErrors = enabled
 	}
 }
 

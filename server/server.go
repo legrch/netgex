@@ -90,6 +90,7 @@ type Server struct {
 	grpcUnaryServerInterceptors  []grpc.UnaryServerInterceptor
 	grpcStreamServerInterceptors []grpc.StreamServerInterceptor
 	errorMapper                  *errmap.Mapper
+	requestLogErrors             bool
 	deadlinePolicy               DeadlinePolicy
 	gwServerMuxOptions           []runtime.ServeMuxOption
 	gwCORSEnabled                bool
@@ -688,8 +689,8 @@ func (s *Server) buildProcesses() *assembly {
 	// Request logging comes right after the outer recovery, so it records the code
 	// the caller receives
 	if s.cfg.RequestLogging {
-		outerUnary = append(outerUnary, interceptor.UnaryLogging(s.logger))
-		outerStream = append(outerStream, interceptor.StreamLogging(s.logger))
+		outerUnary = append(outerUnary, interceptor.UnaryLogging(s.logger, s.requestLogErrors))
+		outerStream = append(outerStream, interceptor.StreamLogging(s.logger, s.requestLogErrors))
 	}
 	outerUnary, outerStream = s.appendMapperAndDeadlines(outerUnary, outerStream)
 

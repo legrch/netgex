@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+
+	"github.com/legrch/netgex/internal/errmap"
 )
 
 var errBudget = errors.New("server deadline budget exceeded")
@@ -20,14 +22,20 @@ var errBudget = errors.New("server deadline budget exceeded")
 // The budget starts when the deadline interceptor is entered and works by cooperative
 // cancellation: handlers see the bounded context end, and the server judges the result
 // when the chain returns. A call whose server budget fired answers DeadlineExceeded,
-// whatever the handler returned after it. A caller that needs a bound on response time
-// sets its own deadline.
+// whatever the handler returned after it, unless KeepStatus is set. A caller that needs a
+// bound on response time sets its own deadline.
 type DeadlinePolicy struct {
 	Unary time.Duration // Default for unary calls. Zero adds no deadline.
 
 	// Methods overrides the unary default by full gRPC method name, such as
 	// /example.v1.Service/Method. Zero adds no deadline for that method.
 	Methods map[string]time.Duration
+
+	// KeepStatus keeps an error of the chain that is itself a gRPC status, one with a
+	// GRPCStatus method, when the budget has fired: a deliberate answer, such as an
+	// Unavailable with a retry delay, reaches the caller. A status wrapped with %w, any
+	// other error and a success still answer DeadlineExceeded.
+	KeepStatus bool
 }
 
 func (p DeadlinePolicy) validate() error {
@@ -60,6 +68,11 @@ func (p DeadlinePolicy) unary(ctx context.Context, req any, info *grpc.UnaryServ
 	// Once the server's own budget has fired the call has failed, whatever the handler
 	// returned after it. The caller's cancellation, if it came first, is not the budget.
 	if errors.Is(context.Cause(budgetCtx), errBudget) {
+		if p.KeepStatus {
+			if kept, ok := errmap.KeepStatus(err); ok {
+				return nil, kept
+			}
+		}
 		return nil, context.DeadlineExceeded
 	}
 	return resp, err
