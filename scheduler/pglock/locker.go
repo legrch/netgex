@@ -6,8 +6,10 @@ package pglock
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -138,7 +140,22 @@ type poolConnection struct {
 
 func (c poolConnection) Discard(ctx context.Context) error {
 	// Remove the session from the pool before closing it.
-	return c.Hijack().Close(ctx)
+	conn := c.Hijack()
+	socket := conn.PgConn().Conn()
+	if secure, ok := socket.(*tls.Conn); ok {
+		socket = secure.NetConn() // Closing TLS may wait for a write of its own.
+	}
+	stop := context.AfterFunc(ctx, func() { _ = socket.Close() })
+	defer stop()
+	err := conn.Close(ctx)
+	// After a query that timed out pgx has marked the connection closed and closes it in the
+	// background, up to 15 seconds later. PostgreSQL ends the session, and frees the lock, once
+	// it sees the socket closed. The cancel request of pgx has a connection of its own.
+	_ = socket.Close()
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
 }
 
 func discard(ctx context.Context, conn connection) error {

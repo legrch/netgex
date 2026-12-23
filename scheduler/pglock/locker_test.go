@@ -3,12 +3,15 @@ package pglock
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -142,6 +145,63 @@ func newFakeLocker(t *testing.T, conn connection) *Locker {
 	l.acquire = func(context.Context) (connection, error) { return conn, nil }
 	require.NoError(t, l.RegisterLock("job-a", testLockID))
 	return l
+}
+
+// PostgreSQL that does not answer a query, nor the cancellation pgx sends for it, must
+// not keep the session: pgx itself gives that cancellation 15 seconds.
+func TestUnansweredLockClosesTheSession(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	sessionEnded := make(chan error, 1)
+	go func() {
+		session, err := listener.Accept()
+		if err != nil {
+			sessionEnded <- err
+			return
+		}
+		defer session.Close()
+		// The cancellation comes on a second connection, which stays open and silent.
+		go func() {
+			if canceling, err := listener.Accept(); err == nil {
+				t.Cleanup(func() { _ = canceling.Close() })
+			}
+		}()
+		sessionEnded <- serveSilently(session)
+	}()
+
+	pool, err := pgxpool.New(t.Context(), "postgres://test@"+listener.Addr().String()+"/test?sslmode=disable")
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	l := New(pool)
+	require.NoError(t, l.RegisterLock("job-a", 1))
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	_, err = l.Lock(ctx, "job-a")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	select {
+	case err := <-sessionEnded:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("the session is still open")
+	}
+}
+
+// serveSilently accepts a client and answers nothing more until it disconnects.
+func serveSilently(session net.Conn) error {
+	backend := pgproto3.NewBackend(session, session)
+	if _, err := backend.ReceiveStartupMessage(); err != nil {
+		return err
+	}
+	backend.Send(&pgproto3.AuthenticationOk{})
+	backend.Send(&pgproto3.BackendKeyData{ProcessID: 1, SecretKey: 1})
+	backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+	if err := backend.Flush(); err != nil {
+		return err
+	}
+	_, err := io.Copy(io.Discard, session)
+	return err
 }
 
 type fakeConn struct {
