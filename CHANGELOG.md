@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `server.WithRequestLogRefusals(false)` leaves out of the lines of `WithRequestLogErrors` an error that is a
   gRPC status itself, unless the line is at error level. By default the lines are as before.
+- `scheduler.WithRunContext` gives jobs a context that comes from the one of `Run`: a job sees its values and
+  is cancelled when it ends. By default a job sees neither and is cancelled when `Shutdown` begins, as before.
 
 ## [1.8.0] - 2026-12-23
 

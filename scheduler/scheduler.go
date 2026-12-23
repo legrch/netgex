@@ -34,6 +34,8 @@ type Scheduler struct {
 	shutdownTimeout time.Duration
 	lockTimeout     time.Duration
 	runCtx          context.Context
+	// jobsInRunContext derives the context of a job from runCtx.
+	jobsInRunContext bool
 
 	mu                sync.Mutex
 	jobs              map[string]struct{}

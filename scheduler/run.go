@@ -59,7 +59,9 @@ func (s *Scheduler) runJob(ctx context.Context, job Job) {
 		gauge.Inc()
 		defer gauge.Dec()
 	}
-	result, duration := s.invoke(ctx, job)
+	jobCtx, release := s.jobContext(ctx, admissionCtx)
+	defer release()
+	result, duration := s.invoke(jobCtx, job)
 	if audited {
 		s.finishAudit(ctx, job.Name, runID, result, duration)
 	}
@@ -101,6 +103,20 @@ func (s *Scheduler) acquireRunLock(ctx context.Context, job Job) (func(), bool) 
 
 func (s *Scheduler) isAdmitted(ctx, admissionCtx context.Context) bool {
 	return !s.admissionClosed.Load() && ctx.Err() == nil && (admissionCtx == nil || admissionCtx.Err() == nil)
+}
+
+// jobContext is the context a job runs in: ctx, which gocron ends at shutdown, or with
+// WithRunContext one from the context of Run that ends with ctx too.
+func (s *Scheduler) jobContext(ctx, runCtx context.Context) (context.Context, context.CancelFunc) {
+	if !s.jobsInRunContext || runCtx == nil {
+		return ctx, func() {}
+	}
+	jobCtx, cancel := context.WithCancelCause(runCtx)
+	stop := context.AfterFunc(ctx, func() { cancel(context.Cause(ctx)) })
+	return jobCtx, func() {
+		stop()
+		cancel(nil)
+	}
 }
 
 func (s *Scheduler) runContext() context.Context {
