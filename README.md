@@ -234,6 +234,7 @@ The server package provides the following configuration options:
 - `WithCallSpans(enabled bool)` - Enables or disables the span recorded for every gRPC call when tracing is on (on by default; turn it off when otelgrpc records the calls)
 - `WithPanicHandler(handler func(ctx context.Context, method string, p any))` - Calls handler with every panic the recovery catches, to report it
 - `WithRequestLogging(enabled bool)` - Enables or disables one log line per handled gRPC call, with what the handler returned (off by default)
+- `WithRequestLogErrors(enabled bool)` - Adds the original error of a failed call to its line; it may contain private information (off by default)
 - `WithServices(registrars ...service.Registrar)` - Sets the service registrars
 - `WithProcesses(processes ...Process)` - Adds additional processes to the server
 
@@ -285,6 +286,11 @@ fallback. A valid outermost `GRPCStatus()` and a nil error bypass it. For a
 classified occurrence, the discarded keys are included; other errors have no
 discarded keys. A panic in the callback is caught and reported through the
 server logger, and does not change the mapped status.
+
+An error with several causes, such as one made by `errors.Join`, answers
+`Unavailable` whatever its causes are. With `ErrorMapperConfig.InspectJoined` it is
+answered like an unclassified error with one cause: `Unavailable` when one of them
+is a context error, `Internal` otherwise.
 
 A definition can do more than `Define` alone:
 
@@ -536,7 +542,9 @@ The budget starts when the deadline interceptor is entered and works by
 cooperative cancellation: handlers see the bounded context end, and the server
 judges the result when the chain returns. A call whose server budget fired
 answers `DeadlineExceeded`, whatever the handler returned after it. A caller
-that needs a bound on response time sets its own deadline.
+that needs a bound on response time sets its own deadline. With `KeepStatus` an
+error that is itself a gRPC status is kept, so a deliberate `Unavailable` with a
+retry delay still reaches the caller.
 
 The policy runs after outer recovery and request logging, before application
 interceptors in the gRPC chain. A single `grpc.UnaryInterceptor` or

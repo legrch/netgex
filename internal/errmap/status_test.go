@@ -77,7 +77,7 @@ func statusCases() []statusCase {
 func TestStatusFollowsTheDocumentedOrder(t *testing.T) {
 	for _, tc := range statusCases() {
 		t.Run(tc.name, func(t *testing.T) {
-			st, dropped, direct := Status(tc.ctx(t), tc.err)
+			st, dropped, direct := Status(tc.ctx(t), tc.err, false)
 			require.NotNil(t, st)
 			assert.Equal(t, tc.code, st.Code())
 			assert.Equal(t, tc.message, st.Message())
@@ -87,7 +87,7 @@ func TestStatusFollowsTheDocumentedOrder(t *testing.T) {
 		})
 	}
 
-	st, dropped, direct := Status(t.Context(), nil)
+	st, dropped, direct := Status(t.Context(), nil, false)
 	assert.Nil(t, st)
 	assert.Nil(t, dropped)
 	assert.False(t, direct)
@@ -95,7 +95,7 @@ func TestStatusFollowsTheDocumentedOrder(t *testing.T) {
 
 func TestStatusReturnsTheDroppedKeys(t *testing.T) {
 	def := errx.Define(errx.Invalid, "example.api", "invalid", "invalid input", errx.Fields("field"))
-	_, dropped, _ := Status(t.Context(), fmt.Errorf("w: %w", def.With("secret", "x").With("field", "y")))
+	_, dropped, _ := Status(t.Context(), fmt.Errorf("w: %w", def.With("secret", "x").With("field", "y")), false)
 	assert.Equal(t, []string{"secret"}, dropped)
 }
 
@@ -110,8 +110,8 @@ func TestStatusIsWhatTheMapperSends(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := tc.ctx(t)
 			var logged []string
-			mapper := New(func(_ context.Context, _ string, _ error, dropped []string) { logged = dropped }, nil, []string{neutralMethod})
-			want, dropped, _ := Status(ctx, tc.err)
+			mapper := New(func(_ context.Context, _ string, _ error, dropped []string) { logged = dropped }, nil, []string{neutralMethod}, false)
+			want, dropped, _ := Status(ctx, tc.err, false)
 			got := status.Convert(mapper.mapError(ctx, unaryMethod, tc.err))
 			assert.Equal(t, wireBytes(t, want), wireBytes(t, got))
 			assert.Equal(t, dropped, logged)
@@ -135,12 +135,12 @@ func TestGoldenBareStatus(t *testing.T) {
 		errx.Unimplemented: codes.Unimplemented, errx.Internal: codes.Internal,
 	} {
 		t.Run(kind.String(), func(t *testing.T) {
-			plain, _, _ := Status(t.Context(), errx.New(kind, "operation failed", errx.Text("private text")))
+			plain, _, _ := Status(t.Context(), errx.New(kind, "operation failed", errx.Text("private text")), false)
 			assert.Equal(t, status.New(code, "operation failed").Proto(), plain.Proto(), "code and message only")
 			wire := wireBytes(t, plain)
 			assert.Equal(t, wireBytes(t, status.New(code, "operation failed")), wire)
 
-			retried, _, _ := Status(t.Context(), errx.New(kind, "operation failed", errx.Retry(2*time.Second)).Cause(errors.New("x")))
+			retried, _, _ := Status(t.Context(), errx.New(kind, "operation failed", errx.Retry(2*time.Second)).Cause(errors.New("x")), false)
 			assert.Equal(t, code, retried.Code())
 			assert.Equal(t, "operation failed", retried.Message())
 			details := retried.Details()
@@ -157,7 +157,7 @@ func TestGoldenBareStatus(t *testing.T) {
 func TestDeterministicPackingKeepsTheSingleKeyBytes(t *testing.T) {
 	def := errx.Define(errx.Exhausted, "example.api", "busy", "try again", errx.Fields("queue"), errx.Retry(time.Second))
 	for _, err := range []error{def, def.With("queue", "low")} {
-		got, _, _ := Status(t.Context(), err)
+		got, _, _ := Status(t.Context(), err, false)
 		legacy, detailErr := status.New(codes.ResourceExhausted, "try again").WithDetails(
 			&errdetails.ErrorInfo{Reason: "busy", Domain: "example.api", Metadata: got.Details()[0].(*errdetails.ErrorInfo).GetMetadata()},
 			&errdetails.RetryInfo{RetryDelay: durationpb.New(time.Second)})
@@ -170,8 +170,8 @@ func TestTextDoesNotReachTheWire(t *testing.T) {
 	without := errx.Define(errx.Exhausted, "example.api", "busy", "try again", errx.Fields("queue"), errx.Retry(time.Second))
 	with := errx.Define(errx.Exhausted, "example.api", "busy", "try again", errx.Fields("queue"), errx.Retry(time.Second),
 		errx.Text("private queue text"))
-	a, _, _ := Status(t.Context(), without.With("queue", "q"))
-	b, _, _ := Status(t.Context(), with.With("queue", "q"))
+	a, _, _ := Status(t.Context(), without.With("queue", "q"), false)
+	b, _, _ := Status(t.Context(), with.With("queue", "q"), false)
 	assert.Equal(t, wireBytes(t, a), wireBytes(t, b))
 	assert.NotContains(t, string(wireBytes(t, b)), "private")
 }
@@ -180,7 +180,7 @@ func TestDerivedStatusUsesTheChildValues(t *testing.T) {
 	parent := errx.Define(errx.Exhausted, "example.api", "rate_limited", "slow down", errx.Retry(time.Second))
 	child := parent.Derive(errx.Message("slow down, account"), errx.Fields("account"), errx.Retry(3*time.Second),
 		errx.Text("rate limited: account"))
-	st, _, _ := Status(t.Context(), fmt.Errorf("w: %w", child.With("account", "a")))
+	st, _, _ := Status(t.Context(), fmt.Errorf("w: %w", child.With("account", "a")), false)
 	assert.Equal(t, codes.ResourceExhausted, st.Code())
 	assert.Equal(t, "slow down, account", st.Message())
 	details := st.Details()
@@ -195,7 +195,7 @@ func TestDerivedStatusUsesTheChildValues(t *testing.T) {
 	assert.Equal(t, 3*time.Second, retry.GetRetryDelay().AsDuration())
 
 	bareChild := errx.New(errx.Forbidden, "access denied").Derive(errx.Message("device revoked"))
-	st, _, _ = Status(t.Context(), bareChild)
+	st, _, _ = Status(t.Context(), bareChild, false)
 	assert.Equal(t, status.New(codes.PermissionDenied, "device revoked").Proto(), st.Proto())
 }
 
@@ -204,11 +204,51 @@ func TestDerivedStatusUsesTheChildValues(t *testing.T) {
 func TestStatusOfTheOutermostErrorPrecedesFind(t *testing.T) {
 	cause := errx.New(errx.Forbidden, "denied")
 	err := &statusWithCause{status: status.New(codes.Aborted, "deliberate"), cause: cause}
-	st, _, direct := Status(t.Context(), err)
+	st, _, direct := Status(t.Context(), err, false)
 	if !direct || st.Code() != codes.Aborted {
 		t.Errorf("Status() = %v, direct %v", st, direct)
 	}
 	if found, ok := errx.Find(err); !ok || !errors.Is(found, cause) {
 		t.Errorf("Find() = %v, %v", found, ok)
 	}
+}
+
+// With inspectJoined several causes are answered like one that is not classified,
+// and nothing else changes.
+func TestInspectJoined(t *testing.T) {
+	private := errors.New("private dependency error")
+	classified := errx.Define(errx.NotFound, "example.api", "missing", "record not found")
+	timeout := fmt.Errorf("database: %w", context.DeadlineExceeded)
+	for _, tc := range []statusCase{
+		{"no context error", liveContext, errors.Join(private, private), codes.Internal, "internal error", 0, false},
+		{
+			"an inner timeout", liveContext, fmt.Errorf("w: %w", errors.Join(private, timeout)),
+			codes.Unavailable, "service temporarily unavailable", 0, false,
+		},
+		{"two %w", liveContext, fmt.Errorf("%w: %w", private, context.Canceled), codes.Unavailable, "service temporarily unavailable", 0, false},
+		{"caller expired", expiredContext, errors.Join(private, timeout), codes.DeadlineExceeded, "deadline exceeded", 0, false},
+		{"caller canceled", canceledContext, errors.Join(private, timeout), codes.Canceled, "request canceled", 0, false},
+		{"a classified branch is not used", liveContext, errors.Join(private, classified), codes.Internal, "internal error", 0, false},
+		{"classified above the join", liveContext, classified.Cause(errors.Join(private, timeout)), codes.NotFound, "record not found", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mapped := New(nil, nil, nil, true).mapError(tc.ctx(t), unaryMethod, tc.err)
+			st := status.Convert(mapped)
+			assert.Equal(t, tc.code, st.Code())
+			assert.Equal(t, tc.message, st.Message())
+			assert.Len(t, st.Details(), tc.details)
+			assert.Equal(t, tc.err, Original(mapped))
+		})
+	}
+	for _, tc := range statusCases() {
+		var multi multiCause
+		if errors.As(tc.err, &multi) {
+			continue
+		}
+		plain, _, _ := Status(tc.ctx(t), tc.err, false)
+		inspected, _, _ := Status(tc.ctx(t), tc.err, true)
+		assert.True(t, proto.Equal(plain.Proto(), inspected.Proto()), tc.name)
+	}
+	joined := errors.Join(private, timeout)
+	assert.Equal(t, joined, Original(joined))
 }

@@ -24,6 +24,12 @@ the minimum versions of the `golang.org/x` modules; a program links it only with
 - `transports/grpc` serves such methods on a gRPC server, with the interceptors of that server around
   them and the original error passed on. `rpc.Method.CallWithHeaders` returns the headers and trailers
   a method set.
+- `server.WithRequestLogErrors` adds the original error of a failed call to its line of
+  `WithRequestLogging`. It may contain private information.
+- `DeadlinePolicy.KeepStatus` keeps an error that is itself a gRPC status when the budget of the
+  call has fired, instead of answering `DeadlineExceeded`.
+- `ErrorMapperConfig.InspectJoined` answers an error with several causes by the caller's context and
+  its causes, `Unavailable` for a context error and `Internal` otherwise, instead of `Unavailable` for all.
 - `interceptors/recovery`, `interceptors/observe` and `interceptors/deadline` are optional
   interceptors for a `connect.Server`.
 

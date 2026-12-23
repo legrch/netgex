@@ -42,9 +42,12 @@ import (
 //     Unavailable "service temporarily unavailable".
 //  5. Anything else gives Internal "internal error".
 //
+// With ErrorMapperConfig.InspectJoined, which ErrorStatus does not know, the
+// mapper leaves rule 2a out: rules 3 to 5 answer such an error.
+//
 // For a method in NeutralMethods the mapper applies rule 1 and otherwise
 // answers Unavailable "unavailable".
 func ErrorStatus(ctx context.Context, err error) *status.Status {
-	st, _, _ := errmap.Status(ctx, err)
+	st, _, _ := errmap.Status(ctx, err, false)
 	return st
 }
