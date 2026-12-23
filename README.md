@@ -532,6 +532,10 @@ err = jobs.AddJob(scheduler.Job{Name: "reconcile", Schedule: scheduler.Every(tim
   adds only the call, with the same request on every run.
 - Nobody is signed in. An interceptor that checks access finds `schedule.Protocol` in
   `connect.CallInfo` and decides which methods the schedule may call.
+- The lock of a job covers the call. An interceptor that returns before the method does
+  leaves the method running after the lock is released, and the next run may overlap
+  it. `interceptors/deadline` waits; one that does not needs a method that is safe to
+  overlap.
 - `transports/grpc` opens a whole service. Put methods that only the schedule may
   call in a service of their own, and do not register it there.
 - A loop that claims items from a queue is not a call with a request: use

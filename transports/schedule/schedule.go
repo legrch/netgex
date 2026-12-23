@@ -25,6 +25,11 @@ const Protocol = "schedule"
 // interceptor that checks access recognizes it by Protocol and decides which
 // methods the schedule may call.
 //
+// The run is over, and the lock of the job is released, when the call returns. An
+// interceptor that gives up on a method and returns first leaves it running, and the
+// next run may overlap it: see rpc.Method.Call. Use interceptors that wait, such as
+// interceptors/deadline, or make the method safe to overlap.
+//
 // The error of the method comes back to the scheduler as it is, which logs it with
 // its private text. The response is dropped: a method that has something to record
 // records it itself. Func fails when method is not bound or request is not a
@@ -34,7 +39,7 @@ func Func(method rpc.Method, request proto.Message) (scheduler.JobFunc, error) {
 	if desc == nil {
 		return nil, errors.New("schedule: the method is not bound")
 	}
-	if request == nil {
+	if request == nil || !request.ProtoReflect().IsValid() {
 		return nil, fmt.Errorf("schedule: %s has no request", desc.FullName())
 	}
 	if got, want := request.ProtoReflect().Descriptor().FullName(), desc.Input().FullName(); got != want {

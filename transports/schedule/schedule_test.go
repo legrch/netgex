@@ -43,6 +43,7 @@ func TestFuncRefuses(t *testing.T) {
 	}{
 		"a method that is not bound": {rpc.Method{}, &testapi.ApplyRequest{}, "not bound"},
 		"no request":                 {apply, nil, "netgex.testapi.v1.Workspace.Apply has no request"},
+		"a nil request":              {apply, (*testapi.ApplyRequest)(nil), "netgex.testapi.v1.Workspace.Apply has no request"},
 		"a request of another method": {
 			apply, &testapi.ReadRequest{}, "takes netgex.testapi.v1.ApplyRequest, not netgex.testapi.v1.ReadRequest",
 		},
