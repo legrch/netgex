@@ -6,8 +6,6 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
-
-	"github.com/legrch/netgex/internal/late"
 )
 
 // Call is a call that ended.
@@ -17,8 +15,6 @@ type Call struct {
 	Protocol string
 	Duration time.Duration
 	// Err is the error as the inner interceptor or the method returned it, or nil.
-	// When a limit of the package deadline ended the call, it is
-	// context.DeadlineExceeded together with the error the method returned after it.
 	// Its text and causes are private: errx.Find gives what a caller may see.
 	Err error
 }
@@ -35,7 +31,7 @@ func New(report func(context.Context, Call)) connect.ServerInterceptor {
 		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
 			start := time.Now()
 			err := next(ctx, spec, stream)
-			call := Call{Procedure: spec.Procedure, Duration: time.Since(start), Err: late.Report(err)}
+			call := Call{Procedure: spec.Procedure, Duration: time.Since(start), Err: err}
 			if info, ok := connect.CallInfoForServerContext(ctx); ok {
 				call.Protocol = info.Protocol
 			}

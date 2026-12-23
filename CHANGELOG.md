@@ -10,9 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.7.1] - 2026-12-23
 
 ### Fixed
-- A call that a server budget ended keeps the error the handler returned after it in the logs:
-  `server.WithRequestLogErrors`, `ErrorMapperConfig.Log` and `interceptors/observe` had only the end of the
-  budget. The answer to the caller does not change. The error may contain private information.
+- With `server.WithRequestLogErrors` the line of a call that a budget of `WithDeadlines` ended also has the
+  error the handler returned after it. It had only the end of the budget.
 - A second `Shutdown` of the telemetry with Pyroscope profiling no longer panics.
 - The documentation says which logging and profiling settings have no effect: `LOGGING_LEVEL`,
   `LOGGING_FORMAT`, `LOGGING_FILE_PATH`, `LOGGING_ENDPOINT` and `PROFILING_SAMPLE_RATE`. The logger given to

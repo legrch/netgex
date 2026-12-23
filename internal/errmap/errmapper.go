@@ -14,7 +14,6 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/legrch/netgex/errx"
-	"github.com/legrch/netgex/internal/late"
 	"github.com/legrch/netgex/internal/rpcstatus"
 )
 
@@ -98,13 +97,12 @@ func KeepStatus(err error) (error, bool) {
 }
 
 // Original returns the error the application gave for err, the error of a call: err
-// itself when neither the mapper nor KeepStatus made it. For a call that a budget
-// ended it says so, together with the error that came after it.
+// itself when neither the mapper nor KeepStatus made it.
 func Original(err error) error {
 	if mapped, ok := err.(*statusWrapper); ok {
-		err = mapped.original
+		return mapped.original
 	}
-	return late.Report(err)
+	return err
 }
 
 // reportingStream is a stream whose context carries the observers of the call.
@@ -138,7 +136,7 @@ func (m *Mapper) mapError(ctx context.Context, method string, err error) error {
 	}
 
 	if m.log != nil {
-		m.logSafely(ctx, method, late.Report(err), dropped)
+		m.logSafely(ctx, method, err, dropped)
 	}
 	return &statusWrapper{status: mapped, original: err}
 }

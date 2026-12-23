@@ -144,9 +144,7 @@ func TestServer_RequestLogErrorsKeepsALateError(t *testing.T) {
 			assert.Contains(t, lines[0], "server budget exceeded: ")
 			assert.Contains(t, lines[0], private)
 			if name == "mapped" {
-				err := receive(t, hooked)
-				require.ErrorIs(t, err, context.DeadlineExceeded)
-				require.ErrorIs(t, err, tt.err)
+				assert.Equal(t, context.DeadlineExceeded, receive(t, hooked), "applications compare it with ==")
 			}
 		})
 	}

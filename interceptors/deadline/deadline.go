@@ -9,8 +9,6 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
-
-	"github.com/legrch/netgex/internal/late"
 )
 
 var errBudget = errors.New("deadline: server budget exceeded")
@@ -31,8 +29,7 @@ type Policy struct {
 // keeps the caller waiting. A call whose limit is over when the method returns
 // ends with context.DeadlineExceeded whatever the method answered, so an action may
 // have taken effect: its outcome is unknown. The response is held back until then,
-// because a transport such as HTTP cannot take back what it sent. The package observe
-// reports the error of the method, too.
+// because a transport such as HTTP cannot take back what it sent.
 func New(policy Policy) (connect.ServerInterceptor, error) {
 	if policy.Default < 0 {
 		return nil, fmt.Errorf("deadline: the default must be nonnegative, got %s", policy.Default)
@@ -58,7 +55,7 @@ func New(policy Policy) (connect.ServerInterceptor, error) {
 			held := &heldStream{ServerStream: stream}
 			err := next(limited, spec, held)
 			if errors.Is(context.Cause(limited), errBudget) {
-				err = late.Error(err)
+				err = context.DeadlineExceeded
 			}
 			return held.finish(err)
 		}
