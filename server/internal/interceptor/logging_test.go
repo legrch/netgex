@@ -56,7 +56,7 @@ func TestUnaryLogging(t *testing.T) {
 // The line has the error a deadline replaced, and the caller does not.
 func TestUnaryLogging_KeepsALateError(t *testing.T) {
 	handler := func(ctx context.Context, _ any) (any, error) {
-		KeepLate(ctx, errors.New("private"))
+		KeepLate(ctx, errors.New("private"), true)
 		return nil, context.DeadlineExceeded
 	}
 
@@ -71,7 +71,7 @@ func TestUnaryLogging_KeepsALateError(t *testing.T) {
 // A refusal that came after the budget is left out like any other, and the end of the budget stays.
 func TestUnaryLogging_LeavesOutALateRefusal(t *testing.T) {
 	line, err := logUnary(t, LogErrors{Enabled: true, NoRefusals: true}, func(ctx context.Context, _ any) (any, error) {
-		KeepLate(ctx, status.Error(codes.NotFound, "no account"))
+		KeepLate(ctx, status.Error(codes.NotFound, "no account"), true)
 		return nil, context.DeadlineExceeded
 	})
 	assert.Equal(t, context.DeadlineExceeded, err)

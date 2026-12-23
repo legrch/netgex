@@ -21,6 +21,8 @@ type multiCause interface{ Unwrap() []error }
 type statusWrapper struct {
 	status   *status.Status
 	original error
+	// itself says that original had the status itself
+	itself bool
 }
 
 func (e *statusWrapper) Error() string {
@@ -41,7 +43,7 @@ func KeepStatus(err error) (error, bool) {
 	if kept == nil {
 		return nil, false
 	}
-	return &statusWrapper{status: kept, original: err}, true
+	return &statusWrapper{status: kept, original: err, itself: true}, true
 }
 
 // Original returns the error the application gave for err, the error of a call: err
@@ -51,6 +53,16 @@ func Original(err error) error {
 		return mapped.original
 	}
 	return err
+}
+
+// HadStatus reports whether the Original of err had its status itself, as it was found
+// when that status was read. For an err that is its own Original it returns itself,
+// which is what the caller found.
+func HadStatus(err error, itself bool) bool {
+	if mapped, ok := err.(*statusWrapper); ok {
+		return mapped.itself
+	}
+	return itself
 }
 
 // Status maps err as the mapper does for a method that is not neutral. It

@@ -28,7 +28,13 @@ type Failure struct {
 // An error is code of the application, and reading it can panic: the status is
 // then Internal, "internal error", and the failure says what happened. Nothing
 // else is guarded: a chain that wraps itself has no end for gRPC either.
-func StatusOf(err error) (st *status.Status, failure *Failure) {
+func StatusOf(err error) (*status.Status, *Failure) {
+	rep, failure := read(err)
+	return rep.Status, failure
+}
+
+// read is StatusOf with the rest of the report.
+func read(err error) (rep Report, failure *Failure) {
 	completed := false
 	defer func() {
 		if completed {
@@ -37,7 +43,8 @@ func StatusOf(err error) (st *status.Status, failure *Failure) {
 		// recover() is nil for panic(nil) under panicnil=1 and for runtime.Goexit:
 		// that the call did not return is what says it failed
 		value := recover()
-		st, failure = status.New(codes.Internal, "internal error"), &Failure{Value: value, Stack: debug.Stack()}
+		rep = Report{Failed: true, Status: status.New(codes.Internal, "internal error")}
+		failure = &Failure{Value: value, Stack: debug.Stack()}
 	}()
 	st, ok := status.FromError(err)
 	if !ok {
@@ -46,8 +53,9 @@ func StatusOf(err error) (st *status.Status, failure *Failure) {
 	if st.Code() == codes.OK {
 		st = status.New(codes.Unknown, err.Error())
 	}
+	_, itself := err.(interface{ GRPCStatus() *status.Status })
 	completed = true
-	return st, nil
+	return Report{Failed: true, Status: st, Itself: ok && itself}, nil
 }
 
 // Report is how a call ended.
@@ -56,6 +64,9 @@ type Report struct {
 	Failed bool
 	// Status is the status the call is answered with; OK when it did not fail
 	Status *status.Status
+	// Itself is true when the error of the call had the status itself, and not an error
+	// inside it. An error whose GRPCStatus method returns nil has none.
+	Itself bool
 }
 
 // reports are the functions waiting for the report of one call, which is made once,
@@ -119,6 +130,5 @@ func reportOf(err error) (Report, *Failure) {
 	if err == nil {
 		return Report{Status: status.New(codes.OK, "")}, nil
 	}
-	st, failure := StatusOf(err)
-	return Report{Failed: true, Status: st}, failure
+	return read(err)
 }

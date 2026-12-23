@@ -49,16 +49,30 @@ func StreamLogging(logger *slog.Logger, logErrors LogErrors) grpc.StreamServerIn
 // late is the error a handler returned after a server budget had ended the call.
 // The deadline replaces it, and everything outside sees context.DeadlineExceeded
 // itself, which applications compare with ==. Only the line of the call has both.
-type late struct{ err error }
+type late struct {
+	err error
+	// unread says that err was not asked for a status of its own yet
+	unread bool
+}
 
 type lateKey struct{}
 
 // KeepLate keeps err, which may be nil, for the line of the call, if it is to have
-// the error.
-func KeepLate(ctx context.Context, err error) {
+// the error. unread says that err may have a status itself, which nobody has read: it is
+// read here if the line depends on it. Otherwise err has none.
+func KeepLate(ctx context.Context, err error, unread bool) {
 	if l, ok := ctx.Value(lateKey{}).(*late); ok {
-		l.err = err
+		l.err, l.unread = err, unread
 	}
+}
+
+// isRefusal reports whether the late error is a gRPC status itself.
+func (l *late) isRefusal() bool {
+	if !l.unread {
+		return false
+	}
+	_, itself := errmap.KeepStatus(l.err)
+	return itself
 }
 
 // overrun is both errors in the log.
@@ -71,24 +85,19 @@ func (e overrun) Error() string { return "server budget exceeded: " + e.late.Err
 func (e overrun) Unwrap() []error { return []error{e.replacement, e.late} }
 
 // original is the error for the line of a call that failed with err, or nil when
-// there is none to show. noRefusals leaves out what isRefusal reports.
-func original(ctx context.Context, err error, noRefusals bool) error {
+// there is none to show. noRefusals leaves out an error that is a gRPC status itself, as
+// rep, or the mapper before it, found when it read the status. A wrapped status is not a
+// refusal, for the text around it is not in the answer.
+func original(ctx context.Context, err error, rep rpc.Report, noRefusals bool) error {
+	refusal := errmap.HadStatus(err, rep.Itself)
 	err = errmap.Original(err)
-	if l, ok := ctx.Value(lateKey{}).(*late); ok && l.err != nil && (!noRefusals || !isRefusal(l.err)) {
+	if l, ok := ctx.Value(lateKey{}).(*late); ok && l.err != nil && (!noRefusals || !l.isRefusal()) {
 		return overrun{err, l.err}
 	}
-	if noRefusals && isRefusal(err) {
+	if noRefusals && refusal {
 		return nil
 	}
 	return err
-}
-
-// isRefusal reports whether err is a gRPC status itself. Its GRPCStatus method is not
-// called: the status of a call is read once. A wrapped status is not a refusal, for
-// the text around it is not in the answer.
-func isRefusal(err error) bool {
-	_, ok := err.(interface{ GRPCStatus() *status.Status })
-	return ok
 }
 
 // logged runs the call and writes its line. A panic that unwinds through here, from
@@ -127,7 +136,7 @@ func logCall(ctx context.Context, logger *slog.Logger, logErrors LogErrors, meth
 			attrs := []slog.Attr{slog.String("method", method), slog.String("code", code.String()), slog.Duration("duration", duration)}
 			if logErrors.Enabled && err != nil {
 				skip := logErrors.NoRefusals && level < slog.LevelError
-				if shown := original(ctx, err, skip); shown != nil {
+				if shown := original(ctx, err, rep, skip); shown != nil {
 					attrs = append(attrs, slog.Any("error", shown))
 				}
 			}

@@ -191,11 +191,22 @@ func TestDeadlinePolicyKeepStatus(t *testing.T) {
 	}
 }
 
-// noStatusError has the method of a status error and no status.
-type noStatusError struct{}
+// noStatusError has the method of a status error and no status. It counts in reads,
+// when it has one, how often it was asked.
+type noStatusError struct {
+	text    string
+	wrapped error
+	reads   *atomic.Int32
+}
 
-func (noStatusError) Error() string              { return "no status" }
-func (noStatusError) GRPCStatus() *status.Status { return nil }
+func (e noStatusError) Error() string { return "no status" + e.text }
+func (e noStatusError) Unwrap() error { return e.wrapped }
+func (e noStatusError) GRPCStatus() *status.Status {
+	if e.reads != nil {
+		e.reads.Add(1)
+	}
+	return nil
+}
 
 // The status of a kept error is read once, whether or not a mapper is outside, and
 // the request log still gets the error of the application.

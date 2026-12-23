@@ -74,7 +74,8 @@ func (p DeadlinePolicy) unary(ctx context.Context, req any, info *grpc.UnaryServ
 				return nil, kept
 			}
 		}
-		interceptor.KeepLate(ctx, err)
+		// With KeepStatus the error was asked for a status above, and has none
+		interceptor.KeepLate(ctx, err, !p.KeepStatus)
 		return nil, context.DeadlineExceeded
 	}
 	return resp, err
