@@ -36,13 +36,13 @@ This package offers a unified approach to create and manage various server compo
   - `schedule/` - as scheduled jobs
 - `interceptors/` - Optional interceptors for a `connect.Server`
 - `splash/` - Terminal startup display
-- `internal/` - Internal implementation details:
-  - `grpc/` - gRPC server implementation
-  - `gateway/` - HTTP/REST gateway server implementation
-  - `metrics/` - Metrics server for Prometheus
-  - `pprof/` - Profiling server
-  - `pyroscope/` - Continuous profiling
+- `internal/` - What several packages share and nobody else can import: `safe/`, which calls code of the
+  application that may panic, and `testkit/` for the tests
+- `tests/` - The tests that are not unit tests, see [Tests](#tests)
 - `examples/` - Example implementations
+
+What only one package uses is in the `internal/` of that package: `server/internal/` has the gRPC,
+gateway, metrics and profiling servers, the telemetry and the interceptors of `server/`.
 
 ## Usage
 
@@ -945,15 +945,18 @@ Common tasks:
 - `task test` - Run tests
 - `task test:coverage` - Run tests with coverage report
 - `task test:fuzz` - Fuzz the parsers of requests
-- `task mock` - Generate mocks
 
 ### Tests
 
-- Unit tests are next to the code. Those of `server` also start real listeners.
-- `internal/e2e` runs a whole application as separate processes and uses it from outside: methods
+- Unit tests are next to the code: the tests of `name.go`, its fuzz tests included, are in
+  `name_test.go`, and there is no test file without the file it tests. The one exception is
+  `example_test.go`, which the documentation shows as a whole program.
+- `tests/integration` uses the public packages as an application does: `server` starts whole servers
+  and calls them, `interceptors` runs the shared interceptors together, `pglock` needs PostgreSQL.
+- `tests/e2e` runs a whole application as separate processes and uses it from outside: methods
   over gRPC, HTTP, MCP, the command line and a schedule, failures, health and metrics, SIGTERM, and a
   replica that takes over a job.
-- Fuzz tests feed the parsers of requests with arbitrary input.
+- `tests/arch` checks these rules.
 
 `task test` runs all but the fuzzing. The tests that need PostgreSQL are skipped unless
 `NETGEX_TEST_DATABASE_URL` names a test database; CI always runs them. CI fails when less than 90 % of

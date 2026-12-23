@@ -145,9 +145,6 @@ linters:
           - gosec
           - govet
         path: _test\.go
-      - linters:
-          - all
-        path: mocks/
       # What version 2 of golangci-lint newly reports in code older than it.
       - linters:
           - noctx
@@ -158,7 +155,7 @@ linters:
         text: ^(net\.Dial|net/http/httptest\.NewRequest|os/exec\.Command)
       - linters:
           - goconst
-        path: ^(config/config|internal/telemetry/interceptors)\.go$
+        path: ^(config/config|server/internal/telemetry/interceptors)\.go$
       - linters:
           - gocritic
         text: ^(importShadow|dupOption)
@@ -171,12 +168,8 @@ linters:
         text: ^(QF1011|SA1019.*pyroscope-go\.Config\)\.SampleRate)
       - linters:
           - errcheck
-        path: ^server/health_test\.go$
+        path: ^tests/integration/server/health_test\.go$
     paths:
-      - .*mock.*\.go$
-      - .*_mock\.go$
-      - internal/mocks
-      - .*mocks.*
       - third_party$
       - builtin$
       - ^examples/
@@ -195,10 +188,6 @@ formatters:
   exclusions:
     generated: lax
     paths:
-      - .*mock.*\.go$
-      - .*_mock\.go$
-      - internal/mocks
-      - .*mocks.*
       - third_party$
       - builtin$
       - ^examples/

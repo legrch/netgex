@@ -10,6 +10,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/legrch/netgex/internal/testkit"
 )
 
 // quiet is how long a test watches for a step that must not come. A wrong
@@ -92,7 +94,7 @@ func TestPollRunsAgainAtOnceAfterWork(t *testing.T) {
 		}
 		return stepResult{worked: true}
 	})
-	require.NoError(t, receive(t, run.done))
+	require.NoError(t, testkit.Receive(t, run.done))
 	assert.Len(t, run.steps, 3)
 	assert.Empty(t, run.errors())
 }
@@ -108,10 +110,10 @@ func TestPollWaitsTheIntervalAfterAnIdleOrFailedStep(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			run := startPoll(ctx, time.Hour, func(int) stepResult { return result })
-			assert.Equal(t, 1, receive(t, run.steps))
+			assert.Equal(t, 1, testkit.Receive(t, run.steps))
 			run.assertNoStep(t)
 			cancel()
-			require.NoError(t, receive(t, run.done), "the wait ends with the context")
+			require.NoError(t, testkit.Receive(t, run.done), "the wait ends with the context")
 			assert.Empty(t, run.steps)
 			if result.err != nil {
 				assert.Equal(t, []error{failure}, run.errors())
@@ -136,7 +138,7 @@ func TestPollRunsAgainAfterTheIntervalAndReportsEveryFailure(t *testing.T) {
 		}
 		return stepResult{}
 	})
-	require.NoError(t, receive(t, run.done))
+	require.NoError(t, testkit.Receive(t, run.done))
 	assert.Len(t, run.steps, last)
 	// The cancellation did not cause the last step's failure, so it is
 	// reported too, and no step follows it.
@@ -168,7 +170,7 @@ func TestPollDoesNotReportAFailureTheCancellationCaused(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, fail := build(t)
 			run := startPoll(ctx, time.Hour, func(int) stepResult { return stepResult{err: fail(ctx)} })
-			require.NoError(t, receive(t, run.done))
+			require.NoError(t, testkit.Receive(t, run.done))
 			assert.Len(t, run.steps, 1)
 			assert.Empty(t, run.errors())
 		})
@@ -182,7 +184,7 @@ func TestPollReportsAnUnrelatedFailureDuringShutdownAndStops(t *testing.T) {
 		cancel()
 		return stepResult{worked: true, err: failure}
 	})
-	require.NoError(t, receive(t, run.done))
+	require.NoError(t, testkit.Receive(t, run.done))
 	assert.Len(t, run.steps, 1)
 	assert.Equal(t, []error{failure}, run.errors())
 }

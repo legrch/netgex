@@ -20,7 +20,7 @@ import (
 
 	"github.com/legrch/netgex/errx"
 	"github.com/legrch/netgex/interceptors/recovery"
-	"github.com/legrch/netgex/internal/guard"
+	"github.com/legrch/netgex/internal/safe"
 	"github.com/legrch/netgex/rpc"
 )
 
@@ -146,9 +146,9 @@ func specialJSON(message protoreflect.MessageDescriptor) bool {
 }
 
 func (o *offer) handle(ctx context.Context, req *mcp.CallToolRequest) (res *mcp.CallToolResult, err error) {
-	guard.Run(func() { res = o.call(ctx, req) }, func(value any, stack []byte) {
+	safe.Call(func() { res = o.call(ctx, req) }, func(value any, stack []byte) {
 		res = failed("internal error")
-		guard.Run(func() { o.onPanic(ctx, o.method.Spec().Procedure, value, stack) }, func(any, []byte) {})
+		safe.Call(func() { o.onPanic(ctx, o.method.Spec().Procedure, value, stack) }, func(any, []byte) {})
 	})
 	return res, nil
 }

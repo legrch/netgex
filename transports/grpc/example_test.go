@@ -10,9 +10,9 @@ import (
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"google.golang.org/grpc"
 
-	"github.com/legrch/netgex/internal/testapi"
-	"github.com/legrch/netgex/internal/testapi/fake"
-	"github.com/legrch/netgex/internal/testapi/testapiconnect"
+	"github.com/legrch/netgex/internal/testkit/testapi"
+	"github.com/legrch/netgex/internal/testkit/testapi/fake"
+	"github.com/legrch/netgex/internal/testkit/testapi/testapiconnect"
 	"github.com/legrch/netgex/service"
 	bridge "github.com/legrch/netgex/transports/grpc"
 )

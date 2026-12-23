@@ -7,7 +7,7 @@ import (
 
 	"connectrpc.com/connect/v2"
 
-	"github.com/legrch/netgex/internal/guard"
+	"github.com/legrch/netgex/internal/safe"
 )
 
 // ErrPanic is the error of a call that panicked. It is not classified, so every
@@ -30,9 +30,9 @@ func New(report Report) connect.ServerInterceptor {
 	}
 	return func(next connect.ServerFunc) connect.ServerFunc {
 		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) (err error) {
-			guard.Run(func() { err = next(ctx, spec, stream) }, func(value any, stack []byte) {
+			safe.Call(func() { err = next(ctx, spec, stream) }, func(value any, stack []byte) {
 				err = ErrPanic
-				guard.Run(func() { report(ctx, spec.Procedure, value, stack) }, func(any, []byte) {})
+				safe.Call(func() { report(ctx, spec.Procedure, value, stack) }, func(any, []byte) {})
 			})
 			return err
 		}

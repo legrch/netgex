@@ -8,8 +8,8 @@ import (
 
 	"google.golang.org/grpc"
 
-	"github.com/legrch/netgex/internal/errmap"
-	"github.com/legrch/netgex/internal/interceptor"
+	"github.com/legrch/netgex/server/internal/errmap"
+	"github.com/legrch/netgex/server/internal/interceptor"
 )
 
 var errBudget = errors.New("server deadline budget exceeded")

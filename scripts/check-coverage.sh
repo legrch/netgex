@@ -1,12 +1,12 @@
 #!/bin/sh
 # Fails when the tests of the library cover a smaller share of its statements than
-# required. Mocks, generated code, test helpers and examples do not count.
+# required. Test helpers, with the code generated for them, and examples do not count.
 #
 # Usage: scripts/check-coverage.sh PROFILE MINIMUM
 set -eu
 
 awk -v minimum="$2" '
-	NR == 1 || /\/(mocks|examples|internal\/testapi|internal\/e2e)\// { next }
+	NR == 1 || /\/(examples|internal\/testkit)\// { next }
 	# With -coverpkg a block has one line for every package that was tested.
 	{ size[$1] = $2; if ($3 > 0) hit[$1] = 1 }
 	END {
