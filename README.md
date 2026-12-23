@@ -503,6 +503,18 @@ err := mcp.Add(server, methods, map[string]mcp.Tool{
 - Over HTTP, put `auth.RequireBearerToken` of the SDK in front of its handler: it
   verifies the token on every request and fills `TokenInfo`. Over stdio there is
   no token, and the caller is the account the process was started for.
+- An assistant signs its user in by itself when the refusal says where. Serve
+  `auth.ProtectedResourceMetadataHandler` with your authorization server, and give its
+  address to `auth.RequireBearerToken` as `ResourceMetadataURL`. The verifier has to
+  check that the token was issued for the address of these tools, and not only that it
+  is valid: a token of your application, or of another service of the same authorization
+  server, is not one for the assistant. Name the scopes that the tools need in the
+  `Scopes` of `auth.RequireBearerToken` as well, and fill those of `TokenInfo` from the
+  token: the metadata only announces them. `tests/integration/mcp` has it all in one
+  file, with an authorization server that is made for the test.
+- A name that the SDK's server already has is replaced without an error, by a second
+  `mcp.Add` as well. When several modules offer tools, collect them first, refuse a name
+  that comes twice, and call `mcp.Add` once.
 - `Output` takes plain fields and a single `google.protobuf.Timestamp`, sent as an
   RFC 3339 string in UTC and left out when it is not set. Copy what you need from any
   other message into fields of the response.
@@ -963,7 +975,8 @@ Its parts, while you work:
   `name_test.go`, and there is no test file without the file it tests. The one exception is
   `example_test.go`, which the documentation shows as a whole program.
 - `tests/integration` uses the public packages as an application does: `server` starts whole servers
-  and calls them, `interceptors` runs the shared interceptors together, `pglock` needs PostgreSQL.
+  and calls them, `interceptors` runs the shared interceptors together, `mcp` signs an assistant in,
+  `pglock` needs PostgreSQL.
 - `tests/e2e` runs a whole application as separate processes and uses it from outside: methods
   over gRPC, HTTP, MCP, the command line and a schedule, failures, health and metrics, SIGTERM, and a
   replica that takes over a job.

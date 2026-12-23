@@ -55,6 +55,10 @@ type Tool struct {
 // first tool, and fails for a method whose request has a field other than a
 // string, a bool, an integer, an enum or a list of them.
 //
+// A tool that server already has under the same name is replaced, as by its AddTool,
+// which does not tell. To offer the tools of several modules, collect them first,
+// refuse a name that comes twice, and call Add once.
+//
 // A tool is marked read-only when its method declares idempotency_level =
 // NO_SIDE_EFFECTS. The mark is a hint to the assistant, not a check.
 //
