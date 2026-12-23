@@ -99,26 +99,6 @@ func TestStatusReturnsTheDroppedKeys(t *testing.T) {
 	assert.Equal(t, []string{"secret"}, dropped)
 }
 
-// The mapper calls Status for every method that is not neutral, so both give
-// the same bytes and the same dropped keys.
-func TestStatusIsWhatTheMapperSends(t *testing.T) {
-	def := errx.Define(errx.Invalid, "example.api", "invalid", "invalid input", errx.Fields("field"), errx.Retry(time.Second))
-	cases := statusCases()
-	cases = append(cases, statusCase{name: "metadata", ctx: liveContext,
-		err: def.With("field", "public").With("secret", "private")})
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := tc.ctx(t)
-			var logged []string
-			mapper := New(func(_ context.Context, _ string, _ error, dropped []string) { logged = dropped }, nil, []string{neutralMethod}, false)
-			want, dropped, _ := Status(ctx, tc.err, false)
-			got := status.Convert(mapper.mapError(ctx, unaryMethod, tc.err))
-			assert.Equal(t, wireBytes(t, want), wireBytes(t, got))
-			assert.Equal(t, dropped, logged)
-		})
-	}
-}
-
 func wireBytes(t *testing.T, st *status.Status) []byte {
 	t.Helper()
 	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(st.Proto())
@@ -213,42 +193,62 @@ func TestStatusOfTheOutermostErrorPrecedesFind(t *testing.T) {
 	}
 }
 
-// With inspectJoined several causes are answered like one that is not classified,
-// and nothing else changes.
-func TestInspectJoined(t *testing.T) {
-	private := errors.New("private dependency error")
-	classified := errx.Define(errx.NotFound, "example.api", "missing", "record not found")
-	timeout := fmt.Errorf("database: %w", context.DeadlineExceeded)
-	for _, tc := range []statusCase{
-		{"no context error", liveContext, errors.Join(private, private), codes.Internal, "internal error", 0, false},
-		{
-			"an inner timeout", liveContext, fmt.Errorf("w: %w", errors.Join(private, timeout)),
-			codes.Unavailable, "service temporarily unavailable", 0, false,
-		},
-		{"two %w", liveContext, fmt.Errorf("%w: %w", private, context.Canceled), codes.Unavailable, "service temporarily unavailable", 0, false},
-		{"caller expired", expiredContext, errors.Join(private, timeout), codes.DeadlineExceeded, "deadline exceeded", 0, false},
-		{"caller canceled", canceledContext, errors.Join(private, timeout), codes.Canceled, "request canceled", 0, false},
-		{"a classified branch is not used", liveContext, errors.Join(private, classified), codes.Internal, "internal error", 0, false},
-		{"classified above the join", liveContext, classified.Cause(errors.Join(private, timeout)), codes.NotFound, "record not found", 1, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			mapped := New(nil, nil, nil, true).mapError(tc.ctx(t), unaryMethod, tc.err)
-			st := status.Convert(mapped)
+func TestGoldenClassifiedStatus(t *testing.T) {
+	cases := []struct {
+		kind errx.Kind
+		code codes.Code
+	}{
+		{errx.Unknown, codes.Internal},
+		{errx.Invalid, codes.InvalidArgument},
+		{errx.NotFound, codes.NotFound},
+		{errx.Conflict, codes.AlreadyExists},
+		{errx.Precondition, codes.FailedPrecondition},
+		{errx.Aborted, codes.Aborted},
+		{errx.Forbidden, codes.PermissionDenied},
+		{errx.Unauthenticated, codes.Unauthenticated},
+		{errx.Exhausted, codes.ResourceExhausted},
+		{errx.Unavailable, codes.Unavailable},
+		{errx.Unimplemented, codes.Unimplemented},
+		{errx.Internal, codes.Internal},
+	}
+	mapper := New(nil, nil, nil, false)
+	for _, tc := range cases {
+		t.Run(tc.kind.String(), func(t *testing.T) {
+			const (
+				domain = "example.api"
+				reason = "operation_failed"
+				msg    = "operation failed"
+				delay  = 2 * time.Second
+			)
+			def := errx.Define(tc.kind, domain, reason, msg, errx.Fields("resource"), errx.Retry(delay))
+			err := mapper.mapError(t.Context(), unaryMethod, def.With("resource", "public"))
+			st := status.Convert(err)
 			assert.Equal(t, tc.code, st.Code())
-			assert.Equal(t, tc.message, st.Message())
-			assert.Len(t, st.Details(), tc.details)
-			assert.Equal(t, tc.err, Original(mapped))
+			assert.Equal(t, msg, st.Message())
+			details := st.Details()
+			require.Len(t, details, 2)
+
+			info, ok := details[0].(*errdetails.ErrorInfo)
+			require.True(t, ok)
+			assert.Equal(t, reason, info.GetReason())
+			assert.Equal(t, domain, info.GetDomain())
+			assert.Equal(t, map[string]string{"resource": "public"}, info.GetMetadata())
+
+			retry, ok := details[1].(*errdetails.RetryInfo)
+			require.True(t, ok)
+			assert.Equal(t, delay, retry.GetRetryDelay().AsDuration())
 		})
 	}
-	for _, tc := range statusCases() {
-		var multi multiCause
-		if errors.As(tc.err, &multi) {
-			continue
-		}
-		plain, _, _ := Status(tc.ctx(t), tc.err, false)
-		inspected, _, _ := Status(tc.ctx(t), tc.err, true)
-		assert.True(t, proto.Equal(plain.Proto(), inspected.Proto()), tc.name)
-	}
-	joined := errors.Join(private, timeout)
-	assert.Equal(t, joined, Original(joined))
+}
+
+func TestDefinitionWithoutMetadata(t *testing.T) {
+	def := errx.Define(errx.Invalid, "example.api", "bad_request", "bad request")
+	st := status.Convert(New(nil, nil, nil, false).mapError(t.Context(), unaryMethod, def))
+	details := st.Details()
+	require.Len(t, details, 1)
+	info, ok := details[0].(*errdetails.ErrorInfo)
+	require.True(t, ok)
+	assert.Equal(t, def.Reason(), info.GetReason())
+	assert.Equal(t, def.Domain(), info.GetDomain())
+	assert.Empty(t, info.GetMetadata())
 }

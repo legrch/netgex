@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -196,90 +197,6 @@ func TestServer_PreRun_ListenError(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to listen")
 }
 
-// A server that was prepared and is stopped without ever running gives its
-// address back: gRPC does not know of a listener it was never given.
-func TestServer_ShutdownReleasesTheAddressOfAServerThatNeverRan(t *testing.T) {
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	probe, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	address := probe.Addr().String()
-	require.NoError(t, probe.Close())
-
-	srv := NewServer(logger, time.Second, address)
-	require.NoError(t, srv.PreRun(context.Background()))
-	_, err = net.Listen("tcp", address)
-	require.Error(t, err, "PreRun did not bind the address")
-
-	require.NoError(t, srv.Shutdown(context.Background()))
-
-	again, err := net.Listen("tcp", address)
-	require.NoError(t, err, "Shutdown did not release the address")
-	require.NoError(t, again.Close())
-}
-
-func TestServer_Shutdown_GracefulStop(t *testing.T) {
-	// Arrange
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	closeTimeout := 5 * time.Second
-	address := ":50051"
-
-	// Create server with mock gRPC server
-	srv := NewServer(
-		logger,
-		closeTimeout,
-		address,
-	)
-
-	// Create a real gRPC server
-	srv.server = grpc.NewServer()
-
-	// Act & Assert
-	err := srv.Shutdown(context.Background())
-	assert.NoError(t, err)
-}
-
-func TestServer_Shutdown_Timeout(t *testing.T) {
-	// Skip in short mode
-	if testing.Short() {
-		t.Skip("skipping test in short mode")
-	}
-
-	// Arrange
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	closeTimeout := 100 * time.Millisecond // Very short timeout
-	address := ":50051"
-
-	// Create server
-	srv := NewServer(
-		logger,
-		closeTimeout,
-		address,
-	)
-
-	// Create a mock gRPC server that will hang during GracefulStop
-	originalServer := grpc.NewServer()
-
-	// Replace GracefulStop with a function that will hang
-	srv.server = grpc.NewServer()
-
-	// Start a goroutine that hangs for longer than the timeout
-	stopCh := make(chan struct{})
-	go func() {
-		time.Sleep(500 * time.Millisecond) // Longer than closeTimeout
-		close(stopCh)
-	}()
-
-	// Act & Assert
-	err := srv.Shutdown(context.Background())
-	require.NoError(t, err) // Should not error even with timeout
-
-	// Wait for the hanging goroutine to finish
-	<-stopCh
-
-	// Clean up the original server
-	originalServer.Stop()
-}
-
 // A server that was not prepared has neither an address nor a gRPC server: Run
 // says so, rather than binding one itself.
 func TestServer_RunBeforePreRun(t *testing.T) {
@@ -326,28 +243,6 @@ func TestServer_ServingIsClosedOnceTheServerRuns(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// A stop that has completed is not a timeout, also when the timer has fired by the time
-// it is looked at: both are ready, and the stop wins, every time.
-func TestCompletedBefore_PrefersTheCompletedStop(t *testing.T) {
-	done := make(chan struct{})
-	close(done)
-	fired := make(chan time.Time, 1)
-	for range 200 {
-		fired <- time.Now() // the timer has fired too
-		assert.True(t, completedBefore(done, fired))
-		select {
-		case <-fired:
-		default:
-		}
-	}
-
-	running := make(chan struct{})
-	fired <- time.Now()
-	assert.False(t, completedBefore(running, fired), "a stop that has not completed was reported as one")
-	assert.True(t, isClosed(done))
-	assert.False(t, isClosed(running))
-}
-
 // registrar counts how often it was asked to register its service.
 type registrar struct{ registered int }
 
@@ -355,4 +250,39 @@ func (r *registrar) RegisterGRPC(*grpc.Server) { r.registered++ }
 
 func (*registrar) RegisterHTTP(context.Context, *runtime.ServeMux, string, []grpc.DialOption) error {
 	return nil
+}
+
+// A service registered on the gRPC server after PreRun, which the registered
+// hook has not seen, is reported before the server starts to serve.
+func TestServer_RunReportsLateRegisteredServices(t *testing.T) {
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	hook := func(services map[string]grpc.ServiceInfo) {
+		mu.Lock()
+		defer mu.Unlock()
+		for name := range services {
+			seen[name] = true
+		}
+	}
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := l.Addr().String()
+	require.NoError(t, l.Close())
+
+	s := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), time.Second, address, WithRegisteredHook(hook))
+	require.NoError(t, s.PreRun(context.Background()))
+	mu.Lock()
+	assert.False(t, seen["netgex.test.Counted"])
+	mu.Unlock()
+
+	counted{runs: make(chan struct{}, 1)}.register(s.server)
+	go func() { _ = s.Run(context.Background()) }()
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+
+	assert.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return seen["netgex.test.Counted"]
+	}, 5*time.Second, 10*time.Millisecond)
 }

@@ -9,12 +9,14 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/legrch/netgex/internal/testkit"
 )
 
 func TestAuditAndMetrics(t *testing.T) {
 	audit := &recordingAudit{}
 	registry := prometheus.NewRegistry()
-	s := testScheduler(t, testLogger(), WithAuditLogger(audit), WithMetrics(registry))
+	s := testScheduler(t, testkit.QuietLogger(), WithAuditLogger(audit), WithMetrics(registry))
 	require.NoError(t, s.PreRun(context.Background()))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -46,7 +48,7 @@ func TestAuditAndMetrics(t *testing.T) {
 
 func TestAuditStartErrorAllowsJob(t *testing.T) {
 	audit := &recordingAudit{startErr: errors.New("audit unavailable")}
-	s := testScheduler(t, testLogger(), WithAuditLogger(audit))
+	s := testScheduler(t, testkit.QuietLogger(), WithAuditLogger(audit))
 	var ran bool
 	s.runJob(context.Background(), Job{Name: "test", Fn: func(context.Context) (any, error) {
 		ran = true

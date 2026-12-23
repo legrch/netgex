@@ -120,7 +120,7 @@ func (s *reportingStream) Context() context.Context { return s.ctx }
 // finds no method of the application to call: GRPCStatus is the one it uses, and
 // it returns the status made here.
 //
-// The status is the one gRPC would have made of the error, see rpc.Of. The
+// The status is the one gRPC would have made of the error, see rpc.StatusOf. The
 // error also wraps the original, so that what stands outside the chain, an
 // interceptor passed as the single grpc.UnaryInterceptor server option, or a stats
 // handler, can still find the errors of the application with errors.Is and

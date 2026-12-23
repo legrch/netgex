@@ -1,8 +1,10 @@
 package gateway
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -23,6 +25,7 @@ import (
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
+	"github.com/legrch/netgex/internal/testkit"
 	"github.com/legrch/netgex/service"
 )
 
@@ -450,5 +453,239 @@ func TestServer_Run_RegisterHTTPErrorIsNotAskedForItsText(t *testing.T) {
 		require.ErrorIs(t, err, goexitingError{})
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run asked the error of the application for its text, and its goroutine ended")
+	}
+}
+
+// ctxRegistrar records the context the generated gateway code would tie its
+// backend connection to.
+type ctxRegistrar struct {
+	hangRegistrar
+	got chan context.Context
+}
+
+func (c ctxRegistrar) RegisterHTTP(ctx context.Context, mux *runtime.ServeMux, endpoint string, opts []grpc.DialOption) error {
+	c.got <- ctx
+	return c.hangRegistrar.RegisterHTTP(ctx, mux, endpoint, opts)
+}
+
+// Generated Register...HandlerFromEndpoint closes its backend connection when the
+// context it was given is done. That must not happen while requests drain.
+func TestServer_BackendContextOutlivesTheDrain(t *testing.T) {
+	hang := hangRegistrar{entered: make(chan struct{}), release: make(chan struct{})}
+	reg := ctxRegistrar{hangRegistrar: hang, got: make(chan context.Context, 1)}
+	release := sync.OnceFunc(func() { close(hang.release) })
+	defer release()
+	s, url, cancelRun := runGateway(t, 5*time.Second, reg)
+	backend := testkit.Receive(t, reg.got)
+
+	status := make(chan int, 1)
+	go func() {
+		resp, err := http.Get(url + "/hang") //nolint:noctx // released below
+		if err != nil {
+			status <- 0
+			return
+		}
+		_ = resp.Body.Close()
+		status <- resp.StatusCode
+	}()
+	testkit.Receive(t, hang.entered)
+
+	cancelRun() // what a SIGTERM does
+	shutdown := make(chan error, 1)
+	go func() { shutdown <- s.Shutdown(context.Background()) }()
+
+	time.Sleep(100 * time.Millisecond)
+	require.NoError(t, backend.Err(), "backend context ended while a request was still in flight")
+
+	release()
+	require.NoError(t, testkit.Receive(t, shutdown))
+	assert.Equal(t, http.StatusOK, testkit.Receive(t, status))
+	assert.Eventually(t, func() bool { return backend.Err() != nil }, time.Second, 10*time.Millisecond,
+		"backend context must end once the drain is over")
+}
+
+// slowRegistrar takes until its context ends to register.
+type slowRegistrar struct{ hangRegistrar }
+
+func (slowRegistrar) RegisterHTTP(ctx context.Context, _ *runtime.ServeMux, _ string, _ []grpc.DialOption) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestServer_CancelStopsRegistration(t *testing.T) {
+	s := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), time.Second, "127.0.0.1:1", "127.0.0.1:0",
+		WithServices(slowRegistrar{}))
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- s.Run(ctx) }()
+
+	cancel()
+	assert.ErrorIs(t, testkit.Receive(t, result), context.Canceled)
+}
+
+// hangRegistrar mounts GET /hang, a request that only ends when the test says so.
+type hangRegistrar struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (hangRegistrar) RegisterGRPC(*grpc.Server) {}
+
+func (h hangRegistrar) RegisterHTTP(_ context.Context, mux *runtime.ServeMux, _ string, _ []grpc.DialOption) error {
+	return mux.HandlePath(http.MethodGet, "/hang", func(w http.ResponseWriter, _ *http.Request, _ map[string]string) {
+		close(h.entered)
+		<-h.release
+		w.WriteHeader(http.StatusOK)
+	})
+}
+
+var _ service.Registrar = hangRegistrar{}
+
+func runGateway(t *testing.T, closeTimeout time.Duration, registrar service.Registrar) (*Server, string, context.CancelFunc) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := l.Addr().String()
+	require.NoError(t, l.Close())
+
+	s := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), closeTimeout, "127.0.0.1:1", address,
+		WithServices(registrar))
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = s.Run(ctx) }()
+
+	require.Eventually(t, func() bool {
+		conn, err := net.DialTimeout("tcp", address, 100*time.Millisecond)
+		return err == nil && conn.Close() == nil
+	}, 5*time.Second, 20*time.Millisecond)
+	return s, "http://" + address, cancel
+}
+
+func TestServer_ShutdownClosesConnectionsAfterDeadline(t *testing.T) {
+	hang := hangRegistrar{entered: make(chan struct{}), release: make(chan struct{})}
+	defer close(hang.release)
+	s, url, _ := runGateway(t, 200*time.Millisecond, hang)
+
+	clientErr := make(chan error, 1)
+	go func() {
+		resp, err := http.Get(url + "/hang") //nolint:noctx // the server ends this request
+		if err == nil {
+			err = resp.Body.Close()
+		}
+		clientErr <- err
+	}()
+	testkit.Receive(t, hang.entered)
+
+	err := s.Shutdown(context.Background())
+	require.ErrorIs(t, err, context.DeadlineExceeded, "the missed deadline is still reported")
+
+	select {
+	case err := <-clientErr:
+		require.Error(t, err, "the hung request's connection must be cut")
+	case <-time.After(2 * time.Second):
+		t.Fatal("the connection stayed open after the shutdown deadline")
+	}
+}
+
+// A slow BODY is the case ReadHeaderTimeout never covered, and the case that was
+// measured in production: two requests held open for roughly 183 s and 420 s,
+// both ended by the client. These tests drive a real socket rather than reading
+// a struct field, because the question is what the SERVER does, and a field can
+// be set and never reach the listener.
+func serveWith(t *testing.T, apply func(*http.Server)) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("ok"))
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	apply(srv)
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return ln
+}
+
+// dripBody sends valid headers promptly and then a body one byte at a time,
+// reporting how long the server tolerated it and whether the server hung up.
+func dripBody(t *testing.T, addr string, budget time.Duration) (time.Duration, bool) {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	const declared = 40
+	head := fmt.Sprintf("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n", declared)
+	if _, err := conn.Write([]byte(head)); err != nil {
+		t.Fatalf("write headers: %v", err)
+	}
+
+	start := time.Now()
+	_ = conn.SetDeadline(time.Now().Add(budget))
+	for range declared {
+		if _, err := conn.Write([]byte("a")); err != nil {
+			return time.Since(start), true // the server hung up on us
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	// The body finished; see whether an answer comes or the connection is dead.
+	if _, err := bufio.NewReader(conn).ReadString('\n'); err != nil {
+		return time.Since(start), true
+	}
+	return time.Since(start), false
+}
+
+func TestReadHeaderTimeoutDoesNotBoundASlowBody(t *testing.T) {
+	// The state this change came from, kept as a test: with only the header
+	// budget set, a dribbling body is served to completion. If this ever starts
+	// failing, net/http changed its semantics and the whole reasoning above needs
+	// re-reading — that is worth knowing loudly.
+	ln := serveWith(t, func(*http.Server) {})
+	elapsed, closed := dripBody(t, ln.Addr().String(), 5*time.Second)
+	if closed {
+		t.Fatalf("ReadHeaderTimeout alone unexpectedly bounded the body after %v", elapsed)
+	}
+}
+
+func TestReadTimeoutBoundsASlowBody(t *testing.T) {
+	ln := serveWith(t, func(s *http.Server) { s.ReadTimeout = 200 * time.Millisecond })
+	elapsed, closed := dripBody(t, ln.Addr().String(), 5*time.Second)
+	if !closed {
+		t.Fatalf("a dribbling body survived a 200ms ReadTimeout (%v)", elapsed)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("the body was bounded, but only after %v", elapsed)
+	}
+}
+
+func TestWithTimeoutsReachesTheListener(t *testing.T) {
+	// The wiring, not the field: an option that sets a struct nobody serves with
+	// is exactly the shape of a fix that buys nothing.
+	s := NewServer(nil, time.Second, ":0", "127.0.0.1:0",
+		WithTimeouts(150*time.Millisecond, 5*time.Second, 0, 90*time.Second))
+	if s.server.ReadTimeout != 150*time.Millisecond {
+		t.Fatalf("ReadTimeout not applied: %v", s.server.ReadTimeout)
+	}
+	if s.server.IdleTimeout != 90*time.Second {
+		t.Fatalf("IdleTimeout not applied: %v", s.server.IdleTimeout)
+	}
+	if s.server.WriteTimeout != 0 {
+		t.Fatalf("WriteTimeout must stay unlimited when asked for 0, got %v", s.server.WriteTimeout)
+	}
+}
+
+func TestOutgoingTrailer(t *testing.T) {
+	for key, want := range map[string]bool{
+		"x-step": true, "x-own-bin": true, "grpc-status-details-bin": false, "Grpc-Status-Details-Bin": false,
+	} {
+		if name, ok := outgoingTrailer(key); ok != want || name != "Grpc-Trailer-"+key {
+			t.Errorf("outgoingTrailer(%q) = %q, %v", key, name, ok)
+		}
 	}
 }

@@ -168,7 +168,7 @@ linters:
         text: ^(QF1011|SA1019.*pyroscope-go\.Config\)\.SampleRate)
       - linters:
           - errcheck
-        path: ^server/health_test\.go$
+        path: ^tests/integration/server/health_test\.go$
     paths:
       - third_party$
       - builtin$

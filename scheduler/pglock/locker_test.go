@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"os"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -244,59 +243,93 @@ func (r fakeRow) Scan(dest ...any) error {
 	return r.err
 }
 
-func TestPostgresLock(t *testing.T) {
-	url := postgresURL(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+// A lock another session holds is reported as such, and the connection goes back to
+// the pool: nothing is wrong with it.
+func TestHeldLockReleasesTheConnection(t *testing.T) {
+	conn := &fakeConn{query: func(context.Context, string, int64) pgx.Row { return fakeRow{result: false} }}
 
-	poolA := connect(t, ctx, url)
-	poolB := connect(t, ctx, url)
-	a, b := New(poolA), New(poolB)
-	lockID := time.Now().UnixNano()
-	require.NoError(t, a.RegisterLock("job", lockID))
-	require.NoError(t, b.RegisterLock("job", lockID))
+	lock, err := newFakeLocker(t, conn).Lock(context.Background(), "job-a")
 
-	acquireCtx, cancelAcquire := context.WithCancel(ctx)
-	defer cancelAcquire()
-	first, err := a.Lock(acquireCtx, "job")
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		if first != nil {
-			assert.NoError(t, first.Unlock(context.Background()))
-		}
-	})
-	require.EqualValues(t, 1, poolA.Stat().AcquiredConns())
-	contender, err := b.Lock(ctx, "job")
-	if contender != nil {
-		t.Cleanup(func() { assert.NoError(t, contender.Unlock(context.Background())) })
-	}
 	require.ErrorIs(t, err, scheduler.ErrLocked)
-	require.Zero(t, poolB.Stat().AcquiredConns())
-
-	cancelAcquire()
-	err = first.Unlock(acquireCtx)
-	first = nil
-	require.NoError(t, err)
-	require.Zero(t, poolA.Stat().AcquiredConns())
-	second, err := b.Lock(ctx, "job")
-	require.NoError(t, err)
-	require.NoError(t, second.Unlock(ctx))
+	assert.Nil(t, lock)
+	assert.Equal(t, 1, conn.released)
+	assert.Zero(t, conn.discarded)
 }
 
-func postgresURL(t *testing.T) string {
-	t.Helper()
-	url := os.Getenv("NETGEX_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set NETGEX_TEST_DATABASE_URL to run the PostgreSQL advisory lock test")
+func TestUnlockReleasesTheConnection(t *testing.T) {
+	conn := &fakeConn{query: func(context.Context, string, int64) pgx.Row { return fakeRow{result: true} }}
+	lock, err := newFakeLocker(t, conn).Lock(context.Background(), "job-a")
+	require.NoError(t, err)
+
+	require.NoError(t, lock.Unlock(context.Background()))
+
+	assert.Equal(t, 1, conn.released)
+	assert.Zero(t, conn.discarded)
+}
+
+// A session that says it did not hold the lock is not one to hand out again.
+func TestUnlockOfALockTheSessionLostDiscardsIt(t *testing.T) {
+	conn := &fakeConn{query: func(_ context.Context, sql string, _ int64) pgx.Row {
+		return fakeRow{result: sql == tryLockSQL}
+	}}
+	lock, err := newFakeLocker(t, conn).Lock(context.Background(), "job-a")
+	require.NoError(t, err)
+
+	require.ErrorContains(t, lock.Unlock(context.Background()), "session did not hold the advisory lock")
+
+	assertDiscarded(t, conn)
+}
+
+// undiscardable is a connection that fails to close.
+type undiscardable struct {
+	*fakeConn
+	err error
+}
+
+func (c undiscardable) Discard(context.Context) error { return c.err }
+
+// When dropping the session fails too, both failures are reported: the lock may
+// still be held.
+func TestFailedDiscardIsReportedWithItsCause(t *testing.T) {
+	queryErr, discardErr := errors.New("query failed"), errors.New("close failed")
+	for _, tc := range []struct {
+		name string
+		fail string // the query that fails
+	}{
+		{"lock", tryLockSQL},
+		{"unlock", unlockSQL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := &fakeConn{query: func(_ context.Context, sql string, _ int64) pgx.Row {
+				if sql == tc.fail {
+					return fakeRow{err: queryErr}
+				}
+				return fakeRow{result: true}
+			}}
+			lock, err := newFakeLocker(t, undiscardable{conn, discardErr}).Lock(context.Background(), "job-a")
+			if tc.fail == unlockSQL {
+				require.NoError(t, err)
+				err = lock.Unlock(context.Background())
+			}
+
+			require.ErrorIs(t, err, queryErr)
+			require.ErrorIs(t, err, discardErr)
+			require.ErrorContains(t, err, "discard advisory lock connection")
+			assert.Zero(t, conn.released)
+		})
 	}
-	return url
 }
 
-func connect(t *testing.T, ctx context.Context, url string) *pgxpool.Pool {
-	t.Helper()
-	pool, err := pgxpool.New(ctx, url)
+func TestLockWithoutAConnection(t *testing.T) {
+	pool, err := pgxpool.New(context.Background(), "postgres://test@127.0.0.1:1/test?sslmode=disable")
 	require.NoError(t, err)
-	t.Cleanup(pool.Close)
-	require.NoError(t, pool.Ping(ctx))
-	return pool
+	pool.Close()
+	l := New(pool)
+	require.NoError(t, l.RegisterLock("job-a", testLockID))
+
+	lock, err := l.Lock(context.Background(), "job-a")
+
+	require.ErrorContains(t, err, "acquire connection for advisory lock")
+	require.NotErrorIs(t, err, scheduler.ErrLocked)
+	assert.Nil(t, lock)
 }

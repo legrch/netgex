@@ -9,12 +9,13 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/grafana/pyroscope-go"
+	pyroscope "github.com/grafana/pyroscope-go"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/legrch/netgex/config"
+	"github.com/legrch/netgex/internal/testkit"
 )
 
 func profilingService(t *testing.T, backend, endpoint string) *Service {
@@ -54,7 +55,7 @@ func TestService_ProfilesAreSentToTheEndpoint(t *testing.T) {
 			require.True(t, ok, "no profiler was started")
 			profiler.Flush(true) // rather than wait for the next upload
 
-			name := receive(t, names)
+			name := testkit.Receive(t, names)
 			assert.Contains(t, name, "orders")
 			assert.Contains(t, name, "version=1.2.3")
 			assert.Contains(t, name, "environment=staging")
@@ -102,13 +103,13 @@ func TestService_ConcurrentShutdownsStopTheProfilerOnce(t *testing.T) {
 	s.profiler = profiler
 	first := make(chan error, 1)
 	go func() { first <- s.Shutdown(context.Background()) }()
-	receive(t, profiler.entered)
+	testkit.Receive(t, profiler.entered)
 
 	second := make(chan error, 1)
 	go func() { second <- s.Shutdown(context.Background()) }()
-	require.NoError(t, receive(t, second)) // while the first is still stopping it
+	require.NoError(t, testkit.Receive(t, second)) // while the first is still stopping it
 	close(profiler.released)
-	require.NoError(t, receive(t, first))
+	require.NoError(t, testkit.Receive(t, first))
 	assert.EqualValues(t, 1, profiler.stops.Load())
 }
 

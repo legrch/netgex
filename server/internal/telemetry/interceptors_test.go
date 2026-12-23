@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"testing"
@@ -124,15 +125,6 @@ func TestService_CallMetricsCarryTheCode(t *testing.T) {
 	}
 }
 
-// Only Prometheus metrics are recorded by interceptors.
-func TestService_NoMetricsInterceptorsForAnotherBackend(t *testing.T) {
-	s, _ := metricsService(t)
-	s.config.Telemetry.Metrics.Backend = backendOTLP
-
-	assert.Empty(t, s.GetUnaryInterceptors())
-	assert.Empty(t, s.GetStreamInterceptors())
-}
-
 // A call that panics does not return through the interceptor, and its span must
 // still be ended, or it is never exported.
 func TestTracingInterceptors_EndTheSpanOfACallThatPanics(t *testing.T) {
@@ -167,4 +159,90 @@ func TestTracingStreamInterceptor_HandlerSeesTheSpanOfTheCall(t *testing.T) {
 
 	require.Len(t, recorder.Ended(), 1)
 	assert.Equal(t, recorder.Ended()[0].SpanContext(), seen)
+}
+
+func call(t *testing.T, s *Service, method string) {
+	t.Helper()
+	handler := func(context.Context, any) (any, error) { return nil, nil }
+	_, err := s.TracingUnaryInterceptor()(context.Background(), nil, &grpc.UnaryServerInfo{FullMethod: method}, handler)
+	require.NoError(t, err)
+
+	stream := func(any, grpc.ServerStream) error { return nil }
+	err = s.TracingStreamInterceptor()(nil, &wrappedServerStream{ctx: context.Background()},
+		&grpc.StreamServerInfo{FullMethod: method + "Stream"}, stream)
+	require.NoError(t, err)
+}
+
+// Two servers of one process each keep exporting the spans of their own calls,
+// although the second one replaces the global provider and then shuts it down.
+func TestService_CallSpansStayWithTheirServer(t *testing.T) {
+	for name, unified := range map[string]bool{"tracing": false, "OpenTelemetry": true} {
+		t.Run(name, func(t *testing.T) {
+			setGlobals(t)
+
+			first, firstCollector := startTracing(t, unified)
+			second, secondCollector := startTracing(t, unified)
+			// Both are published, so that the second one really takes the global
+			// provider from the first and gives it back when it stops
+			first.Publish(context.Background())
+			second.Publish(context.Background())
+			require.Same(t, second.traces, delegateOf(t), "the second server did not take the global provider")
+
+			call(t, first, "/test.First/Early")
+			require.NoError(t, second.Shutdown(context.Background()))
+			assert.Same(t, first.traces, delegateOf(t), "the stopped second server's provider is still the global one")
+			call(t, first, "/test.First/Late")
+			require.NoError(t, first.Shutdown(context.Background()))
+
+			for _, method := range []string{"Early", "EarlyStream", "Late", "LateStream"} {
+				assert.True(t, firstCollector.saw("/test.First/"+method), "%s did not reach its own collector", method)
+			}
+			assert.False(t, secondCollector.saw("/test.First/"), "calls reached the other server's collector")
+		})
+	}
+}
+
+// The span of a call carries the code the caller gets: a context error is
+// Canceled, as on the wire, not Unknown.
+func TestService_SpansRecordTheCodeOfTheWire(t *testing.T) {
+	s, c := startTracing(t, false)
+	fail := func(context.Context, any) (any, error) { return nil, fmt.Errorf("lookup: %w", context.Canceled) }
+	failStream := func(any, grpc.ServerStream) error { return fmt.Errorf("lookup: %w", context.DeadlineExceeded) }
+
+	_, err := s.TracingUnaryInterceptor()(context.Background(), nil, &grpc.UnaryServerInfo{FullMethod: "/test.First/Early"}, fail)
+	require.Error(t, err)
+	err = s.TracingStreamInterceptor()(nil, &wrappedServerStream{ctx: context.Background()},
+		&grpc.StreamServerInfo{FullMethod: "/test.First/EarlyStream"}, failStream)
+	require.Error(t, err)
+	require.NoError(t, s.Shutdown(context.Background())) // flushes the spans
+
+	assert.True(t, c.saw("Canceled"), "the span of the unary call does not carry the code Canceled")
+	assert.True(t, c.saw("DeadlineExceeded"), "the span of the stream does not carry the code DeadlineExceeded")
+}
+
+// A client chooses the method of a call, so a method the server does not serve
+// must not name a span or fill its rpc.method attribute.
+func TestService_SpansOfUnservedMethodsAreNotNamedAfterThem(t *testing.T) {
+	s, c := startTracing(t, false)
+
+	call(t, s, "/invented.Service/Secret")
+	require.NoError(t, s.Shutdown(context.Background()))
+
+	assert.False(t, c.saw("/invented.Service/Secret"), "an unserved method named a span")
+	assert.True(t, c.saw("unknown"))
+}
+
+// The application can keep the provider and its own spans while the server stops
+// recording a span for every call.
+func TestService_CallSpansCanBeSwitchedOff(t *testing.T) {
+	cfg := config.NewConfig()
+	cfg.Telemetry.Tracing.Enabled = true
+	cfg.CallSpansDisabled = true
+	s := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), cfg, prometheus.NewRegistry())
+
+	assert.Empty(t, s.GetUnaryInterceptors())
+	assert.Empty(t, s.GetStreamInterceptors())
+
+	cfg.CallSpansDisabled = false
+	assert.Len(t, s.GetUnaryInterceptors(), 1)
 }

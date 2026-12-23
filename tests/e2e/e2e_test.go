@@ -20,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/legrch/netgex/internal/testkit"
+
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -272,7 +274,7 @@ func TestStopFinishesARunningCall(t *testing.T) {
 func TestAnOccupiedPortEndsTheProgram(t *testing.T) {
 	t.Parallel()
 	p := serveProcess(t)
-	second := program(t, "serve", append(p.env, envMCP+"="+freeAddress(t)))
+	second := program(t, "serve", append(p.env, envMCP+"="+testkit.FreeAddress(t)))
 	output, err := second.CombinedOutput()
 	require.Error(t, err)
 	assert.Equal(t, 1, second.ProcessState.ExitCode())
@@ -359,8 +361,8 @@ func startProcess(t *testing.T, env []string) *process {
 	t.Helper()
 	p := &process{
 		log: new(buffer), done: make(chan struct{}),
-		grpcAddress: freeAddress(t), httpAddress: freeAddress(t), metricsAddress: freeAddress(t),
-		pprofAddress: freeAddress(t), mcpAddress: freeAddress(t),
+		grpcAddress: testkit.FreeAddress(t), httpAddress: testkit.FreeAddress(t), metricsAddress: testkit.FreeAddress(t),
+		pprofAddress: testkit.FreeAddress(t), mcpAddress: testkit.FreeAddress(t),
 	}
 	p.env = append([]string{
 		"GRPC_ADDRESS=" + p.grpcAddress, "HTTP_ADDRESS=" + p.httpAddress, "METRICS_ADDRESS=" + p.metricsAddress,
@@ -510,14 +512,6 @@ func bounded(t *testing.T) context.Context {
 	ctx, cancel := context.WithTimeout(t.Context(), wait)
 	t.Cleanup(cancel)
 	return ctx
-}
-
-func freeAddress(t *testing.T) string {
-	t.Helper()
-	listener, err := new(net.ListenConfig).Listen(bounded(t), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer func() { _ = listener.Close() }()
-	return listener.Addr().String()
 }
 
 // buffer collects the output of a process while the test reads it.
