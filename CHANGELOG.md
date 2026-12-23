@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-23
+
 ### Security
 - The minimum versions of the dependencies have no known vulnerability in the code that netgex calls.
   Before, 18 were known there. gRPC rises to 1.83.2, its gateway to 2.30.0, OpenTelemetry to 1.47.0,
