@@ -136,7 +136,8 @@ tasks:
         NOTES=$(yq eval '.notes' {{.RELEASE_CONFIG}} | envsubst) && \
         
         # Get changelog entries
-        CHANGELOG_ENTRY=$(awk -v ver="${VERSION}" 'BEGIN {found=0} /^## \['ver'\]/ {found=1} /^## \[/ && found==1 && $0 !~ ver {exit} found==1 {print}' CHANGELOG.md) && \
+        CHANGELOG_ENTRY=$(awk -v ver="${VERSION}" 'index($0, "## [" ver "]") == 1 {found=1; print; next} found && /^## \[/ {exit} found {print}' CHANGELOG.md) && \
+        if [ -z "${CHANGELOG_ENTRY}" ]; then echo "CHANGELOG.md has no entry for ${VERSION}"; exit 1; fi && \
         
         # Combine notes with changelog
         FULL_NOTES="${NOTES}
