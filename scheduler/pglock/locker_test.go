@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -49,6 +50,8 @@ func TestUncertainAcquireDiscardsConnection(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Nil(t, lock)
 	assertDiscarded(t, conn)
+	// The discard is bounded by the caller's context, which has ended.
+	assert.ErrorIs(t, conn.closeErr, context.Canceled)
 }
 
 func TestUncertainUnlockDiscardsConnection(t *testing.T) {
@@ -74,6 +77,56 @@ func TestUncertainUnlockDiscardsConnection(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, lock.Unlock(ctx), context.DeadlineExceeded)
 	assertDiscarded(t, conn)
+	assert.NoError(t, conn.closeErr)
+}
+
+func TestFailedUnlockTakesOneCleanupTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := &fakeConn{blockDiscard: true}
+		conn.query = func(ctx context.Context, sql string, _ int64) pgx.Row {
+			if sql == tryLockSQL {
+				return fakeRow{result: true}
+			}
+			<-ctx.Done()
+			return fakeRow{err: ctx.Err()}
+		}
+		lock, err := newFakeLocker(t, conn).Lock(context.Background(), "job-a")
+		require.NoError(t, err)
+
+		start := time.Now()
+		require.ErrorIs(t, lock.Unlock(context.Background()), context.DeadlineExceeded)
+		assert.Equal(t, cleanupTimeout, time.Since(start))
+		assertDiscarded(t, conn)
+	})
+}
+
+func TestFailedLockDiscardIsBounded(t *testing.T) {
+	queryErr := errors.New("query failed")
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		want    time.Duration
+	}{
+		{"by the caller's deadline", time.Second, time.Second},
+		{"by the cleanup timeout", time.Hour, cleanupTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				conn := &fakeConn{blockDiscard: true}
+				conn.query = func(context.Context, string, int64) pgx.Row { return fakeRow{err: queryErr} }
+				l := newFakeLocker(t, conn)
+				ctx, cancel := context.WithTimeout(context.Background(), tc.timeout)
+				defer cancel()
+
+				start := time.Now()
+				_, err := l.Lock(ctx, "job-a")
+				require.ErrorIs(t, err, queryErr)
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				assert.Equal(t, tc.want, time.Since(start))
+				assertDiscarded(t, conn)
+			})
+		})
+	}
 }
 
 func assertDiscarded(t *testing.T, c *fakeConn) {
@@ -81,7 +134,6 @@ func assertDiscarded(t *testing.T, c *fakeConn) {
 	assert.Equal(t, 1, c.discarded)
 	assert.Zero(t, c.released)
 	assert.True(t, c.closeBounded)
-	assert.NoError(t, c.closeErr)
 }
 
 func newFakeLocker(t *testing.T, conn connection) *Locker {
@@ -98,6 +150,7 @@ type fakeConn struct {
 	discarded    int
 	closeBounded bool
 	closeErr     error
+	blockDiscard bool // Discard waits until its context ends.
 }
 
 func (c *fakeConn) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
@@ -114,6 +167,10 @@ func (c *fakeConn) Discard(ctx context.Context) error {
 	c.discarded++
 	_, c.closeBounded = ctx.Deadline()
 	c.closeErr = ctx.Err()
+	if c.blockDiscard {
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	return nil
 }
 
