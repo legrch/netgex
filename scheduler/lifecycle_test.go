@@ -626,7 +626,7 @@ func waitForNextRunAfter(t *testing.T, s *Scheduler, previous time.Time) time.Ti
 	deadline := time.After(testWait)
 	for {
 		next := nextRun(t, s)
-		if !next.Equal(previous) {
+		if next.After(previous) { // it is zero for a moment while the job is rescheduled
 			return next
 		}
 		select {

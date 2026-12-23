@@ -105,7 +105,8 @@ func checkEverySchedule(t *testing.T, interval time.Duration) {
 	t.Helper()
 	clock := clockwork.NewFakeClockAt(time.Now())
 	s := testScheduler(t, testLogger(), WithClock(clock))
-	ran := make(chan struct{}, 1)
+	const ticks = 5
+	ran := make(chan struct{}, ticks+1)
 	require.NoError(t, s.AddJob(Job{Name: "interval", Schedule: Every(interval), Fn: func(context.Context) (any, error) {
 		ran <- struct{}{}
 		return nil, nil
@@ -121,8 +122,18 @@ func checkEverySchedule(t *testing.T, interval time.Duration) {
 	// The job is rescheduled one interval after its first run and runs again.
 	second := waitForNextRunAfter(t, s, next)
 	assert.Equal(t, interval, second.Sub(next))
-	clock.Advance(interval)
-	receive(t, ran)
+
+	// A tick is skipped while the run before it is still finishing, which the job
+	// does not show, so the second run may come a tick later.
+	for range ticks {
+		clock.Advance(interval)
+		select {
+		case <-ran:
+			return
+		case <-time.After(testWait / ticks):
+		}
+	}
+	t.Fatalf("the job did not run again in %d ticks", ticks)
 }
 
 func TestEveryMinimumInterval(t *testing.T) {
