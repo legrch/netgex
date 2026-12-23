@@ -70,10 +70,10 @@ func TestOneMethodOnEveryTransport(t *testing.T) {
 	assert.Equal(t, "by mcp", shown.GetName())
 
 	p.waitFor(t, "protocol=schedule procedure=/netgex.testapi.v1.Workspace/Apply error=<nil>")
+	require.NoError(t, p.stop(t))
 	for _, protocol := range []string{"grpc", "mcp"} {
 		assert.Contains(t, p.log.String(), "protocol="+protocol+" procedure=/netgex.testapi.v1.Account/Rename error=<nil>")
 	}
-	require.NoError(t, p.stop(t))
 }
 
 func TestCommandLine(t *testing.T) {
@@ -171,11 +171,11 @@ func TestFailures(t *testing.T) {
 			assert.NotContains(t, got.Proto().String()+body+text, private)
 		})
 	}
-	assert.Contains(t, p.log.String(), private)
-	assert.Equal(t, 3, strings.Count(p.log.String(), "msg=panic "), "one panic for each caller")
 	_, err := account.Show(t.Context(), &emptypb.Empty{})
 	require.NoError(t, err, "the process did not survive")
 	require.NoError(t, p.stop(t))
+	assert.Contains(t, p.log.String(), private)
+	assert.Equal(t, 3, strings.Count(p.log.String(), "msg=panic "), "one panic for each caller")
 }
 
 // The budget of the server ends a call that waits forever.
@@ -194,8 +194,8 @@ func TestAnAssistantWithoutATokenIsRefused(t *testing.T) {
 	p := serveProcess(t)
 	_, err := p.connect(t, "wrong")
 	require.Error(t, err)
-	assert.NotContains(t, p.log.String(), "protocol=mcp")
 	require.NoError(t, p.stop(t))
+	assert.NotContains(t, p.log.String(), "protocol=mcp")
 }
 
 // What an operator of the process relies on.
@@ -285,8 +285,10 @@ func TestAReplicaTakesOverTheJob(t *testing.T) {
 }
 
 type process struct {
-	cmd  *exec.Cmd
-	env  []string
+	cmd *exec.Cmd
+	env []string
+	// log is complete only when the process has ended: before, a line may still be on
+	// its way when the answer to the call is already here.
 	log  *buffer
 	done chan struct{} // closed when the process has ended
 	err  error         // read it after done
