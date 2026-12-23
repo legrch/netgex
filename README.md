@@ -508,7 +508,10 @@ err := mcp.Add(server, methods, map[string]mcp.Tool{
   address to `auth.RequireBearerToken` as `ResourceMetadataURL`. The verifier has to
   check that the token was issued for the address of these tools, and not only that it
   is valid: a token of your application, or of another service of the same authorization
-  server, is not one for the assistant. `tests/integration/mcp` has it all in one file.
+  server, is not one for the assistant. Name the scopes that the tools need in the
+  `Scopes` of `auth.RequireBearerToken` as well, and fill those of `TokenInfo` from the
+  token: the metadata only announces them. `tests/integration/mcp` has it all in one
+  file, with an authorization server that is made for the test.
 - A name that the SDK's server already has is replaced without an error, by a second
   `mcp.Add` as well. When several modules offer tools, collect them first, refuse a name
   that comes twice, and call `mcp.Add` once.

@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -128,16 +129,23 @@ func answer(w http.ResponseWriter, v any) {
 
 type account struct{}
 
-// newTools serves the tool "read", for those whom issuer has signed in, and returns its
-// address, which is the resource that a token has to be for.
-func newTools(t *testing.T, issuer *authorizationServer) (resource string, workspace *fake.Workspace) {
+// tools serves the tool "read" to those whom an authorization server has signed in.
+type tools struct {
+	resource string // the address, which is what a token has to be for
+	metadata string // the address of the document that names the authorization server
+	sessions atomic.Int64
+	methods  *fake.Workspace
+}
+
+func newTools(t *testing.T, issuer *authorizationServer) *tools {
 	t.Helper()
-	workspace = &fake.Workspace{OnRead: func(ctx context.Context, _ *testapi.ReadRequest) (*testapi.ReadResponse, error) {
+	served := &tools{}
+	served.methods = &fake.Workspace{OnRead: func(ctx context.Context, _ *testapi.ReadRequest) (*testapi.ReadResponse, error) {
 		owner, _ := ctx.Value(account{}).(string)
 		return &testapi.ReadResponse{Owner: owner}, nil
 	}}
 	srv := connect.NewServer()
-	testapiconnect.RegisterWorkspaceHandler(srv, workspace)
+	testapiconnect.RegisterWorkspaceHandler(srv, served.methods)
 	methods, err := rpc.Bind(srv, func(protoreflect.MethodDescriptor) string { return "read" }, testapiconnect.WorkspaceReadProcedure)
 	if err != nil {
 		t.Fatal(err)
@@ -146,6 +154,7 @@ func newTools(t *testing.T, issuer *authorizationServer) (resource string, works
 	err = mcp.Add(server, methods, map[string]mcp.Tool{"read": {
 		Description: "Reads", Output: []string{"owner"},
 		Session: func(ctx context.Context, req *sdk.CallToolRequest) context.Context {
+			served.sessions.Add(1)
 			return context.WithValue(ctx, account{}, req.Extra.TokenInfo.UserID)
 		},
 	}}, func(_ context.Context, _ string, value any, stack []byte) { t.Errorf("%v\n%s", value, stack) })
@@ -156,23 +165,23 @@ func newTools(t *testing.T, issuer *authorizationServer) (resource string, works
 	mux := http.NewServeMux()
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
-	resource = ts.URL + "/mcp"
+	served.resource, served.metadata = ts.URL+"/mcp", ts.URL+metadata+"/mcp"
 	verify := func(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
 		found, ok := issuer.lookup(token)
-		if !ok || found.resource != resource { // a token for another service is not one for this
+		if !ok || found.resource != served.resource { // a token for another service is not one for this
 			return nil, auth.ErrInvalidToken
 		}
 		return &auth.TokenInfo{UserID: found.user, Scopes: strings.Fields(found.scope), Expiration: found.expires}, nil
 	}
 	mux.Handle(metadata+"/mcp", auth.ProtectedResourceMetadataHandler(&oauthex.ProtectedResourceMetadata{
-		Resource: resource, AuthorizationServers: []string{issuer.URL}, ScopesSupported: []string{scope},
+		Resource: served.resource, AuthorizationServers: []string{issuer.URL}, ScopesSupported: []string{scope},
 	}))
 	mux.Handle("/mcp", auth.RequireBearerToken(verify, &auth.RequireBearerTokenOptions{
-		ResourceMetadataURL: ts.URL + metadata + "/mcp", Scopes: []string{scope},
+		ResourceMetadataURL: served.metadata, Scopes: []string{scope},
 	})(sdk.NewStreamableHTTPHandler(
 		func(*http.Request) *sdk.Server { return server }, &sdk.StreamableHTTPOptions{Stateless: true},
 	)))
-	return resource, workspace
+	return served
 }
 
 // browser stands for the user, who opens the page and is sent back with a code.
@@ -197,7 +206,7 @@ func browser(ctx context.Context, args *auth.AuthorizationArgs) (*auth.Authoriza
 // does it, and calls as the user who signed in.
 func TestAnAssistantSignsIn(t *testing.T) {
 	issuer := newAuthorizationServer(t, "ann")
-	resource, _ := newTools(t, issuer)
+	served := newTools(t, issuer)
 	asked := 0
 	signIn, err := auth.NewAuthorizationCodeHandler(&auth.AuthorizationCodeHandlerConfig{
 		PreregisteredClient: &oauthex.ClientCredentials{ClientID: clientID},
@@ -212,7 +221,7 @@ func TestAnAssistantSignsIn(t *testing.T) {
 	}
 
 	session, err := sdk.NewClient(impl, nil).Connect(t.Context(), &sdk.StreamableClientTransport{
-		Endpoint: resource, MaxRetries: -1, DisableStandaloneSSE: true, OAuthHandler: signIn,
+		Endpoint: served.resource, MaxRetries: -1, DisableStandaloneSSE: true, OAuthHandler: signIn,
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -231,12 +240,33 @@ func TestAnAssistantSignsIn(t *testing.T) {
 	}
 }
 
+// callWith calls the tool with a token, or with none, as a client that knows nothing of
+// the authorization server.
+func callWith(t *testing.T, resource, token string) (status int, challenge []string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, resource,
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	return res.StatusCode, res.Header.Values("WWW-Authenticate")
+}
+
 // A token that is not for these tools does not reach them, and the refusal says where
 // to get one that is.
 func TestATokenForSomethingElseIsRefused(t *testing.T) {
 	issuer := newAuthorizationServer(t, "ann")
-	resource, workspace := newTools(t, issuer)
-	other, _ := newTools(t, issuer)
+	served, other := newTools(t, issuer), newTools(t, issuer)
 
 	for name, tt := range map[string]struct {
 		token  string
@@ -245,49 +275,36 @@ func TestATokenForSomethingElseIsRefused(t *testing.T) {
 	}{
 		"none":                    {"", http.StatusUnauthorized, ""},
 		"unknown":                 {"unknown", http.StatusUnauthorized, "invalid_token"},
-		"for another resource":    {issuer.issue("ann", other, scope, time.Hour), http.StatusUnauthorized, "invalid_token"},
+		"for another resource":    {issuer.issue("ann", other.resource, scope, time.Hour), http.StatusUnauthorized, "invalid_token"},
 		"for no resource":         {issuer.issue("ann", "", scope, time.Hour), http.StatusUnauthorized, "invalid_token"},
-		"expired":                 {issuer.issue("ann", resource, scope, -time.Minute), http.StatusUnauthorized, "invalid_token"},
-		"without the permission":  {issuer.issue("ann", resource, "profile", time.Hour), http.StatusForbidden, "insufficient_scope"},
-		"good, to see the others": {issuer.issue("ann", resource, scope, time.Hour), http.StatusOK, ""},
+		"expired":                 {issuer.issue("ann", served.resource, scope, -time.Minute), http.StatusUnauthorized, "invalid_token"},
+		"without the permission":  {issuer.issue("ann", served.resource, "profile", time.Hour), http.StatusForbidden, "insufficient_scope"},
+		"good, to see the others": {issuer.issue("ann", served.resource, scope, time.Hour), http.StatusOK, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			before := workspace.Calls.Load()
-			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, resource,
-				strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read"}}`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Accept", "application/json, text/event-stream")
-			if tt.token != "" {
-				req.Header.Set("Authorization", "Bearer "+tt.token)
-			}
-			res, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_ = res.Body.Close()
+			sessions, calls := served.sessions.Load(), served.methods.Calls.Load()
+			status, challenge := callWith(t, served.resource, tt.token)
 
-			if res.StatusCode != tt.status {
-				t.Fatalf("answered %s", res.Status)
+			if status != tt.status {
+				t.Fatalf("answered %d", status)
 			}
 			if tt.status == http.StatusOK {
-				if workspace.Calls.Load() != before+1 {
-					t.Error("the call did not reach the method")
+				if served.sessions.Load() != sessions+1 || served.methods.Calls.Load() != calls+1 {
+					t.Error("the call did not reach the session and the method")
 				}
 				return
 			}
-			if workspace.Calls.Load() != before {
-				t.Error("the call reached the method")
+			if served.sessions.Load() != sessions || served.methods.Calls.Load() != calls {
+				t.Error("the call reached the session or the method")
 			}
-			challenges, err := oauthex.ParseWWWAuthenticate(res.Header.Values("WWW-Authenticate"))
+			challenges, err := oauthex.ParseWWWAuthenticate(challenge)
 			if err != nil || len(challenges) != 1 {
 				t.Fatalf("challenges %v, %v", challenges, err)
 			}
-			got := challenges[0].Params
-			if got["error"] != tt.reason || got["scope"] != scope || !strings.HasSuffix(got["resource_metadata"], metadata+"/mcp") {
-				t.Errorf("the challenge is %v", got)
+			got := challenges[0]
+			if !strings.EqualFold(got.Scheme, "Bearer") || got.Params["error"] != tt.reason ||
+				got.Params["scope"] != scope || got.Params["resource_metadata"] != served.metadata {
+				t.Errorf("the challenge is %+v", got)
 			}
 		})
 	}
@@ -296,10 +313,9 @@ func TestATokenForSomethingElseIsRefused(t *testing.T) {
 // The document that a client reads before it has a token.
 func TestTheMetadataNamesTheAuthorizationServer(t *testing.T) {
 	issuer := newAuthorizationServer(t, "ann")
-	resource, _ := newTools(t, issuer)
+	served := newTools(t, issuer)
 
-	document, err := oauthex.GetProtectedResourceMetadata(t.Context(),
-		strings.TrimSuffix(resource, "/mcp")+metadata+"/mcp", resource, http.DefaultClient)
+	document, err := oauthex.GetProtectedResourceMetadata(t.Context(), served.metadata, served.resource, http.DefaultClient)
 
 	if err != nil {
 		t.Fatal(err)
