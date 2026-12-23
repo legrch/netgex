@@ -11,7 +11,7 @@ import (
 // Call is a call that ended.
 type Call struct {
 	Procedure string
-	// Protocol is the transport the call came by, such as "cli" or "mcp".
+	// Protocol is the transport the call came by, such as "cli", "mcp" or "schedule".
 	Protocol string
 	Duration time.Duration
 	// Err is the error as the inner interceptor or the method returned it, or nil.

@@ -29,7 +29,12 @@ This package offers a unified approach to create and manage various server compo
 - `config/` - Configuration utilities
 - `errx/` - Transport-neutral error definitions and occurrences
 - `rpc/` - Calls to the methods of a `connect.Server` from transports that are not HTTP
-- `transports/cli/` - The methods of a `connect.Server` as commands of a program
+- `transports/` - The methods of a `connect.Server` on other transports:
+  - `cli/` - as commands of a program
+  - `grpc/` - on a gRPC server and, through grpc-gateway, on HTTP
+  - `mcp/` - as tools of an assistant
+  - `schedule/` - as scheduled jobs
+- `interceptors/` - Optional interceptors for a `connect.Server`
 - `splash/` - Terminal startup display
 - `internal/` - Internal implementation details:
   - `grpc/` - gRPC server implementation
@@ -397,10 +402,11 @@ existing wire contracts. Metadata keys match
 2–64 ASCII letters, digits or underscores. Retry delays may be zero or
 positive; a negative delay panics while `Define` applies the option. Keep
 causes and sensitive data out of public messages and metadata.
+
 ### One method on several transports
 
-A method written once can serve a pipe, a command line, an assistant and a test
-through the same interceptors. The registry is `connect.Server` of
+A method written once can serve a pipe, a command line, an assistant, a schedule
+and a test through the same interceptors. The registry is `connect.Server` of
 [connect-go v2](https://github.com/connectrpc/connect-go), and
 `protoc-gen-connect-go` generates the registration. This does not change
 `server.Server`; the two can run side by side.
@@ -511,6 +517,25 @@ err := mcp.Add(server, methods, map[string]mcp.Tool{
   on every request. Looking up a session often updates the time it was last seen,
   so test a read-only tool by counting attempts to write in the whole request,
   accepted and refused, not only in the method.
+
+`transports/schedule` runs a method as a [scheduled job](#scheduled-jobs):
+
+```go
+run, err := schedule.Func(methods["reconcile"], &billingv1.ReconcileRequest{Limit: 100})
+if err != nil {
+	return err
+}
+err = jobs.AddJob(scheduler.Job{Name: "reconcile", Schedule: scheduler.Every(time.Minute), Fn: run})
+```
+
+- The interval, the timeout, the lock and the audit stay with the scheduler. The job
+  adds only the call, with the same request on every run.
+- Nobody is signed in. An interceptor that checks access finds `schedule.Protocol` in
+  `connect.CallInfo` and decides which methods the schedule may call.
+- `transports/grpc` opens a whole service. Put methods that only the schedule may
+  call in a service of their own, and do not register it there.
+- A loop that claims items from a queue is not a call with a request: use
+  `scheduler.Poll` for it.
 
 ### Trailers over HTTP
 
@@ -828,6 +853,9 @@ if err := jobs.AddJob(scheduler.Job{
 }
 srv := server.NewServer(server.WithProcesses(jobs))
 ```
+
+To run a method of a `connect.Server` through its interceptors, make `Fn` with
+`schedule.Func` of `transports/schedule`.
 
 Use `scheduler.Cron("0 2 * * *")` for a calendar schedule. Cron uses UTC by
 default. Set another time zone with `scheduler.WithLocation(loc)`. Each job
