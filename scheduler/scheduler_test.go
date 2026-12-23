@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-co-op/gocron/v2"
@@ -96,7 +97,7 @@ func TestCronScheduleLocation(t *testing.T) {
 func TestEverySchedule(t *testing.T) {
 	for _, interval := range []time.Duration{time.Millisecond, 100 * time.Millisecond, time.Second} {
 		t.Run(interval.String(), func(t *testing.T) {
-			checkEverySchedule(t, interval)
+			synctest.Test(t, func(t *testing.T) { checkEverySchedule(t, interval) })
 		})
 	}
 }
@@ -105,8 +106,7 @@ func checkEverySchedule(t *testing.T, interval time.Duration) {
 	t.Helper()
 	clock := clockwork.NewFakeClockAt(time.Now())
 	s := testScheduler(t, testLogger(), WithClock(clock))
-	const ticks = 5
-	ran := make(chan struct{}, ticks+1)
+	ran := make(chan struct{}, 1)
 	require.NoError(t, s.AddJob(Job{Name: "interval", Schedule: Every(interval), Fn: func(context.Context) (any, error) {
 		ran <- struct{}{}
 		return nil, nil
@@ -119,21 +119,15 @@ func checkEverySchedule(t *testing.T, interval time.Duration) {
 	clock.Advance(interval)
 	receive(t, ran)
 
-	// The job is rescheduled one interval after its first run and runs again.
-	second := waitForNextRunAfter(t, s, next)
-	assert.Equal(t, interval, second.Sub(next))
+	// A tick is skipped while the run before it is not over, so let the scheduler
+	// finish the first one.
+	synctest.Wait()
 
-	// A tick is skipped while the run before it is still finishing, which the job
-	// does not show, so the second run may come a tick later.
-	for range ticks {
-		clock.Advance(interval)
-		select {
-		case <-ran:
-			return
-		case <-time.After(testWait / ticks):
-		}
-	}
-	t.Fatalf("the job did not run again in %d ticks", ticks)
+	// The job is rescheduled one interval after its first run and runs again.
+	second := nextRun(t, s)
+	assert.Equal(t, interval, second.Sub(next))
+	clock.Advance(interval)
+	receive(t, ran)
 }
 
 func TestEveryMinimumInterval(t *testing.T) {
