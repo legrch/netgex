@@ -14,6 +14,8 @@ import (
 	"github.com/go-co-op/gocron/v2"
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/legrch/netgex/internal/safelog"
 )
 
 const defaultShutdownTimeout = 60 * time.Second
@@ -42,6 +44,7 @@ type Scheduler struct {
 	started           bool
 	admissionClosed   atomic.Bool
 	stopping          chan struct{}
+	stopOnce          sync.Once // closes stopping and starts stop without mu
 	shutdownDone      chan struct{}
 	shutdownErr       error
 }
@@ -53,7 +56,8 @@ func New(logger *slog.Logger, opts ...Option) (*Scheduler, error) {
 		logger = slog.Default()
 	}
 	s := &Scheduler{
-		logger:          logger.With("component", "scheduler"),
+		// A panicking handler must not end a run or the process.
+		logger:          safelog.New(logger).With("component", "scheduler"),
 		location:        time.UTC,
 		shutdownTimeout: defaultShutdownTimeout,
 		lockTimeout:     defaultLockTimeout,
