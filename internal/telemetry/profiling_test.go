@@ -6,8 +6,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -19,21 +17,8 @@ import (
 	"github.com/legrch/netgex/config"
 )
 
-// withoutEnvironment removes the variables that start with prefix for the time of the
-// test: a library that reads them would override the configuration under test.
-func withoutEnvironment(t *testing.T, prefix string) {
-	t.Helper()
-	for _, variable := range os.Environ() {
-		if name, _, _ := strings.Cut(variable, "="); strings.HasPrefix(name, prefix) {
-			t.Setenv(name, "") // restores it
-			require.NoError(t, os.Unsetenv(name))
-		}
-	}
-}
-
 func profilingService(t *testing.T, backend, endpoint string) *Service {
 	t.Helper()
-	withoutEnvironment(t, "PYROSCOPE_")
 	cfg := config.NewConfig()
 	cfg.ServiceName, cfg.ServiceVersion, cfg.Environment = "orders", "1.2.3", "staging"
 	cfg.Telemetry.Logging.Enabled = false
