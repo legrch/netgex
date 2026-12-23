@@ -34,10 +34,11 @@ tasks:
     cmds:
       - go build ./...
 
+  # Without the flag it refuses to run while it runs for another project.
   lint:
     desc: Run the linter, which checks the formatting as well
     cmds:
-      - '{{.GOLANGCI_LINT}} run --config=.golangci-lint.yml ./...'
+      - '{{.GOLANGCI_LINT}} run --allow-parallel-runners --config=.golangci-lint.yml ./...'
 
   generated:
     desc: Check that go.mod and the generated code are up to date
@@ -49,7 +50,7 @@ tasks:
     desc: Tidy go.mod, format the code and fix what the linter can
     cmds:
       - go mod tidy
-      - '{{.GOLANGCI_LINT}} run --config=.golangci-lint.yml --fix ./...'
+      - '{{.GOLANGCI_LINT}} run --allow-parallel-runners --config=.golangci-lint.yml --fix ./...'
 
   proto:
     desc: Generate the code of the test service
