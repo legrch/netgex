@@ -35,8 +35,7 @@ export METRICS_BACKEND=prometheus  # prometheus, otlp, none
 export METRICS_PATH=/metrics
 
 # Logging
-export LOGGING_LEVEL=info
-export LOGGING_FORMAT=json  # json, text
+export LOG_LEVEL=info  # of the default logger; WithLogger sets the format
 
 # Profiling
 export PROFILING_ENABLED=true

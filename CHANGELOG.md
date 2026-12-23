@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- A second `Shutdown` of the telemetry with Pyroscope profiling no longer panics.
+- The documentation says which logging and profiling settings have no effect: `LOGGING_LEVEL`,
+  `LOGGING_FORMAT`, `LOGGING_FILE_PATH`, `LOGGING_ENDPOINT` and `PROFILING_SAMPLE_RATE`. The logger given to
+  `server.WithLogger` decides the level, the format and the output, as before.
+
 ## [1.7.0] - 2026-12-23
 
 Code written against 1.6.0 compiles unchanged, except a `DeadlinePolicy` or `ErrorMapperConfig`

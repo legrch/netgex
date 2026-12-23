@@ -347,3 +347,92 @@ func (b *logBuffer) String() string {
 	defer b.mu.Unlock()
 	return b.buf.String()
 }
+
+func TestNewRejectsInvalidOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opt  Option
+		want string
+	}{
+		{"nil location", WithLocation(nil), "location must not be nil"},
+		{"zero shutdown timeout", WithShutdownTimeout(0), "shutdown timeout must be positive"},
+		{"negative shutdown timeout", WithShutdownTimeout(-time.Second), "shutdown timeout must be positive"},
+		{"zero lock timeout", WithLockTimeout(0), "lock timeout must be positive"},
+		{"negative lock timeout", WithLockTimeout(-time.Second), "lock timeout must be positive"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := New(testLogger(), tc.opt)
+			require.ErrorContains(t, err, tc.want)
+			assert.Nil(t, s)
+		})
+	}
+}
+
+// A nil logger means the default one, not a panic at the first record.
+func TestNewAcceptsANilLogger(t *testing.T) {
+	s := testScheduler(t, nil)
+	require.NoError(t, s.AddJob(Job{Name: "job", Schedule: Every(time.Hour), Fn: noOp}))
+	require.NotPanics(t, func() { s.runJob(context.Background(), Job{Name: "job", Fn: noOp}) })
+}
+
+func TestAddJobAfterShutdown(t *testing.T) {
+	s := testScheduler(t, testLogger())
+	require.NoError(t, s.Shutdown(context.Background()))
+	err := s.AddJob(Job{Name: "late", Schedule: Every(time.Hour), Fn: noOp})
+	require.ErrorContains(t, err, "after Shutdown")
+}
+
+func TestAddJobRequiresALockIDWithALocker(t *testing.T) {
+	s := testScheduler(t, testLogger(), WithLocker(&registeringLocker{}))
+	err := s.AddJob(Job{Name: "unlocked", Schedule: Every(time.Hour), Fn: noOp})
+	require.ErrorContains(t, err, "lock ID is required")
+}
+
+// A date no month has parses but never comes; it is refused rather than left to never run.
+func TestAddJobRejectsACronThatNeverFires(t *testing.T) {
+	s := testScheduler(t, testLogger())
+	err := s.AddJob(Job{Name: "never", Schedule: Cron("0 0 30 2 *"), Fn: noOp})
+	require.ErrorIs(t, err, gocron.ErrCronJobInvalid)
+}
+
+func TestAddJobAfterPreRunIsScheduled(t *testing.T) {
+	s := testScheduler(t, testLogger())
+	require.NoError(t, s.PreRun(context.Background()))
+	ran := make(chan struct{}, 1)
+	require.NoError(t, s.AddJob(Job{Name: "added", Schedule: Every(time.Hour), RunOnStart: true, Fn: func(context.Context) (any, error) {
+		ran <- struct{}{}
+		return nil, nil
+	}}))
+	require.NoError(t, s.start(context.Background()))
+	receive(t, ran)
+}
+
+// flakyLocker refuses the registrations made while fail is set.
+type flakyLocker struct {
+	registeringLocker
+	fail error
+}
+
+func (l *flakyLocker) RegisterLock(name string, id int64) error {
+	if l.fail != nil {
+		return l.fail
+	}
+	return l.registeringLocker.RegisterLock(name, id)
+}
+
+// A job the locker refused is not half added: it leaves nothing scheduled, and its
+// name and lock ID are free for another attempt.
+func TestAddJobWhoseLockRegistrationFailsCanBeAddedAgain(t *testing.T) {
+	refused := errors.New("lock table is read-only")
+	locker := &flakyLocker{fail: refused}
+	s := testScheduler(t, testLogger(), WithLocker(locker))
+	require.NoError(t, s.PreRun(context.Background()))
+	job := Job{Name: "job", Schedule: Every(time.Hour), LockID: 1, Fn: noOp}
+
+	require.ErrorIs(t, s.AddJob(job), refused)
+	assert.Empty(t, s.inner.Jobs())
+
+	locker.fail = nil
+	require.NoError(t, s.AddJob(job))
+	assert.Len(t, s.inner.Jobs(), 1)
+}

@@ -944,7 +944,20 @@ Common tasks:
 - `task lint` - Run linters
 - `task test` - Run tests
 - `task test:coverage` - Run tests with coverage report
+- `task test:fuzz` - Fuzz the parsers of requests
 - `task mock` - Generate mocks
+
+### Tests
+
+- Unit tests are next to the code. Those of `server` also start real listeners.
+- `internal/e2e` runs a whole application as separate processes and uses it from outside: methods
+  over gRPC, HTTP, MCP, the command line and a schedule, failures, health and metrics, SIGTERM, and a
+  replica that takes over a job.
+- Fuzz tests feed the parsers of requests with arbitrary input.
+
+`task test` runs all but the fuzzing. The tests that need PostgreSQL are skipped unless
+`NETGEX_TEST_DATABASE_URL` names a test database; CI always runs them. CI fails when less than 90 % of
+the statements of the library are covered.
 
 ### Release Process
 

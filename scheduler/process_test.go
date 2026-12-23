@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -96,4 +97,40 @@ func TestShutdownCancelsAndStopsWaiting(t *testing.T) {
 	assert.Less(t, time.Since(stoppingAt), upperBound)
 	require.ErrorIs(t, receive(t, canceled), context.Canceled)
 	require.NoError(t, receive(t, done))
+}
+
+func TestSecondRunIsRefused(t *testing.T) {
+	s := testScheduler(t, testLogger())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	waitForStarted(t, s)
+
+	require.ErrorContains(t, s.Run(ctx), "already started")
+
+	cancel()
+	require.NoError(t, receive(t, done))
+}
+
+// Run prepares a scheduler that PreRun was not called on, and returns what failed.
+func TestRunReturnsAPreparationFailure(t *testing.T) {
+	refused := errors.New("lock store is down")
+	s := testScheduler(t, testLogger(), WithLocker(&flakyLocker{fail: refused}))
+	require.NoError(t, s.AddJob(Job{Name: "job", Schedule: Every(time.Hour), LockID: 1, Fn: noOp}))
+
+	require.ErrorIs(t, s.Run(context.Background()), refused)
+}
+
+// A start that is abandoned before it begins takes no resources, such as locks.
+func TestEndedContextPreparesNothing(t *testing.T) {
+	locker := &registeringLocker{}
+	s := testScheduler(t, testLogger(), WithLocker(locker))
+	require.NoError(t, s.AddJob(Job{Name: "job", Schedule: Every(time.Hour), LockID: 1, Fn: noOp}))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	require.NoError(t, s.PreRun(ctx))
+	require.NoError(t, s.Run(ctx))
+	assert.Zero(t, locker.registrations.Load())
 }

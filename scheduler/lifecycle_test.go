@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-co-op/gocron/v2"
@@ -654,4 +655,109 @@ func waitForLastCompletedRunAfter(t *testing.T, s *Scheduler, previous time.Time
 		case <-time.After(time.Millisecond):
 		}
 	}
+}
+
+// A preparation that fails over a lock leaves no metrics behind, and the next one
+// registers the same jobs from the start.
+func TestPreRunAfterAFailedLockRegistrationStartsOver(t *testing.T) {
+	refused := errors.New("lock store is down")
+	locker := &flakyLocker{fail: refused}
+	registry := prometheus.NewRegistry()
+	s := testScheduler(t, testLogger(), WithLocker(locker), WithMetrics(registry))
+	require.NoError(t, s.AddJob(Job{Name: "queued", Schedule: Every(time.Hour), LockID: 1, Fn: noOp}))
+
+	require.ErrorIs(t, s.PreRun(context.Background()), refused)
+	assert.Nil(t, s.inner)
+	// Another owner of the same registry finds the names free
+	other := testScheduler(t, testLogger(), WithMetrics(registry))
+	require.NoError(t, other.PreRun(context.Background()))
+	require.NoError(t, other.Shutdown(context.Background()))
+
+	locker.fail = nil
+	require.NoError(t, s.PreRun(context.Background()))
+	assert.Len(t, s.inner.Jobs(), 1)
+	assert.EqualValues(t, 1, locker.registrations.Load())
+}
+
+// countingLock counts its releases.
+type countingLock struct{ released atomic.Int32 }
+
+func (l *countingLock) Unlock(context.Context) error {
+	l.released.Add(1)
+	return nil
+}
+
+type lockerFunc func(context.Context) (gocron.Lock, error)
+
+func (lockerFunc) RegisterLock(string, int64) error { return nil }
+
+func (f lockerFunc) Lock(ctx context.Context, _ string) (gocron.Lock, error) { return f(ctx) }
+
+// A Locker that hands out a lock together with a refusal, or too late, must not
+// keep it: the job does not run and the lock is released, once.
+func TestLockThatComesWithARefusalIsReleased(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  func(context.Context) error
+	}{
+		{"held elsewhere", func(context.Context) error { return ErrLocked }},
+		{"store error", func(context.Context) error { return errors.New("store error") }},
+		{"after the lock timeout", func(ctx context.Context) error { <-ctx.Done(); return nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				lock := &countingLock{}
+				audit := &countingAudit{}
+				s := testScheduler(t, testLogger(), WithAuditLogger(audit), WithLocker(lockerFunc(func(ctx context.Context) (gocron.Lock, error) {
+					return lock, tc.err(ctx)
+				})))
+				ran := false
+				s.runJob(context.Background(), Job{Name: "job", Fn: func(context.Context) (any, error) {
+					ran = true
+					return nil, nil
+				}})
+
+				assert.False(t, ran)
+				assert.EqualValues(t, 1, lock.released.Load())
+				assert.Zero(t, audit.starts.Load())
+			})
+		})
+	}
+}
+
+// A locker that reports neither a lock nor an error has not locked anything.
+func TestNilLockSkipsTheRun(t *testing.T) {
+	logs := &logBuffer{}
+	s := testScheduler(t, slog.New(slog.NewTextHandler(logs, nil)), WithLocker(lockerFunc(func(context.Context) (gocron.Lock, error) {
+		return nil, nil
+	})))
+	ran := false
+	s.runJob(context.Background(), Job{Name: "job", Fn: func(context.Context) (any, error) {
+		ran = true
+		return nil, nil
+	}})
+
+	assert.False(t, ran)
+	assert.Contains(t, logs.String(), "locker returned a nil lock")
+}
+
+// A stop that arrives while the lock is being taken wins: the job does not start,
+// nothing is audited and the lock is given back.
+func TestStopDuringLockSkipsTheRun(t *testing.T) {
+	lock := &countingLock{}
+	audit := &countingAudit{}
+	var s *Scheduler
+	s = testScheduler(t, testLogger(), WithAuditLogger(audit), WithLocker(lockerFunc(func(context.Context) (gocron.Lock, error) {
+		assert.NoError(t, s.Shutdown(context.Background()))
+		return lock, nil
+	})))
+	ran := false
+	s.runJob(context.Background(), Job{Name: "job", Fn: func(context.Context) (any, error) {
+		ran = true
+		return nil, nil
+	}})
+
+	assert.False(t, ran)
+	assert.EqualValues(t, 1, lock.released.Load())
+	assert.Zero(t, audit.starts.Load())
 }

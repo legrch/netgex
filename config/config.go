@@ -110,21 +110,28 @@ type MetricsConfig struct {
 	Namespace string `envconfig:"METRICS_NAMESPACE" default:"netgex"`
 }
 
-// LoggingConfig configures structured logging
+// LoggingConfig configures what telemetry does with the logger of the server. The
+// level, the format and the output are those of the logger itself: set them on the
+// one given to server.WithLogger, or use Config.LogLevel for the default logger.
 type LoggingConfig struct {
-	Enabled  bool   `envconfig:"LOGGING_ENABLED" default:"true"`
-	Backend  string `envconfig:"LOGGING_BACKEND" default:"stdout"` // "stdout", "otlp", "file", "none"
+	// Enabled adds the service attributes to the lines telemetry writes
+	Enabled bool `envconfig:"LOGGING_ENABLED" default:"true"`
+	// Backend "global" also makes the logger the default one of slog; any other
+	// value changes nothing
+	Backend string `envconfig:"LOGGING_BACKEND" default:"stdout"`
+	// The settings below have no effect
 	Endpoint string `envconfig:"LOGGING_ENDPOINT" default:""`
-	Level    string `envconfig:"LOGGING_LEVEL" default:"info"`  // "debug", "info", "warn", "error"
-	Format   string `envconfig:"LOGGING_FORMAT" default:"json"` // "json", "text", "console"
+	Level    string `envconfig:"LOGGING_LEVEL" default:"info"`
+	Format   string `envconfig:"LOGGING_FORMAT" default:"json"`
 	FilePath string `envconfig:"LOGGING_FILE_PATH" default:""`
 }
 
 // ProfilingConfig configures continuous profiling
 type ProfilingConfig struct {
-	Enabled    bool    `envconfig:"PROFILING_ENABLED" default:"false"`
-	Backend    string  `envconfig:"PROFILING_BACKEND" default:"none"` // "pyroscope", "otlp", "none"
-	Endpoint   string  `envconfig:"PROFILING_ENDPOINT" default:"http://localhost:4040"`
+	Enabled  bool   `envconfig:"PROFILING_ENABLED" default:"false"`
+	Backend  string `envconfig:"PROFILING_BACKEND" default:"none"` // "pyroscope", "otlp", "none"
+	Endpoint string `envconfig:"PROFILING_ENDPOINT" default:"http://localhost:4040"`
+	// SampleRate has no effect: the profiler always samples 100 times a second
 	SampleRate float64 `envconfig:"PROFILING_SAMPLE_RATE" default:"1.0"`
 	Types      string  `envconfig:"PROFILING_TYPES" default:"cpu,heap"` // Comma-separated: "cpu,heap,goroutine,mutex,block"
 }

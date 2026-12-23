@@ -54,9 +54,7 @@ export METRICS_PORT=9091
 
 # Logging Configuration
 export LOGGING_ENABLED=true
-export LOGGING_BACKEND=stdout  # Options: stdout, file, otlp, global
-export LOGGING_LEVEL=info      # Options: debug, info, warn, error
-export LOGGING_FORMAT=json     # Options: json, text
+export LOGGING_BACKEND=stdout  # global also makes the logger the default one of slog
 
 # Profiling Configuration
 export PROFILING_ENABLED=true
@@ -171,13 +169,13 @@ srv := server.New(
 
 The telemetry system integrates with logging in several ways:
 
-1. **Using WithLogger**: If you provide a logger with `server.WithLogger(logger)`, the telemetry system will respect it and add service attributes.
+1. **Using WithLogger**: If you provide a logger with `server.WithLogger(logger)`, the telemetry system uses it, with the service attributes added to its own lines.
 
-2. **Configuring via Environment**: You can configure logging format, level, and backend via environment variables.
+2. **Level, format and output**: They are those of the logger. Without `WithLogger` the default `slog` logger is used, and `LOG_LEVEL` sets its level as long as the application has not replaced it. `LOGGING_LEVEL`, `LOGGING_FORMAT`, `LOGGING_FILE_PATH` and `LOGGING_ENDPOINT` have no effect.
 
-3. **OTLP Logging**: Support for OTLP logging is in progress (currently experimental in the OTel SDK).
+3. **OTLP Logging**: Logs are not exported over OTLP.
 
-4. **Structured Logs**: All logs are structured and include service, version, and environment context.
+4. **Service attributes**: The lines that telemetry itself writes get the service, version and environment, and with `LOGGING_BACKEND=global` so do those written through `slog.Default()`. To have them on every line of the server, give `WithLogger` a logger that already has them.
 
 Example:
 ```go
@@ -195,7 +193,7 @@ srv := server.New(
 
 ### Do I need to use both `WithLogger` and configure `Telemetry.Logging`?
 
-No. If you use `WithLogger`, that logger will be respected and enhanced with service attributes. The `Telemetry.Logging` configuration controls the format and level when a logger isn't provided, or when sending logs to backends like OTLP.
+No. If you use `WithLogger`, that logger is used. `Telemetry.Logging` only switches the service attributes on the lines of telemetry and, with the backend `global`, makes the logger the default one.
 
 ### How do I use pprof instead of Pyroscope?
 

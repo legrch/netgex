@@ -254,6 +254,26 @@ func TestConfigShortcuts(t *testing.T) {
 			},
 		},
 		{
+			name:   "WithHTTPTimeouts",
+			option: WithHTTPTimeouts(time.Second, 2*time.Second, 3*time.Second, 4*time.Second),
+			validate: func(t *testing.T, s *Server) {
+				assert.Equal(t, time.Second, s.cfg.HTTPReadTimeout)
+				assert.Equal(t, 2*time.Second, s.cfg.HTTPReadHeaderTimeout)
+				assert.Equal(t, 3*time.Second, s.cfg.HTTPWriteTimeout)
+				assert.Equal(t, 4*time.Second, s.cfg.HTTPIdleTimeout)
+			},
+		},
+		{
+			name:   "WithProfilingBackend",
+			option: WithProfilingBackend("pyroscope", "http://profiles:4040"),
+			validate: func(t *testing.T, s *Server) {
+				assert.True(t, s.telemetryEnabled)
+				assert.True(t, s.cfg.Telemetry.Profiling.Enabled)
+				assert.Equal(t, "pyroscope", s.cfg.Telemetry.Profiling.Backend)
+				assert.Equal(t, "http://profiles:4040", s.cfg.Telemetry.Profiling.Endpoint)
+			},
+		},
+		{
 			name:   "WithSwaggerBasePath",
 			option: WithSwaggerBasePath("/api/v1"),
 			validate: func(t *testing.T, s *Server) {
@@ -274,5 +294,19 @@ func TestConfigShortcuts(t *testing.T) {
 			// Assert
 			tt.validate(t, s)
 		})
+	}
+}
+
+// LOG_LEVEL takes the four names of slog; anything else is info.
+func TestParseLogLevel(t *testing.T) {
+	for name, want := range map[string]slog.Level{
+		"debug":   slog.LevelDebug,
+		"info":    slog.LevelInfo,
+		"warn":    slog.LevelWarn,
+		"error":   slog.LevelError,
+		"":        slog.LevelInfo,
+		"verbose": slog.LevelInfo,
+	} {
+		assert.Equal(t, want, parseLogLevel(name), "%q", name)
 	}
 }
