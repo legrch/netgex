@@ -44,8 +44,10 @@ func TestService_ProfilesAreSentToTheEndpoint(t *testing.T) {
 			t.Cleanup(server.Close)
 			s := profilingService(t, backend, server.URL)
 			require.NoError(t, s.PreRun(context.Background()))
-			// Once: the profiler cannot be stopped twice
-			t.Cleanup(func() { assert.NoError(t, s.Shutdown(context.Background())) })
+			t.Cleanup(func() {
+				assert.NoError(t, s.Shutdown(context.Background()))
+				assert.NoError(t, s.Shutdown(context.Background()), "the second stop")
+			})
 
 			profiler, ok := s.profiler.(*pyroscope.Profiler)
 			require.True(t, ok, "no profiler was started")

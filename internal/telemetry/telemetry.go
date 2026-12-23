@@ -107,9 +107,7 @@ func (s *Service) PreRun(ctx context.Context) (err error) {
 	}()
 
 	// Initialize logging first for better diagnostics
-	if err := s.setupLogging(ctx); err != nil {
-		return fmt.Errorf("failed to set up logging: %w", err)
-	}
+	s.setupLogging()
 
 	// Check if OpenTelemetry unified configuration is enabled
 	if s.config.Telemetry.OTEL.Enabled {
@@ -321,6 +319,7 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		if err := s.profiler.Stop(); err != nil {
 			errs = append(errs, fmt.Errorf("profiler shutdown: %w", err))
 		}
+		s.profiler = nil // a second Stop panics
 	}
 
 	// One error is returned as it is; several are joined, so that errors.Is and
