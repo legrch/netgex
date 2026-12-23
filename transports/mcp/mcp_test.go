@@ -22,7 +22,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 	_ "google.golang.org/protobuf/types/known/emptypb"
-	_ "google.golang.org/protobuf/types/known/timestamppb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	_ "google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/legrch/netgex/errx"
@@ -180,6 +180,12 @@ func TestAddRefusesShapes(t *testing.T) {
 			{Name: new("Required"), Field: []*descriptorpb.FieldDescriptorProto{
 				{Name: new("id"), Number: new(int32(1)), Label: new(descriptorpb.FieldDescriptorProto_LABEL_REQUIRED), Type: new(str)},
 			}},
+			{Name: new("Times"), Field: []*descriptorpb.FieldDescriptorProto{
+				{
+					Name: new("at"), Number: new(int32(1)), Label: new(descriptorpb.FieldDescriptorProto_LABEL_REPEATED),
+					Type: new(descriptorpb.FieldDescriptorProto_TYPE_MESSAGE), TypeName: new(".google.protobuf.Timestamp"),
+				},
+			}},
 			{Name: new("Choice"), OneofDecl: []*descriptorpb.OneofDescriptorProto{{Name: new("one")}}, Field: []*descriptorpb.FieldDescriptorProto{
 				{Name: new("id"), Number: new(int32(1)), Label: new(optional), Type: new(str), OneofIndex: new(int32(0))},
 				{Name: new("path"), Number: new(int32(2)), Label: new(optional), Type: new(str), OneofIndex: new(int32(0))},
@@ -193,6 +199,7 @@ func TestAddRefusesShapes(t *testing.T) {
 			{Name: new("Wrapper"), InputType: new(".google.protobuf.StringValue"), OutputType: new(".shapes.Plain")},
 			{Name: new("Time"), InputType: new(".google.protobuf.Timestamp"), OutputType: new(".shapes.Plain")},
 			{Name: new("Answer"), InputType: new(".shapes.Plain"), OutputType: new(".google.protobuf.StringValue")},
+			{Name: new("Times"), InputType: new(".shapes.Plain"), OutputType: new(".shapes.Times")},
 			{Name: new("File"), InputType: new(".shapes.Plain"), OutputType: new(".google.protobuf.FileDescriptorProto")},
 		}}},
 	}, protoregistry.GlobalFiles)
@@ -208,6 +215,8 @@ func TestAddRefusesShapes(t *testing.T) {
 			output = "value"
 		case "File":
 			output = "name"
+		case "Times":
+			output = "at"
 		}
 		procedure := "/shapes.Service/" + name
 		srv := connect.NewServer()
@@ -326,6 +335,42 @@ func TestAnUnlistedFieldCannotFailTheCall(t *testing.T) {
 	}
 	if text, ok := call(t, connected(t, server), "read", nil); !ok || text != `{"size":"7"}` {
 		t.Errorf("call = %q, %v", text, ok)
+	}
+}
+
+func TestATimeInTheOutput(t *testing.T) {
+	for name, tc := range map[string]struct {
+		until *timestamppb.Timestamp
+		want  string
+		ok    bool
+	}{
+		"set":     {timestamppb.New(time.Date(2026, 3, 1, 10, 0, 0, 5e8, time.UTC)), `{"size":"7","until":"2026-03-01T10:00:00.500Z"}`, true},
+		"zero":    {&timestamppb.Timestamp{}, `{"size":"7","until":"1970-01-01T00:00:00Z"}`, true},
+		"not set": {nil, `{"size":"7"}`, true},
+		"invalid": {&timestamppb.Timestamp{Nanos: -1}, "internal error", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			workspace, methods := bind(t, byName, read)
+			workspace.OnRead = func(context.Context, *testapi.ReadRequest) (*testapi.ReadResponse, error) {
+				return &testapi.ReadResponse{Content: "private", Size: 7, Until: tc.until}, nil
+			}
+			server := sdk.NewServer(impl, nil)
+			tools := map[string]mcp.Tool{"read": {Description: "Reads", Output: []string{"size", "until"}, Session: asOne}}
+			if err := mcp.Add(server, methods, tools, noPanic(t)); err != nil {
+				t.Fatal(err)
+			}
+			res, err := connected(t, server).CallTool(t.Context(), &sdk.CallToolParams{Name: "read"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if text := res.Content[0].(*sdk.TextContent).Text; res.IsError == tc.ok || text != tc.want {
+				t.Errorf("call = %q, error %v", text, res.IsError)
+			}
+			structured, err := json.Marshal(res.StructuredContent)
+			if want := map[bool]string{true: tc.want, false: "null"}[tc.ok]; err != nil || string(structured) != want {
+				t.Errorf("structured %s, %v", structured, err)
+			}
+		})
 	}
 }
 

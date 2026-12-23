@@ -4,6 +4,7 @@ syntax = "proto3";
 package netgex.testapi.v1;
 
 import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
 
 option go_package = "github.com/legrch/netgex/internal/testapi;testapi";
 
@@ -61,6 +62,7 @@ message ReadResponse {
   optional uint64 offset = 3;
   string owner = 4;
   ApplyResponse detail = 5;
+  google.protobuf.Timestamp until = 6;
 }
 
 message ApplyRequest {
