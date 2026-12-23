@@ -130,10 +130,15 @@ func TestService_ExportsTheSignalsThatAreOn(t *testing.T) {
 			cfg.ServiceName = "orders"
 			tc.configure(cfg, address)
 
+			t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json") // which only the exporter of the spans reads
+
 			recordAndStop(t, cfg)
 
 			assert.Equal(t, tc.traces, endpoint.saw(tracesPath, "app-span"), "traces")
 			assert.Equal(t, tc.metrics, endpoint.saw(metricsPath, "app.count"), "metrics")
+			for _, sent := range append(endpoint.sent(tracesPath), endpoint.sent(metricsPath)...) {
+				assert.Equal(t, "application/x-protobuf", sent.header.Get("Content-Type"))
+			}
 			// The exports name the service they are of
 			if tc.traces {
 				assert.True(t, endpoint.saw(tracesPath, "orders"))

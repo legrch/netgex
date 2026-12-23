@@ -42,3 +42,19 @@ jobs:
 
     - name: task test:otel
       run: $TASK test:otel
+
+  # It does not block either: what becomes known tomorrow is not the fault of a change.
+  vulnerabilities:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+    - uses: actions/checkout@v3
+
+    - name: Set up Go
+      uses: actions/setup-go@v4
+      with:
+        go-version: '1.27'
+        check-latest: true
+
+    - name: task vulnerabilities
+      run: $TASK vulnerabilities

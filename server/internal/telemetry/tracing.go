@@ -11,6 +11,19 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.21.0"
 )
 
+// traceExportOptions says where the spans go, and that they go as protobuf, as the
+// metrics do: the exporter of the spans alone would follow OTEL_EXPORTER_OTLP_PROTOCOL.
+func traceExportOptions(endpoint string, insecure bool) []otlptracehttp.Option {
+	opts := []otlptracehttp.Option{
+		otlptracehttp.WithEndpoint(endpoint),
+		otlptracehttp.WithEncoding(otlptracehttp.EncodingProtobuf),
+	}
+	if insecure {
+		opts = append(opts, otlptracehttp.WithInsecure())
+	}
+	return opts
+}
+
 // setupTracing configures distributed tracing based on the provided configuration
 func (s *Service) setupTracing(ctx context.Context) error {
 	cfg := s.config.Telemetry.Tracing
@@ -38,15 +51,7 @@ func (s *Service) setupTracing(ctx context.Context) error {
 	switch cfg.Backend {
 	case backendOTLP:
 		// Create OTLP exporter
-		opts := []otlptracehttp.Option{
-			otlptracehttp.WithEndpoint(cfg.Endpoint),
-		}
-
-		if cfg.Insecure {
-			opts = append(opts, otlptracehttp.WithInsecure())
-		}
-
-		exp, err := otlptracehttp.New(ctx, opts...)
+		exp, err := otlptracehttp.New(ctx, traceExportOptions(cfg.Endpoint, cfg.Insecure)...)
 		if err != nil {
 			return fmt.Errorf("failed to create OTLP trace exporter: %w", err)
 		}
@@ -55,15 +60,7 @@ func (s *Service) setupTracing(ctx context.Context) error {
 
 	case "jaeger":
 		// Jaeger now recommends using OTLP
-		opts := []otlptracehttp.Option{
-			otlptracehttp.WithEndpoint(cfg.Endpoint),
-		}
-
-		if cfg.Insecure {
-			opts = append(opts, otlptracehttp.WithInsecure())
-		}
-
-		exp, err := otlptracehttp.New(ctx, opts...)
+		exp, err := otlptracehttp.New(ctx, traceExportOptions(cfg.Endpoint, cfg.Insecure)...)
 		if err != nil {
 			return fmt.Errorf("failed to create OTLP trace exporter for Jaeger: %w", err)
 		}

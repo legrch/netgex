@@ -76,13 +76,7 @@ func (s *Service) setupOTELTracing(
 	headers map[string]string,
 ) (*sdktrace.TracerProvider, error) {
 	// Create HTTP exporter as the default
-	opts := []otlptracehttp.Option{
-		otlptracehttp.WithEndpoint(cfg.Endpoint),
-	}
-
-	if cfg.Insecure {
-		opts = append(opts, otlptracehttp.WithInsecure())
-	}
+	opts := traceExportOptions(cfg.Endpoint, cfg.Insecure)
 
 	// Add headers if provided
 	if len(headers) > 0 {
