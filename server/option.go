@@ -355,6 +355,18 @@ func WithRequestLogErrors(enabled bool) Option {
 	}
 }
 
+// WithRequestLogRefusals(false) leaves out of the lines of WithRequestLogErrors an
+// error that is a gRPC status itself, unless the line is at error level. The
+// application has written such an error for the caller, and its message can repeat what
+// the caller sent. The line keeps the code. A status inside another error is still
+// logged, and so is a classified error. It is on by default, and does nothing without
+// WithRequestLogErrors.
+func WithRequestLogRefusals(enabled bool) Option {
+	return func(s *Server) {
+		s.requestLogNoRefusals = !enabled
+	}
+}
+
 // WithCallSpans enables or disables the span that the server records for every
 // gRPC call when tracing is on, health checks included. It is on by default.
 // Turn it off to keep the tracing provider, and the spans of your own code, while

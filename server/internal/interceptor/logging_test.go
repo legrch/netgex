@@ -15,7 +15,7 @@ import (
 )
 
 // logUnary runs one call through UnaryLogging and returns its line.
-func logUnary(t *testing.T, logErrors bool, handler grpc.UnaryHandler) (line string, err error) {
+func logUnary(t *testing.T, logErrors LogErrors, handler grpc.UnaryHandler) (line string, err error) {
 	t.Helper()
 	var out bytes.Buffer
 	logging := UnaryLogging(slog.New(slog.NewTextHandler(&out, nil)), logErrors)
@@ -25,16 +25,21 @@ func logUnary(t *testing.T, logErrors bool, handler grpc.UnaryHandler) (line str
 
 func TestUnaryLogging(t *testing.T) {
 	private := errors.New("private")
+	all, some := LogErrors{Enabled: true}, LogErrors{Enabled: true, NoRefusals: true}
 	for name, tt := range map[string]struct {
 		err       error
-		logErrors bool
+		logErrors LogErrors
 		want      []string
 		without   string
 	}{
-		"success":              {nil, true, []string{"level=INFO", "code=OK", "method=" + served}, "error="},
-		"a refusal":            {status.Error(codes.NotFound, "no account"), false, []string{"level=INFO", "code=NotFound"}, "no account"},
-		"a failure":            {private, false, []string{"level=ERROR", "code=Unknown"}, "private"},
-		"a failure, in detail": {private, true, []string{"level=ERROR", "error=private"}, "request"},
+		"success":              {nil, all, []string{"level=INFO", "code=OK", "method=" + served}, "error="},
+		"a refusal":            {status.Error(codes.NotFound, "no account"), LogErrors{}, []string{"level=INFO", "code=NotFound"}, "no account"},
+		"a failure":            {private, LogErrors{}, []string{"level=ERROR", "code=Unknown"}, "private"},
+		"a failure, in detail": {private, all, []string{"level=ERROR", "error=private"}, "request"},
+		"a refusal, in detail": {status.Error(codes.NotFound, "no account"), all, []string{"level=INFO", "no account"}, "request"},
+		"a refusal left out":   {status.Error(codes.NotFound, "no account"), some, []string{"level=INFO", "code=NotFound"}, "error="},
+		"an outage":            {status.Error(codes.Unavailable, "no database"), some, []string{"level=ERROR", "no database"}, "request"},
+		"a plain error":        {private, some, []string{"level=ERROR", "error=private"}, "request"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			line, err := logUnary(t, tt.logErrors, func(context.Context, any) (any, error) { return nil, tt.err })
@@ -55,17 +60,28 @@ func TestUnaryLogging_KeepsALateError(t *testing.T) {
 		return nil, context.DeadlineExceeded
 	}
 
-	line, err := logUnary(t, true, handler)
+	line, err := logUnary(t, LogErrors{Enabled: true}, handler)
 	assert.Equal(t, context.DeadlineExceeded, err)
 	assert.Contains(t, line, `error="server budget exceeded: private"`)
 
-	line, _ = logUnary(t, false, handler)
+	line, _ = logUnary(t, LogErrors{}, handler)
 	assert.NotContains(t, line, "private")
+}
+
+// A refusal that came after the budget is left out like any other, and the end of the budget stays.
+func TestUnaryLogging_LeavesOutALateRefusal(t *testing.T) {
+	line, err := logUnary(t, LogErrors{Enabled: true, NoRefusals: true}, func(ctx context.Context, _ any) (any, error) {
+		KeepLate(ctx, status.Error(codes.NotFound, "no account"))
+		return nil, context.DeadlineExceeded
+	})
+	assert.Equal(t, context.DeadlineExceeded, err)
+	assert.Contains(t, line, `error="context deadline exceeded"`)
+	assert.NotContains(t, line, "no account")
 }
 
 func TestStreamLogging(t *testing.T) {
 	var out bytes.Buffer
-	logging := StreamLogging(slog.New(slog.NewTextHandler(&out, nil)), false)
+	logging := StreamLogging(slog.New(slog.NewTextHandler(&out, nil)), LogErrors{})
 	info := &grpc.StreamServerInfo{FullMethod: served}
 
 	require.NoError(t, logging(nil, stubStream{}, info, func(any, grpc.ServerStream) error { return nil }))

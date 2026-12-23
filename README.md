@@ -240,6 +240,7 @@ The server package provides the following configuration options:
 - `WithPanicHandler(handler func(ctx context.Context, method string, p any))` - Calls handler with every panic the recovery catches, to report it
 - `WithRequestLogging(enabled bool)` - Enables or disables one log line per handled gRPC call, with what the handler returned (off by default)
 - `WithRequestLogErrors(enabled bool)` - Adds the original error of a failed call to its line; it may contain private information (off by default)
+- `WithRequestLogRefusals(enabled bool)` - With `false`, a line below error level leaves out an error that is a gRPC status itself (on by default)
 - `WithServices(registrars ...service.Registrar)` - Sets the service registrars
 - `WithProcesses(processes ...Process)` - Adds additional processes to the server
 

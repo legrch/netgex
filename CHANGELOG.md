@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `server.WithRequestLogRefusals(false)` leaves out of the lines of `WithRequestLogErrors` an error that is a
+  gRPC status itself, unless the line is at error level. By default the lines are as before.
+
 ## [1.8.0] - 2026-12-23
 
 ### Security

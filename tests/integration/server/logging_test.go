@@ -3,6 +3,7 @@ package server_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"log/slog"
 	"os"
@@ -144,6 +145,7 @@ func TestServer_RequestLoggingIsOptIn(t *testing.T) {
 func TestServer_RequestLogErrors(t *testing.T) {
 	const private = "private_marker"
 	mapped := []server.Option{server.WithRequestLogErrors(true), server.WithErrorMapper(server.ErrorMapperConfig{})}
+	quiet := append(slices.Clip(mapped), server.WithRequestLogRefusals(false))
 	for _, tt := range []struct {
 		name  string
 		opts  []server.Option
@@ -154,6 +156,13 @@ func TestServer_RequestLogErrors(t *testing.T) {
 		{"mapped", mapped, errors.New(private), "ERROR", true},
 		{"classified", mapped, errx.New(errx.NotFound, "missing", errx.Text(private)), "INFO", true},
 		{"no mapper", []server.Option{server.WithRequestLogErrors(true)}, status.Error(codes.NotFound, private), "INFO", true},
+		{"refusal", mapped, status.Error(codes.NotFound, private), "INFO", true},
+		{"refusal left out", quiet, status.Error(codes.NotFound, private), "INFO", false},
+		{"refusal left out without a mapper", []server.Option{server.WithRequestLogErrors(true), server.WithRequestLogRefusals(false)},
+			status.Error(codes.NotFound, private), "INFO", false},
+		{"outage", quiet, status.Error(codes.Unavailable, private), "ERROR", true},
+		{"wrapped status", quiet, fmt.Errorf("op: %w", status.Error(codes.NotFound, private)), "ERROR", true},
+		{"classified, refusals left out", quiet, errx.New(errx.NotFound, "missing", errx.Text(private)), "INFO", true},
 		{"off", []server.Option{server.WithErrorMapper(server.ErrorMapperConfig{})}, errors.New(private), "ERROR", false},
 		{"success", mapped, nil, "INFO", false},
 	} {
