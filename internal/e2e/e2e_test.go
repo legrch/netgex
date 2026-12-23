@@ -305,6 +305,10 @@ func program(t *testing.T, mode string, env []string, args ...string) *exec.Cmd 
 	cmd := exec.Command(path, args...) // the test ends it
 	cmd.Env = append([]string{envMode + "=" + mode, "SPLASH_DISABLED=true", "CLOSE_TIMEOUT=5s"}, env...)
 	cmd.Dir = t.TempDir()
+	if mode == "serve" {
+		_, err = cmd.StdinPipe() // see endWithTheTest
+		require.NoError(t, err)
+	}
 	return cmd
 }
 

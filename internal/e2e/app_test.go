@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -140,9 +141,17 @@ func runMode(ctx context.Context, mode string, args []string) (int, error) {
 		}
 		return 0, tools.Run(ctx, &sdk.StdioTransport{})
 	case "serve":
+		go endWithTheTest()
 		return 0, serve(ctx, srv, account, logPanic)
 	}
 	return 1, fmt.Errorf("unknown mode %q", mode)
+}
+
+// endWithTheTest ends the program when the test that started it is gone, killed for
+// example, and its end of the pipe with it: nobody else would stop the program.
+func endWithTheTest() {
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	os.Exit(1)
 }
 
 func serve(ctx context.Context, srv *connect.Server, account *fake.Account, logPanic recovery.Report) error {
