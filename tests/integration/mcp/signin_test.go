@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -49,7 +50,8 @@ type grant struct {
 }
 
 // authorizationServer is the least of OAuth 2.1 that MCP needs. Whoever comes to its
-// page is signed in as user.
+// page is signed in as user. Its addresses are not the usual ones, which a client would
+// try without the metadata.
 type authorizationServer struct {
 	*httptest.Server
 	user string
@@ -65,13 +67,13 @@ func newAuthorizationServer(t *testing.T, user string) *authorizationServer {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/oauth-authorization-server", func(w http.ResponseWriter, _ *http.Request) {
 		answer(w, oauthex.AuthServerMeta{
-			Issuer: a.URL, AuthorizationEndpoint: a.URL + "/authorize", TokenEndpoint: a.URL + "/token",
+			Issuer: a.URL, AuthorizationEndpoint: a.URL + "/oauth/sign-in", TokenEndpoint: a.URL + "/oauth/exchange",
 			ResponseTypesSupported: []string{"code"}, CodeChallengeMethodsSupported: []string{"S256"},
 			TokenEndpointAuthMethodsSupported: []string{"none"},
 		})
 	})
-	mux.HandleFunc("GET /authorize", a.authorize)
-	mux.HandleFunc("POST /token", a.exchange)
+	mux.HandleFunc("GET /oauth/sign-in", a.authorize)
+	mux.HandleFunc("POST /oauth/exchange", a.exchange)
 	a.Server = httptest.NewServer(mux)
 	t.Cleanup(a.Close)
 	return a
@@ -242,7 +244,7 @@ func TestAnAssistantSignsIn(t *testing.T) {
 
 // callWith calls the tool with a token, or with none, as a client that knows nothing of
 // the authorization server.
-func callWith(t *testing.T, resource, token string) (status int, challenge []string) {
+func callWith(t *testing.T, resource, token string) (status int, challenge []string, body string) {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, resource,
 		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read"}}`))
@@ -258,8 +260,12 @@ func callWith(t *testing.T, resource, token string) (status int, challenge []str
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = res.Body.Close()
-	return res.StatusCode, res.Header.Values("WWW-Authenticate")
+	defer func() { _ = res.Body.Close() }()
+	all, err := io.ReadAll(res.Body) // the status can come before the tool has run
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.StatusCode, res.Header.Values("WWW-Authenticate"), string(all)
 }
 
 // A token that is not for these tools does not reach them, and the refusal says where
@@ -283,14 +289,15 @@ func TestATokenForSomethingElseIsRefused(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			sessions, calls := served.sessions.Load(), served.methods.Calls.Load()
-			status, challenge := callWith(t, served.resource, tt.token)
+			status, challenge, body := callWith(t, served.resource, tt.token)
 
 			if status != tt.status {
 				t.Fatalf("answered %d", status)
 			}
 			if tt.status == http.StatusOK {
-				if served.sessions.Load() != sessions+1 || served.methods.Calls.Load() != calls+1 {
-					t.Error("the call did not reach the session and the method")
+				if served.sessions.Load() != sessions+1 || served.methods.Calls.Load() != calls+1 ||
+					!strings.Contains(body, `"structuredContent":{"owner":"ann"}`) {
+					t.Errorf("the call did not reach the session and the method: %s", body)
 				}
 				return
 			}
