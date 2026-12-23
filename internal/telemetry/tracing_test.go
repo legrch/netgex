@@ -397,7 +397,9 @@ func batchWorkers() int {
 func TestService_ShutdownWithAnExpiredContextStopsTheWorkers(t *testing.T) {
 	before := batchWorkers()
 	s, _ := startTracing(t, false)
-	require.Greater(t, batchWorkers(), before, "the test does not see the worker of the provider")
+	// The stack may not name the processor until the worker has started to run.
+	require.Eventually(t, func() bool { return batchWorkers() > before }, 5*time.Second, time.Millisecond,
+		"the test does not see the worker of the provider")
 
 	expired, cancel := context.WithCancel(context.Background())
 	cancel()
