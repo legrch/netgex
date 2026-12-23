@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/legrch/netgex/internal/errmap"
+	"github.com/legrch/netgex/internal/interceptor"
 )
 
 var errBudget = errors.New("server deadline budget exceeded")
@@ -73,6 +74,7 @@ func (p DeadlinePolicy) unary(ctx context.Context, req any, info *grpc.UnaryServ
 				return nil, kept
 			}
 		}
+		interceptor.KeepLate(ctx, err)
 		return nil, context.DeadlineExceeded
 	}
 	return resp, err

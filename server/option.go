@@ -143,7 +143,8 @@ type ErrorMapperConfig struct {
 	// discarded metadata keys from a classified occurrence. It runs on the call's
 	// goroutine and may be called concurrently. The original error may contain
 	// private information. A panic is caught and reported through the server
-	// logger without changing the mapped status.
+	// logger without changing the mapped status. For a call that a budget of
+	// WithDeadlines ended the error is context.DeadlineExceeded itself.
 	Log func(ctx context.Context, method string, err error, dropped []string)
 
 	// NeutralMethods lists full gRPC method names ("/package.Service/Method")
@@ -346,7 +347,8 @@ func WithRequestLogging(enabled bool) Option {
 // information. A classified error is written as its text, without its cause: use
 // ErrorMapperConfig.Log to record that. It is off by default, and does nothing
 // without request logging.
-// When a budget of WithDeadlines replaced the error, the line has the replacement.
+// When a budget of WithDeadlines ended the call, the line says so and has the error
+// the handler returned after it.
 func WithRequestLogErrors(enabled bool) Option {
 	return func(s *Server) {
 		s.requestLogErrors = enabled
