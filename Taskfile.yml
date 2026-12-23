@@ -82,9 +82,16 @@ tasks:
   test:coverage:
     desc: Run tests with coverage and generate report
     cmds:
-      - go test -race -coverprofile=coverage.out -covermode=atomic ./...
+      - go test -race -coverpkg=./... -coverprofile=coverage.out -covermode=atomic ./...
+      - ./scripts/check-coverage.sh coverage.out 90
       - go tool cover -html=coverage.out -o coverage.html
       - echo "Coverage report generated at coverage.html"
+
+  test:fuzz:
+    desc: Fuzz the parsers of requests
+    cmds:
+      - go test -run '^$' -fuzz '^FuzzCallJSON$' -fuzztime 1m ./rpc
+      - go test -run '^$' -fuzz '^FuzzRun$' -fuzztime 1m ./transports/cli
 
   # Release tasks
   prepare-release:
