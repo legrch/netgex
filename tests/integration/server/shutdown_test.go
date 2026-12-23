@@ -580,3 +580,17 @@ func TestServer_ShutdownErrorsOfTheApplicationAreInspectedSafely(t *testing.T) {
 		})
 	}
 }
+
+// A process whose Shutdown never returns does not keep the others from stopping, and
+// Run says that the stop is not complete.
+func TestServer_RunReportsAShutdownThatNeverReturns(t *testing.T) {
+	hung := newHolding(t, false, true)
+	neighbor := prepared{stopped: make(chan struct{})}
+	srv := newRunServer(t, neighbor, hung) // stopped last to first: hung goes first
+	server.WithCloseTimeout(200 * time.Millisecond)(srv)
+
+	err := runUntilCanceled(t, srv)
+
+	require.ErrorIs(t, err, server.ErrShutdownTimeout)
+	testkit.Receive(t, neighbor.stopped)
+}

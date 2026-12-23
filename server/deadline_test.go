@@ -2,12 +2,15 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/legrch/netgex/internal/testkit"
 )
@@ -53,6 +56,29 @@ func TestDeadlinePolicyUnary(t *testing.T) {
 			} else {
 				assert.ErrorIs(t, captured.Err(), context.Canceled)
 			}
+		})
+	}
+}
+
+// Whatever the handler returns once the budget has fired, the call has failed, and its
+// context says that it was the budget.
+func TestDeadlinePolicyBudgetIsTheCause(t *testing.T) {
+	for name, late := range map[string]error{
+		"success":         nil,
+		"cancellation":    fmt.Errorf("handler canceled: %w", context.Canceled),
+		"canceled status": status.Error(codes.Canceled, "handler saw cancellation"),
+		"other status":    status.Error(codes.NotFound, "missing after budget"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			policy := DeadlinePolicy{Unary: time.Millisecond}
+			var cause error
+			_, err := policy.unary(t.Context(), nil, &grpc.UnaryServerInfo{FullMethod: unaryMethod}, func(ctx context.Context, _ any) (any, error) {
+				<-ctx.Done()
+				cause = context.Cause(ctx)
+				return nil, late
+			})
+			require.ErrorIs(t, cause, errBudget)
+			assert.Equal(t, context.DeadlineExceeded, err)
 		})
 	}
 }

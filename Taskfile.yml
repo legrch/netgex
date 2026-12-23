@@ -69,7 +69,7 @@ tasks:
   test:unit:
     desc: Run unit tests only
     cmds:
-      - go test -race -v -short ./...
+      - go test -race -v $(go list ./... | grep -v /tests/)
       
   test:coverage:
     desc: Run tests with coverage and generate report
