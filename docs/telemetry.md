@@ -288,7 +288,7 @@ is still writing waits for it, until its context ends, before its workers start.
 provider the application set before the first server published is replaced for
 good, and one it sets afterwards makes the following servers non-global.
 
-There is a trap in OpenTelemetry itself (v1.35): when the first provider is set,
+There is a trap in OpenTelemetry itself (seen in v1.35): when the first provider is set,
 it reports the invalid instruments it had buffered to the error handler while it
 holds its own delegate lock. An error handler that calls `otel.Meter` (to count
 the errors, say) then waits for that lock, and the setter never returns. Do not

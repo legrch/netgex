@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- The minimum versions of the dependencies have no known vulnerability in the code that netgex calls.
+  Before, 18 were known there. gRPC rises to 1.83.2, its gateway to 2.30.0, OpenTelemetry to 1.47.0,
+  pgx to 5.9.2, `golang.org/x/net` to 0.64.0 and `klauspost/compress` to 1.20.2. A program that already
+  selects these versions or later is not affected.
+
+### Changed
+- 25 indirect dependencies that only the tests of netgex needed are gone from `go.mod`.
+- The documentation of `transports/mcp` says how to sign a user in through an authorization server, to
+  check that a token is meant for the tools, and that a tool replaces another of the same name.
+
 ## [1.7.1] - 2026-12-23
 
 ### Fixed

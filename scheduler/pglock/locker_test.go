@@ -194,7 +194,7 @@ func serveSilently(session net.Conn) error {
 		return err
 	}
 	backend.Send(&pgproto3.AuthenticationOk{})
-	backend.Send(&pgproto3.BackendKeyData{ProcessID: 1, SecretKey: 1})
+	backend.Send(&pgproto3.BackendKeyData{ProcessID: 1, SecretKey: []byte{0, 0, 0, 1}})
 	backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
 	if err := backend.Flush(); err != nil {
 		return err

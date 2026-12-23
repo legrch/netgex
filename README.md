@@ -955,6 +955,7 @@ Its parts, while you work:
 - `task test:coverage` - Run all the tests, with PostgreSQL, and write `coverage.html`
 - `task test:newer` - Run the tests with newer versions of gRPC and its gateway
 - `task test:fuzz` - Fuzz the parsers of requests, for longer with `TIME=5m`
+- `task vulnerabilities` - Look for known vulnerabilities; not a part of `task ci`, on GitHub it only informs
 
 ### Tests
 
