@@ -488,6 +488,9 @@ err := mcp.Add(server, methods, map[string]mcp.Tool{
 - Over HTTP, put `auth.RequireBearerToken` of the SDK in front of its handler: it
   verifies the token on every request and fills `TokenInfo`. Over stdio there is
   no token, and the caller is the account the process was started for.
+- `Output` takes plain fields and a single `google.protobuf.Timestamp`, sent as an
+  RFC 3339 string in UTC and left out when it is not set. Copy what you need from any
+  other message into fields of the response.
 - Take the caller from the process or from a verified token, never from an
   argument: the assistant writes the arguments. Check access in an interceptor or
   in the method, as for any other transport.

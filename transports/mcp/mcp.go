@@ -33,7 +33,10 @@ type Tool struct {
 	Description string
 	// Output lists the response fields the assistant sees, by their names in the
 	// contract. No other field leaves the process, one added later included. A
-	// field may not be a message, because its fields would escape the list.
+	// field may not be a message, because its fields would escape the list, except
+	// a single google.protobuf.Timestamp: it is sent as an RFC 3339 string in UTC,
+	// and left out when it is not set. A time outside the range of the type fails
+	// the call.
 	Output []string
 	// Session returns the context a call runs in, with the trusted caller in it. Take
 	// the caller from the process or from what the SDK verified, such as
@@ -112,7 +115,7 @@ func newOffer(name string, method rpc.Method, tool Tool, onPanic recovery.Report
 	o := &offer{method: method, description: tool.Description, session: tool.Session, onPanic: onPanic}
 	for _, name := range tool.Output {
 		field := method.Descriptor().Output().Fields().ByName(protoreflect.Name(name))
-		if field == nil || field.Message() != nil {
+		if field == nil || field.Message() != nil && !singleTime(field) {
 			return nil, fmt.Errorf("no plain response field %s", name)
 		}
 		o.output = append(o.output, field)
@@ -122,11 +125,17 @@ func newOffer(name string, method rpc.Method, tool Tool, onPanic recovery.Report
 	return o, err
 }
 
+// singleTime reports a field that is one Timestamp, which protobuf JSON writes as a
+// string.
+func singleTime(field protoreflect.FieldDescriptor) bool {
+	return !field.IsList() && field.Message() != nil && field.Message().FullName() == timestampName
+}
+
 // specialJSON reports a type such as Timestamp or StringValue, which protobuf JSON
 // does not write as an object of its fields.
 func specialJSON(message protoreflect.MessageDescriptor) bool {
 	switch message.FullName() {
-	case "google.protobuf.Any", "google.protobuf.Timestamp", "google.protobuf.Duration", "google.protobuf.FieldMask",
+	case "google.protobuf.Any", timestampName, "google.protobuf.Duration", "google.protobuf.FieldMask",
 		"google.protobuf.Struct", "google.protobuf.Value", "google.protobuf.ListValue",
 		"google.protobuf.BoolValue", "google.protobuf.StringValue", "google.protobuf.BytesValue",
 		"google.protobuf.Int32Value", "google.protobuf.UInt32Value", "google.protobuf.Int64Value", "google.protobuf.UInt64Value",
@@ -178,7 +187,7 @@ func public(err error) string {
 
 // narrow marshals the listed fields and nothing else. The other fields do not
 // even reach the marshaler, so none of them can fail a call that succeeded. A
-// field that is not set is included with its zero, unless it is optional.
+// field that is not set is included with its zero, unless it is optional or a time.
 func (o *offer) narrow(resp proto.Message) (json.RawMessage, error) {
 	from := resp.ProtoReflect()
 	if from.Descriptor() != o.method.Descriptor().Output() {
@@ -207,7 +216,10 @@ func (o *offer) narrow(resp proto.Message) (json.RawMessage, error) {
 	return json.Marshal(kept)
 }
 
-const stringType = "string"
+const (
+	stringType    = "string"
+	timestampName = "google.protobuf.Timestamp"
+)
 
 // schema is the part of JSON Schema that describes one argument.
 type schema struct {
