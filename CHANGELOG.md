@@ -11,9 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The minimum versions of the dependencies have no known vulnerability in the code that netgex calls.
   Before, 18 were known there. gRPC rises to 1.83.2, its gateway to 2.30.0, OpenTelemetry to 1.47.0,
   pgx to 5.9.2, `golang.org/x/net` to 0.64.0 and `klauspost/compress` to 1.20.2. A program that already
-  selects these versions or later is not affected. OpenTelemetry now keeps at most 2000 sets of
-  attributes for one instrument and adds up the rest under `otel.metric.overflow`, which concerns an
-  application that records its own metrics with more.
+  selects these versions or later is not affected. The new versions bring three changes of their own:
+  - OpenTelemetry keeps at most 2000 sets of attributes for one instrument and adds up the rest under
+    `otel.metric.overflow`. It concerns an application that records its own metrics with more.
+  - The OTLP exporters drop an export larger than 64 MiB and report it to the OpenTelemetry error handler.
+  - The health service of gRPC has the method `List`, which returns the names and statuses that the
+    application has set. Whoever may call `Check` may call it.
 
 ### Changed
 - 25 indirect dependencies that only the tests of netgex needed are gone from `go.mod`.
