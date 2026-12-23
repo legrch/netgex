@@ -157,6 +157,19 @@ func TestGoexitIsNotAPanic(t *testing.T) {
 	}
 }
 
+// observed checks the one call that was reported, which has every one of the errors.
+func observed(t *testing.T, r *record, took time.Duration, errs ...error) {
+	t.Helper()
+	if len(r.calls) != 1 || r.calls[0].Duration != took {
+		t.Fatalf("observed %+v", r.calls)
+	}
+	for _, err := range errs {
+		if err != nil && !errors.Is(r.calls[0].Err, err) {
+			t.Errorf("observed %v, want %v in it", r.calls[0].Err, err)
+		}
+	}
+}
+
 func TestDeadline(t *testing.T) {
 	own, over := errors.New("own"), context.DeadlineExceeded
 	limits := func(limit time.Duration) map[string]time.Duration { return map[string]time.Duration{apply: limit} }
@@ -199,9 +212,10 @@ func TestDeadline(t *testing.T) {
 				if took := time.Since(start); !errors.Is(err, tc.want) || took != tc.took {
 					t.Errorf("err = %v after %s, want %v after %s", err, took, tc.want, tc.took)
 				}
-				if len(r.calls) != 1 || r.calls[0].Duration != tc.took {
-					t.Errorf("observed %+v", r.calls)
+				if errors.Is(tc.want, over) && errors.Is(err, own) {
+					t.Error("the late error of the method reached the caller")
 				}
+				observed(t, r, tc.took, tc.want, tc.answers)
 			})
 		})
 	}

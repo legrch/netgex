@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -105,6 +106,47 @@ func TestServer_RequestLogErrors(t *testing.T) {
 				assert.Contains(t, line, "level="+tt.level)
 				assert.Equal(t, tt.want, strings.Contains(line, " error="), line)
 				assert.Equal(t, tt.want, strings.Contains(line, private), line)
+			}
+		})
+	}
+}
+
+// A budget that ends a call decides the answer, and the logs keep the error the
+// handler returned after it: it says what the call was waiting for.
+func TestServer_RequestLogErrorsKeepsALateError(t *testing.T) {
+	const private = "private_marker"
+	for name, tt := range map[string]struct {
+		err  error
+		code codes.Code
+		opts func(hook func(error)) []Option
+	}{
+		"mapped": {errors.New(private), codes.Unavailable, func(hook func(error)) []Option {
+			return []Option{WithErrorMapper(ErrorMapperConfig{Log: func(_ context.Context, _ string, err error, _ []string) { hook(err) }})}
+		}},
+		"status":    {status.Error(codes.NotFound, private), codes.DeadlineExceeded, func(func(error)) []Option { return nil }},
+		"no mapper": {errors.New(private), codes.DeadlineExceeded, func(func(error)) []Option { return nil }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs, hooked := &logBuffer{}, make(chan error, 1)
+			r := start(t, append(tt.opts(func(err error) { hooked <- err }), WithLogger(logs.logger()),
+				WithRequestLogging(true), WithRequestLogErrors(true), WithDeadlines(DeadlinePolicy{Unary: 20 * time.Millisecond}),
+				WithServices(deadlineService{handle: func(ctx context.Context) error {
+					<-ctx.Done()
+					return tt.err
+				}}))...)
+			err := invokeDeadlineUnary(t, dial(t, r.grpcAddress), deadlineTestCallContext(t))
+			assert.Equal(t, tt.code, status.Code(err))
+			assert.NotContains(t, err.Error(), private)
+			require.NoError(t, r.stop(t))
+
+			lines := rpcLines(logs)
+			require.Len(t, lines, 1)
+			assert.Contains(t, lines[0], "server budget exceeded: ")
+			assert.Contains(t, lines[0], private)
+			if name == "mapped" {
+				err := receive(t, hooked)
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.ErrorIs(t, err, tt.err)
 			}
 		})
 	}
