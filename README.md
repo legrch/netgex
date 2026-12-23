@@ -461,8 +461,8 @@ func (b Billing) RegisterGRPC(s *grpc.Server) {
   the wrapper only the methods of that interface, and whatever else your
   application asks a registrar for, such as access rules, is silently gone.
 - Before the server starts, compare such rules with the methods in
-  `grpc.Server.GetServiceInfo()` and refuse to start when one has no rule. The
-  example of `grpc.Register` shows both.
+  `grpc.Server.GetServiceInfo()` and do not start when one has no rule. The example
+  of `grpc.Register` shows both.
 - Create the implementation once, and pass that instance to the `connect.Server` and
   to `Implementation`.
 
@@ -494,10 +494,11 @@ err := mcp.Add(server, methods, map[string]mcp.Tool{
 - A tool is marked read-only when its method declares `idempotency_level =
   NO_SIDE_EFFECTS`. That is a hint. If a tool must not write, give it a method
   that does not write.
-- `Session`, the token check and the interceptors run on refused calls too. Looking
-  up a session often updates the time it was last seen. Test a read-only tool by
-  counting attempts to write in the whole call, accepted and refused, not only in
-  the method.
+- `Session` runs on every call that reaches the tool, also when the arguments or an
+  interceptor then refuse it. The token check of an HTTP handler runs before that,
+  on every request. Looking up a session often updates the time it was last seen,
+  so test a read-only tool by counting attempts to write in the whole request,
+  accepted and refused, not only in the method.
 
 ### Trailers over HTTP
 

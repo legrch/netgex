@@ -40,9 +40,10 @@ type Tool struct {
 	// req.Extra.TokenInfo, and never from the arguments: the assistant writes them.
 	// When there is no caller, return ctx as it is, so that access is refused.
 	//
-	// It runs on every call, before the arguments and the access are checked, so a
-	// refused call has its effects too. For a tool that must not write, look the
-	// caller up without a write, such as an update of the time last seen.
+	// It runs on every call that reaches the tool, before the method's arguments and
+	// access are checked, so a call refused there has its effects too. For a tool
+	// that must not write, look the caller up without a write, such as an update of
+	// the time last seen.
 	Session func(ctx context.Context, req *mcp.CallToolRequest) context.Context
 }
 
