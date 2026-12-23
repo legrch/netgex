@@ -72,6 +72,7 @@ type Server struct {
 	grpcStreamServerInterceptors []grpc.StreamServerInterceptor
 	errorMapper                  *errmap.Mapper
 	requestLogErrors             bool
+	requestLogNoRefusals         bool
 	deadlinePolicy               DeadlinePolicy
 	gwServerMuxOptions           []runtime.ServeMuxOption
 	gwCORSEnabled                bool

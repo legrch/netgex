@@ -3,12 +3,14 @@ package server_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"log/slog"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -144,6 +146,9 @@ func TestServer_RequestLoggingIsOptIn(t *testing.T) {
 func TestServer_RequestLogErrors(t *testing.T) {
 	const private = "private_marker"
 	mapped := []server.Option{server.WithRequestLogErrors(true), server.WithErrorMapper(server.ErrorMapperConfig{})}
+	quiet := append(slices.Clip(mapped), server.WithRequestLogRefusals(false))
+	quietUnmapped := []server.Option{server.WithRequestLogErrors(true), server.WithRequestLogRefusals(false)}
+	classified := errx.New(errx.NotFound, "missing", errx.Text("missing"))
 	for _, tt := range []struct {
 		name  string
 		opts  []server.Option
@@ -154,6 +159,15 @@ func TestServer_RequestLogErrors(t *testing.T) {
 		{"mapped", mapped, errors.New(private), "ERROR", true},
 		{"classified", mapped, errx.New(errx.NotFound, "missing", errx.Text(private)), "INFO", true},
 		{"no mapper", []server.Option{server.WithRequestLogErrors(true)}, status.Error(codes.NotFound, private), "INFO", true},
+		{"refusal", mapped, status.Error(codes.NotFound, private), "INFO", true},
+		{"refusal left out", quiet, status.Error(codes.NotFound, private), "INFO", false},
+		{"refusal left out without a mapper", quietUnmapped, status.Error(codes.NotFound, private), "INFO", false},
+		{"outage", quiet, status.Error(codes.Unavailable, private), "ERROR", true},
+		{"wrapped status", quiet, fmt.Errorf("op: %w", status.Error(codes.NotFound, private)), "ERROR", true},
+		{"wrapped status without a mapper", quietUnmapped, fmt.Errorf(private+": %w", status.Error(codes.NotFound, "missing")), "INFO", true},
+		{"no status", quiet, noStatusError{text: private, wrapped: classified}, "INFO", true},
+		{"no status without a mapper", quietUnmapped, noStatusError{text: private, wrapped: context.Canceled}, "INFO", true},
+		{"classified, refusals left out", quiet, errx.New(errx.NotFound, "missing", errx.Text(private)), "INFO", true},
 		{"off", []server.Option{server.WithErrorMapper(server.ErrorMapperConfig{})}, errors.New(private), "ERROR", false},
 		{"success", mapped, nil, "INFO", false},
 	} {
@@ -218,6 +232,45 @@ func TestServer_RequestLogErrorsKeepsALateError(t *testing.T) {
 			if name == "mapped" {
 				assert.Equal(t, context.DeadlineExceeded, testkit.Receive(t, hooked), "applications compare it with ==")
 			}
+		})
+	}
+}
+
+// Of the errors returned after the budget, only one that has a status is a refusal.
+// Whether it has one is asked once.
+func TestServer_RequestLogRefusalsAfterTheBudget(t *testing.T) {
+	const private = "private_marker"
+	reads := new(atomic.Int32)
+	for _, tt := range []struct {
+		name string
+		keep bool
+		err  error
+		want bool
+	}{
+		{"refusal", false, status.Error(codes.NotFound, private), false},
+		{"kept refusal", true, status.Error(codes.NotFound, private), false},
+		{"no status", false, noStatusError{text: private, reads: reads}, true},
+		{"no status, statuses kept", true, noStatusError{text: private, reads: reads}, true},
+		{"plain", true, errors.New(private), true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			reads.Store(0)
+			logs := &logBuffer{}
+			r := start(t, server.WithLogger(logs.logger()), server.WithRequestLogging(true),
+				server.WithRequestLogErrors(true), server.WithRequestLogRefusals(false),
+				server.WithDeadlines(server.DeadlinePolicy{Unary: 20 * time.Millisecond, KeepStatus: tt.keep}),
+				server.WithServices(deadlineService{handle: func(ctx context.Context) error {
+					<-ctx.Done()
+					return tt.err
+				}}))
+			require.Error(t, invokeDeadlineUnary(t, dial(t, r.grpcAddress), deadlineTestCallContext(t)))
+			require.NoError(t, r.stop(t))
+
+			lines := rpcLines(logs)
+			require.Len(t, lines, 1)
+			assert.Contains(t, lines[0], "level=INFO")
+			assert.Equal(t, tt.want, strings.Contains(lines[0], private), lines[0])
+			assert.LessOrEqual(t, reads.Load(), int32(1), "the status was read again")
 		})
 	}
 }

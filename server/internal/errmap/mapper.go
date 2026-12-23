@@ -80,14 +80,14 @@ func (m *Mapper) mapError(ctx context.Context, method string, err error) error {
 	var dropped []string
 	if _, neutral := m.neutral[method]; neutral {
 		if direct := outermostStatus(err); direct != nil {
-			return &statusWrapper{status: direct, original: err}
+			return &statusWrapper{status: direct, original: err, itself: true}
 		}
 		mapped = neutralStatus()
 	} else {
 		var direct bool
 		mapped, dropped, direct = Status(ctx, err, m.inspectJoined)
 		if direct {
-			return &statusWrapper{status: mapped, original: err}
+			return &statusWrapper{status: mapped, original: err, itself: true}
 		}
 	}
 

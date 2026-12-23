@@ -101,6 +101,185 @@ func TestRunContextCancellationClosesAdmission(t *testing.T) {
 	assert.Zero(t, audit.starts.Load())
 }
 
+// With WithRunContext a job sees the values of the context of Run and ends with it. Without the option
+// it sees neither, and only Shutdown ends it.
+func TestWithRunContext(t *testing.T) {
+	type key struct{}
+	for name, tt := range map[string]struct {
+		opts     []Option
+		value    any
+		endsWith string
+	}{
+		"the end of Run":     {[]Option{WithRunContext()}, "value", "run"},
+		"a shutdown":         {[]Option{WithRunContext()}, "value", "shutdown"},
+		"a timeout":          {[]Option{WithRunContext()}, "value", "timeout"},
+		"without the option": {nil, nil, "shutdown"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := testScheduler(t, slog.New(slog.DiscardHandler), tt.opts...)
+			job := Job{Name: "context", Schedule: Every(time.Hour), RunOnStart: true}
+			if tt.endsWith == "timeout" {
+				job.Timeout = 20 * time.Millisecond
+			}
+			started, ended := make(chan any, 1), make(chan error, 1)
+			job.Fn = func(ctx context.Context) (any, error) {
+				started <- ctx.Value(key{})
+				<-ctx.Done()
+				ended <- ctx.Err()
+				return nil, ctx.Err()
+			}
+			require.NoError(t, s.AddJob(job))
+			ctx, cancel := context.WithCancel(context.WithValue(context.Background(), key{}, "value"))
+			defer cancel()
+			running := make(chan error, 1)
+			go func() { running <- s.Run(ctx) }()
+			assert.Equal(t, tt.value, testkit.Receive(t, started))
+
+			want := context.Canceled
+			switch tt.endsWith {
+			case "run":
+				cancel()
+			case "shutdown":
+				go func() { _ = s.Shutdown(context.Background()) }()
+			case "timeout":
+				want = context.DeadlineExceeded
+			}
+			assert.Equal(t, want, testkit.Receive(t, ended))
+			require.NoError(t, s.Shutdown(context.Background()))
+			require.NoError(t, testkit.Receive(t, running))
+		})
+	}
+}
+
+// Without WithRunContext a running job goes on after the end of Run, until Shutdown.
+func TestJobOutlivesRunByDefault(t *testing.T) {
+	s := testScheduler(t, slog.New(slog.DiscardHandler))
+	started, ended := make(chan context.Context, 1), make(chan error, 1)
+	require.NoError(t, s.AddJob(Job{
+		Name: "outlives", Schedule: Every(time.Hour), RunOnStart: true,
+		Fn: func(ctx context.Context) (any, error) {
+			started <- ctx
+			<-ctx.Done()
+			ended <- ctx.Err()
+			return nil, nil
+		},
+	}))
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	running := make(chan error, 1)
+	go func() { running <- s.Run(runCtx) }()
+	jobCtx := testkit.Receive(t, started)
+	cancel()
+	require.NoError(t, testkit.Receive(t, running))
+	require.NoError(t, jobCtx.Err(), "the job ended with Run")
+
+	require.NoError(t, s.Shutdown(context.Background()))
+	assert.Equal(t, context.Canceled, testkit.Receive(t, ended))
+}
+
+// With WithRunContext a job has the deadline of the context of Run, or that of its own timeout when it is earlier.
+func TestWithRunContextInheritsTheDeadline(t *testing.T) {
+	const runFor = time.Hour
+	for name, tt := range map[string]struct {
+		opts    []Option
+		timeout time.Duration
+		want    time.Duration // from the start; zero for no deadline
+	}{
+		"no timeout":         {[]Option{WithRunContext()}, 0, runFor},
+		"a later timeout":    {[]Option{WithRunContext()}, 2 * runFor, runFor},
+		"an earlier timeout": {[]Option{WithRunContext()}, runFor / 2, runFor / 2},
+		"without the option": {nil, 0, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := testScheduler(t, slog.New(slog.DiscardHandler), tt.opts...)
+			deadlines := make(chan time.Time, 1)
+			require.NoError(t, s.AddJob(Job{
+				Name: "deadline", Schedule: Every(2 * runFor), RunOnStart: true, Timeout: tt.timeout,
+				Fn: func(ctx context.Context) (any, error) {
+					deadline, _ := ctx.Deadline()
+					deadlines <- deadline
+					return nil, nil
+				},
+			}))
+			startedAt := time.Now()
+			ctx, cancel := context.WithDeadline(context.Background(), startedAt.Add(runFor))
+			defer cancel()
+			require.NoError(t, s.start(ctx))
+			got := testkit.Receive(t, deadlines)
+			if tt.want == 0 {
+				assert.Zero(t, got)
+				return
+			}
+			assert.WithinDuration(t, startedAt.Add(tt.want), got, testWait)
+		})
+	}
+}
+
+type runKey struct{}
+
+// A run that has begun is recorded after the end of Run: only the job gets the context of Run, with its values and its
+// end, and neither the audit nor the lock does.
+func TestWithRunContextStillRecordsTheRun(t *testing.T) {
+	audit := &contextAudit{finished: make(chan error, 1)}
+	locker := &contextLocker{unlocked: make(chan struct{})}
+	s := testScheduler(t, slog.New(slog.DiscardHandler), WithRunContext(), WithAuditLogger(audit), WithLocker(locker))
+	started := make(chan struct{})
+	require.NoError(t, s.AddJob(Job{
+		Name: "recorded", Schedule: Every(time.Hour), RunOnStart: true, LockID: 1,
+		Fn: func(ctx context.Context) (any, error) {
+			assert.Equal(t, "value", ctx.Value(runKey{}))
+			close(started)
+			<-ctx.Done()
+			return nil, nil
+		},
+	}))
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), runKey{}, "value"))
+	defer cancel()
+	require.NoError(t, s.start(ctx))
+	testkit.Receive(t, started)
+	cancel()
+	require.NoError(t, testkit.Receive(t, audit.finished), "the audit got a context that had ended")
+	testkit.Receive(t, locker.unlocked)
+	assert.Equal(t, []any{nil, nil}, audit.values, "the audit got the context of Run")
+	assert.Equal(t, []any{nil, nil}, locker.values, "the lock got the context of Run")
+}
+
+// contextAudit keeps the value of the context of Run in each of its calls.
+type contextAudit struct {
+	values   []any
+	finished chan error
+}
+
+func (a *contextAudit) LogStart(ctx context.Context, _ string, _ time.Time) (int64, error) {
+	a.values = append(a.values, ctx.Value(runKey{}))
+	return 1, nil
+}
+
+func (a *contextAudit) LogFinish(ctx context.Context, _ int64, _ RunStatus, _ int64, _ string, _ any) error {
+	a.values = append(a.values, ctx.Value(runKey{}))
+	a.finished <- ctx.Err()
+	return nil
+}
+
+// contextLocker is a locker, and its lock, that keeps the same.
+type contextLocker struct {
+	values   []any
+	unlocked chan struct{}
+}
+
+func (*contextLocker) RegisterLock(string, int64) error { return nil }
+
+func (l *contextLocker) Lock(ctx context.Context, _ string) (gocron.Lock, error) {
+	l.values = append(l.values, ctx.Value(runKey{}))
+	return l, nil
+}
+
+func (l *contextLocker) Unlock(ctx context.Context) error {
+	l.values = append(l.values, ctx.Value(runKey{}))
+	close(l.unlocked)
+	return nil
+}
+
 func TestRunCancellationDuringAuditStartFinishesWithoutRunningCallback(t *testing.T) {
 	const interval = time.Second
 	clock := clockwork.NewFakeClockAt(time.Now())

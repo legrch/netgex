@@ -145,8 +145,9 @@ func (s *Server) buildProcesses() *assembly {
 	// Request logging comes right after the outer recovery, so it records the code
 	// the caller receives
 	if s.cfg.RequestLogging {
-		outerUnary = append(outerUnary, interceptor.UnaryLogging(s.logger, s.requestLogErrors))
-		outerStream = append(outerStream, interceptor.StreamLogging(s.logger, s.requestLogErrors))
+		logErrors := interceptor.LogErrors{Enabled: s.requestLogErrors, NoRefusals: s.requestLogNoRefusals}
+		outerUnary = append(outerUnary, interceptor.UnaryLogging(s.logger, logErrors))
+		outerStream = append(outerStream, interceptor.StreamLogging(s.logger, logErrors))
 	}
 	outerUnary, outerStream = s.appendMapperAndDeadlines(outerUnary, outerStream)
 
