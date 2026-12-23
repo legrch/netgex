@@ -286,7 +286,11 @@ func TestAccessIsDecidedBeforeTheMethod(t *testing.T) {
 		"account in the arguments": {asOne, map[string]any{"account": "two"}, "invalid arguments", 0},
 	} {
 		t.Run(name, func(t *testing.T) {
-			accounts := &fake.Account{}
+			accounts, sessions := &fake.Account{}, 0
+			session := func(ctx context.Context, req *sdk.CallToolRequest) context.Context {
+				sessions++
+				return tc.session(ctx, req)
+			}
 			srv := connect.NewServer(access)
 			testapiconnect.RegisterAccountHandler(srv, accounts)
 			methods, err := rpc.Bind(srv, byName, testapiconnect.AccountShowProcedure)
@@ -294,12 +298,15 @@ func TestAccessIsDecidedBeforeTheMethod(t *testing.T) {
 				t.Fatal(err)
 			}
 			server := sdk.NewServer(impl, nil)
-			tools := map[string]mcp.Tool{"show": {Description: "Shows the plan", Output: []string{"plan"}, Session: tc.session}}
+			tools := map[string]mcp.Tool{"show": {Description: "Shows the plan", Output: []string{"plan"}, Session: session}}
 			if err := mcp.Add(server, methods, tools, noPanic(t)); err != nil {
 				t.Fatal(err)
 			}
 			if text, _ := call(t, connected(t, server), "show", tc.args); text != tc.want || accounts.Calls.Load() != tc.ran {
 				t.Errorf("call = %q, ran %d times", text, accounts.Calls.Load())
+			}
+			if sessions != 1 { // refused calls too, as the documentation of Session says
+				t.Errorf("the session ran %d times", sessions)
 			}
 		})
 	}

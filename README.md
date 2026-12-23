@@ -456,6 +456,15 @@ func (b Billing) RegisterGRPC(s *grpc.Server) {
   `connect.CallInfoForServerContext(ctx)` instead; gRPC sends them on success, and
   a transport without headers drops them.
 - A service with a streaming method is refused. Register it with gRPC directly.
+- Change `RegisterGRPC` on the type you register today, or embed that concrete type
+  and replace the method. Do not wrap it as `struct{ service.Registrar }`: Go gives
+  the wrapper only the methods of that interface, and whatever else your
+  application asks a registrar for, such as access rules, is silently gone.
+- Before the server starts, compare such rules with the methods in
+  `grpc.Server.GetServiceInfo()` and do not start when one has no rule. The example
+  of `grpc.Register` shows both.
+- Create the implementation once, and pass that instance to the `connect.Server` and
+  to `Implementation`.
 
 `transports/mcp` offers methods to assistants through the
 [official MCP SDK](https://github.com/modelcontextprotocol/go-sdk). You create
@@ -484,7 +493,12 @@ err := mcp.Add(server, methods, map[string]mcp.Tool{
   in the method, as for any other transport.
 - A tool is marked read-only when its method declares `idempotency_level =
   NO_SIDE_EFFECTS`. That is a hint. If a tool must not write, give it a method
-  that does not write, and test that.
+  that does not write.
+- `Session` runs on every call that reaches the tool, also when the arguments or an
+  interceptor then refuse it. The token check of an HTTP handler runs before that,
+  on every request. Looking up a session often updates the time it was last seen,
+  so test a read-only tool by counting attempts to write in the whole request,
+  accepted and refused, not only in the method.
 
 ### Trailers over HTTP
 
