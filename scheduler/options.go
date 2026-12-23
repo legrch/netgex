@@ -37,6 +37,15 @@ func WithLockTimeout(d time.Duration) Option {
 	return func(s *Scheduler) { s.lockTimeout = d }
 }
 
+// WithRunContext gives jobs a context that comes from the one of Run: it has its values
+// and its deadline, and ends as soon as it ends. Without this option a job has a context
+// without values, which ends only when Shutdown begins. In both cases Shutdown and
+// Job.Timeout end it as well. The Locker and the AuditLogger do not get this context, so
+// that a run which has begun is still recorded.
+func WithRunContext() Option {
+	return func(s *Scheduler) { s.jobsInRunContext = true }
+}
+
 // WithClock sets the clock used to schedule jobs. Job and shutdown deadlines use real time.
 func WithClock(clock clockwork.Clock) Option {
 	return func(s *Scheduler) { s.clock = clock }
