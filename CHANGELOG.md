@@ -31,6 +31,11 @@ the minimum versions of the `golang.org/x` modules; a program links it only with
 - An HTTP client that sends `TE: trailers` can read an error with details. The gateway sent the
   binary `grpc-status-details-bin` trailer as text, which made the response malformed. It is no
   longer sent over HTTP; the body carries the details, and gRPC clients still get the trailer.
+- `Scheduler.Shutdown` returns when its context ends also while a preparation or a start is in
+  progress, for example a slow `Locker.RegisterLock`. The time given to the jobs begins after it.
+- A log handler that panics no longer ends a run of the scheduler, or the process.
+- `scheduler/pglock` keeps its documented bounds when a query fails: closing the connection counts
+  against the same five seconds of an unlock, and against the context of a lock.
 
 ### Changed
 - The module needs Go 1.27.
