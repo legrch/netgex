@@ -950,7 +950,7 @@ Common tasks:
 ### Tests
 
 - Unit tests are next to the code. Those of `server` also start real listeners.
-- `internal/e2e` runs a whole application as separate processes and uses it from outside: one method
+- `internal/e2e` runs a whole application as separate processes and uses it from outside: methods
   over gRPC, HTTP, MCP, the command line and a schedule, failures, health and metrics, SIGTERM, and a
   replica that takes over a job.
 - Fuzz tests feed the parsers of requests with arbitrary input.

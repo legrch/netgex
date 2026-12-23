@@ -33,6 +33,7 @@ type otlpEndpoint struct {
 
 func newOTLPEndpoint(t *testing.T) (e *otlpEndpoint, address string) {
 	t.Helper()
+	withoutEnvironment(t, "OTEL_")
 	e = &otlpEndpoint{exports: map[string][]export{}}
 	server := httptest.NewServer(e)
 	t.Cleanup(server.Close)

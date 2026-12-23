@@ -114,7 +114,7 @@ type MetricsConfig struct {
 // level, the format and the output are those of the logger itself: set them on the
 // one given to server.WithLogger, or use Config.LogLevel for the default logger.
 type LoggingConfig struct {
-	// Enabled adds the service attributes to the logger
+	// Enabled adds the service attributes to the lines telemetry writes
 	Enabled bool `envconfig:"LOGGING_ENABLED" default:"true"`
 	// Backend "global" also makes the logger the default one of slog; any other
 	// value changes nothing

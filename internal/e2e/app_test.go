@@ -10,12 +10,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"github.com/go-co-op/gocron/v2"
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/modelcontextprotocol/go-sdk/auth"
@@ -49,12 +51,14 @@ const (
 	envMCP      = "E2E_MCP_ADDRESS"
 	envJob      = "E2E_JOB" // what the scheduled method is called with
 	envDatabase = "E2E_DATABASE_URL"
+	envLock     = "E2E_LOCK" // the ID of the lock of the job
+	envBudget   = "E2E_BUDGET"
+	envRelease  = "E2E_RELEASE" // a file: a slow call ends once it exists
 
 	token    = "e2e-token"
-	budget   = 700 * time.Millisecond
 	private  = "private-dependency-text"
 	jobEvery = 100 * time.Millisecond
-	jobLock  = 7_001_507
+	held     = "the lock is held elsewhere"
 )
 
 var errInvalid = errx.Define(errx.Invalid, "e2e.netgex", "NAME_INVALID", "the name is not valid", errx.Text(private))
@@ -73,7 +77,12 @@ func behave(ctx context.Context, argument string) error {
 		return ctx.Err()
 	case "slow":
 		slog.Info("slow call started")
-		time.Sleep(budget / 2) // a call that ignores its context
+		for { // a call that ignores its context
+			if _, err := os.Stat(os.Getenv(envRelease)); err == nil {
+				return nil
+			}
+			time.Sleep(time.Millisecond)
+		}
 	}
 	return nil
 }
@@ -178,6 +187,10 @@ func serve(ctx context.Context, srv *connect.Server, account *fake.Account, logP
 	if err != nil {
 		return err
 	}
+	budget, err := time.ParseDuration(os.Getenv(envBudget))
+	if err != nil {
+		return err
+	}
 	return server.NewServer(
 		server.WithConfig(cfg), // first: it replaces everything set before
 		server.WithLogger(slog.Default()),
@@ -242,16 +255,31 @@ func scheduled(ctx context.Context, srv *connect.Server, change string) (*schedu
 			return nil, nil, err
 		}
 		done = pool.Close
-		options = append(options, scheduler.WithLocker(pglock.New(pool)))
+		options = append(options, scheduler.WithLocker(reporting{pglock.New(pool)}))
 	}
 	jobs, err := scheduler.New(slog.Default(), options...)
 	if err != nil {
 		return nil, done, err
 	}
+	lock, err := strconv.ParseInt(os.Getenv(envLock), 10, 64)
+	if err != nil {
+		return nil, done, err
+	}
 	err = jobs.AddJob(scheduler.Job{
-		Name: "apply", Schedule: scheduler.Every(jobEvery), RunOnStart: true, LockID: jobLock, Fn: apply,
+		Name: "apply", Schedule: scheduler.Every(jobEvery), RunOnStart: true, LockID: lock, Fn: apply,
 	})
 	return jobs, done, err
+}
+
+// reporting logs that the lock was asked for and refused, so that a test can see it.
+type reporting struct{ scheduler.Locker }
+
+func (r reporting) Lock(ctx context.Context, name string) (gocron.Lock, error) {
+	lock, err := r.Locker.Lock(ctx, name)
+	if errors.Is(err, scheduler.ErrLocked) {
+		slog.Info(held)
+	}
+	return lock, err
 }
 
 // accounts serves the account on gRPC and HTTP through the interceptors of srv.

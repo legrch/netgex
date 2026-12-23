@@ -315,11 +315,15 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	stop("OTEL provider", s.otelProvider)
 
 	// Shutdown profiler
-	if s.profiler != nil {
-		if err := s.profiler.Stop(); err != nil {
+	// It panics when it is stopped twice, so one Shutdown takes it
+	s.mu.Lock()
+	profiler := s.profiler
+	s.profiler = nil
+	s.mu.Unlock()
+	if profiler != nil {
+		if err := profiler.Stop(); err != nil {
 			errs = append(errs, fmt.Errorf("profiler shutdown: %w", err))
 		}
-		s.profiler = nil // a second Stop panics
 	}
 
 	// One error is returned as it is; several are joined, so that errors.Is and

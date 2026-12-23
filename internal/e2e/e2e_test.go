@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -44,12 +46,13 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func TestOneMethodOnEveryTransport(t *testing.T) {
+// What one caller changes, the others see: they all reach the same methods.
+func TestEveryTransport(t *testing.T) {
 	t.Parallel()
 	p := serveProcess(t, envJob+"=nightly")
 	account := testapi.NewAccountClient(p.dial(t))
 
-	_, err := account.Rename(t.Context(), &testapi.RenameRequest{Name: "by grpc"})
+	_, err := account.Rename(bounded(t), &testapi.RenameRequest{Name: "by grpc"})
 	require.NoError(t, err)
 	code, body := p.account(t, http.MethodGet, "")
 	assert.Equal(t, http.StatusOK, code)
@@ -65,7 +68,7 @@ func TestOneMethodOnEveryTransport(t *testing.T) {
 
 	_, ok = call(t, assistant, "rename", map[string]any{"name": "by mcp"})
 	assert.True(t, ok)
-	shown, err := account.Show(t.Context(), &emptypb.Empty{})
+	shown, err := account.Show(bounded(t), &emptypb.Empty{})
 	require.NoError(t, err)
 	assert.Equal(t, "by mcp", shown.GetName())
 
@@ -116,9 +119,10 @@ func TestCommandLine(t *testing.T) {
 func TestAssistantOverAPipe(t *testing.T) {
 	t.Parallel()
 	cmd := program(t, "mcp", nil)
-	session, err := client().Connect(t.Context(), &sdk.CommandTransport{Command: cmd}, nil)
+	session, err := client().Connect(bounded(t), &sdk.CommandTransport{Command: cmd}, nil)
 	require.NoError(t, err)
-	tools, err := session.ListTools(t.Context(), nil)
+	t.Cleanup(func() { _ = session.Close() })
+	tools, err := session.ListTools(bounded(t), nil)
 	require.NoError(t, err)
 	assert.Len(t, tools.Tools, 2)
 	text, ok := call(t, session, "show", nil)
@@ -147,7 +151,7 @@ func TestFailures(t *testing.T) {
 		{"panic", codes.Internal, http.StatusInternalServerError, "internal error", "internal error", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := account.Rename(t.Context(), &testapi.RenameRequest{Name: tc.name})
+			_, err := account.Rename(bounded(t), &testapi.RenameRequest{Name: tc.name})
 			got := status.Convert(err)
 			assert.Equal(t, tc.code, got.Code())
 			assert.Equal(t, tc.message, got.Message())
@@ -171,7 +175,7 @@ func TestFailures(t *testing.T) {
 			assert.NotContains(t, got.Proto().String()+body+text, private)
 		})
 	}
-	_, err := account.Show(t.Context(), &emptypb.Empty{})
+	_, err := account.Show(bounded(t), &emptypb.Empty{})
 	require.NoError(t, err, "the process did not survive")
 	require.NoError(t, p.stop(t))
 	assert.Contains(t, p.log.String(), private)
@@ -182,7 +186,7 @@ func TestFailures(t *testing.T) {
 func TestABudgetEndsACall(t *testing.T) {
 	t.Parallel()
 	p := serveProcess(t)
-	_, err := testapi.NewAccountClient(p.dial(t)).Rename(t.Context(), &testapi.RenameRequest{Name: "hang"})
+	_, err := testapi.NewAccountClient(p.dial(t)).Rename(bounded(t), &testapi.RenameRequest{Name: "hang"})
 	assert.Equal(t, codes.Unavailable, status.Code(err))
 	code, _ := p.account(t, http.MethodPost, `{"name":"hang"}`)
 	assert.Equal(t, http.StatusServiceUnavailable, code)
@@ -203,11 +207,11 @@ func TestOperations(t *testing.T) {
 	t.Parallel()
 	p := serveProcess(t)
 	conn := p.dial(t)
-	health, err := healthpb.NewHealthClient(conn).Check(t.Context(), &healthpb.HealthCheckRequest{})
+	health, err := healthpb.NewHealthClient(conn).Check(bounded(t), &healthpb.HealthCheckRequest{})
 	require.NoError(t, err)
 	assert.Equal(t, healthpb.HealthCheckResponse_SERVING, health.GetStatus())
 
-	reflection, err := reflectionpb.NewServerReflectionClient(conn).ServerReflectionInfo(t.Context())
+	reflection, err := reflectionpb.NewServerReflectionClient(conn).ServerReflectionInfo(bounded(t))
 	require.NoError(t, err)
 	require.NoError(t, reflection.Send(&reflectionpb.ServerReflectionRequest{
 		MessageRequest: &reflectionpb.ServerReflectionRequest_ListServices{},
@@ -229,26 +233,40 @@ func TestOperations(t *testing.T) {
 	require.NoError(t, p.stop(t))
 }
 
-// SIGTERM lets a call that runs finish, takes no new one and ends with code 0.
+// SIGTERM closes the port to new calls while a call that runs goes on, and the
+// program ends with code 0 once that call has its answer.
 func TestStopFinishesARunningCall(t *testing.T) {
 	t.Parallel()
-	p := serveProcess(t, envJob+"=nightly")
+	release := filepath.Join(t.TempDir(), "release")
+	p := serveProcess(t, envRelease+"="+release, envBudget+"=1m")
 	account := testapi.NewAccountClient(p.dial(t))
 	answered := make(chan error, 1)
+	ctx := bounded(t)
 	go func() {
-		_, err := account.Rename(context.WithoutCancel(t.Context()), &testapi.RenameRequest{Name: "slow"})
+		_, err := account.Rename(ctx, &testapi.RenameRequest{Name: "slow"})
 		answered <- err
 	}()
 	p.waitFor(t, "slow call started")
-	require.NoError(t, p.stop(t))
+
+	require.NoError(t, p.cmd.Process.Signal(syscall.SIGTERM))
+	require.Eventually(t, func() bool {
+		conn, err := net.DialTimeout("tcp", p.grpcAddress, time.Second)
+		if err == nil {
+			_ = conn.Close()
+		}
+		return err != nil
+	}, wait, 5*time.Millisecond, "the port stays open")
 	select {
 	case err := <-answered:
-		require.NoError(t, err)
-	case <-time.After(wait):
-		t.Fatal("the call got no answer")
+		t.Fatalf("the call ended before it was released: %v", err)
+	case <-p.done:
+		t.Fatal("the program left a running call")
+	default:
 	}
-	_, err := new(net.Dialer).DialContext(t.Context(), "tcp", p.grpcAddress)
-	assert.Error(t, err, "the port is still open")
+
+	require.NoError(t, os.WriteFile(release, nil, 0o600))
+	require.NoError(t, <-answered)
+	require.NoError(t, p.wait())
 }
 
 func TestAnOccupiedPortEndsTheProgram(t *testing.T) {
@@ -272,10 +290,11 @@ func TestAReplicaTakesOverTheJob(t *testing.T) {
 		t.Skip("set " + variable + " to run the test with PostgreSQL")
 	}
 	const started = "apply started"
-	first := serveProcess(t, envJob+"=hang", envDatabase+"="+database)
+	env := []string{envJob + "=hang", envDatabase + "=" + database, envLock + "=" + strconv.FormatInt(time.Now().UnixNano(), 10)}
+	first := serveProcess(t, env...)
 	first.waitFor(t, started)
-	second := serveProcess(t, envJob+"=hang", envDatabase+"="+database)
-	time.Sleep(10 * jobEvery) // several turns of the second replica
+	second := serveProcess(t, env...)
+	second.waitFor(t, held)
 	assert.NotContains(t, second.log.String(), started, "both replicas run the job")
 
 	require.NoError(t, first.cmd.Process.Kill())
@@ -302,8 +321,12 @@ func program(t *testing.T, mode string, env []string, args ...string) *exec.Cmd 
 	t.Helper()
 	path, err := os.Executable()
 	require.NoError(t, err)
-	cmd := exec.Command(path, args...) // the test ends it
-	cmd.Env = append([]string{envMode + "=" + mode, "SPLASH_DISABLED=true", "CLOSE_TIMEOUT=5s"}, env...)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute) // when the test does not end it
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = append([]string{
+		envMode + "=" + mode, "SPLASH_DISABLED=true", "CLOSE_TIMEOUT=10s", envBudget + "=700ms", envLock + "=1",
+	}, env...)
 	cmd.Dir = t.TempDir()
 	if mode == "serve" {
 		_, err = cmd.StdinPipe() // see endWithTheTest
@@ -312,7 +335,27 @@ func program(t *testing.T, mode string, env []string, args ...string) *exec.Cmd 
 	return cmd
 }
 
+// starting is held from the choice of the ports to the moment the program has them,
+// so that the tests of this package do not give one port to two programs.
+var starting sync.Mutex
+
 func serveProcess(t *testing.T, env ...string) *process {
+	t.Helper()
+	starting.Lock()
+	defer starting.Unlock()
+	const attempts = 3 // something else on the machine may take a port in between
+	for i := 1; ; i++ {
+		p := startProcess(t, env)
+		if p.ready(t) {
+			return p
+		}
+		if i == attempts || !strings.Contains(p.log.String(), "address already in use") {
+			t.Fatalf("the program did not start: %v\n%s", p.err, p.log)
+		}
+	}
+}
+
+func startProcess(t *testing.T, env []string) *process {
 	t.Helper()
 	p := &process{
 		log: new(buffer), done: make(chan struct{}),
@@ -337,28 +380,44 @@ func serveProcess(t *testing.T, env ...string) *process {
 			t.Logf("log of the process:\n%s", p.log)
 		}
 	})
-	require.Eventually(t, func() bool {
+	return p
+}
+
+// ready waits until the program answers, and reports false when it ended instead.
+func (p *process) ready(t *testing.T) bool {
+	t.Helper()
+	deadline := time.After(wait)
+	for {
+		if answers("http://"+p.httpAddress+"/health") && answers("http://"+p.metricsAddress+"/metrics") {
+			return true
+		}
 		select {
 		case <-p.done:
-			t.Fatalf("the program ended: %v", p.err)
-		default:
+			return false
+		case <-deadline:
+			t.Fatal("the program is not ready")
+		case <-time.After(10 * time.Millisecond):
 		}
-		for _, address := range []string{p.httpAddress, p.metricsAddress} {
-			resp, err := fresh.Get("http://" + address + "/health") //nolint:noctx // the client has a timeout
-			if err != nil {
-				return false
-			}
-			_ = resp.Body.Close()
-		}
-		return true
-	}, wait, 20*time.Millisecond, "the program did not start")
-	return p
+	}
+}
+
+func answers(url string) bool {
+	resp, err := fresh.Get(url) //nolint:noctx // the client has a timeout
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
 }
 
 // stop asks the process to end, as an orchestrator does, and returns its result.
 func (p *process) stop(t *testing.T) error {
 	t.Helper()
 	require.NoError(t, p.cmd.Process.Signal(syscall.SIGTERM))
+	return p.wait()
+}
+
+func (p *process) wait() error {
 	select {
 	case <-p.done:
 		return p.err
@@ -386,14 +445,14 @@ var fresh = &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Di
 // account calls the methods of the account over HTTP.
 func (p *process) account(t *testing.T, method, body string) (code int, answer string) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), method, "http://"+p.httpAddress+"/v1/account", strings.NewReader(body))
+	req, err := http.NewRequestWithContext(bounded(t), method, "http://"+p.httpAddress+"/v1/account", strings.NewReader(body))
 	require.NoError(t, err)
 	return do(t, req)
 }
 
 func get(t *testing.T, url string) (code int, answer string) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, http.NoBody)
+	req, err := http.NewRequestWithContext(bounded(t), http.MethodGet, url, http.NoBody)
 	require.NoError(t, err)
 	return do(t, req)
 }
@@ -422,7 +481,7 @@ func (b bearer) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func (p *process) connect(t *testing.T, token string) (*sdk.ClientSession, error) {
 	t.Helper()
-	return client().Connect(t.Context(), &sdk.StreamableClientTransport{
+	return client().Connect(bounded(t), &sdk.StreamableClientTransport{
 		Endpoint: "http://" + p.mcpAddress, HTTPClient: &http.Client{Transport: bearer(token)}, DisableStandaloneSSE: true,
 	}, nil)
 }
@@ -437,7 +496,7 @@ func (p *process) assistant(t *testing.T, token string) *sdk.ClientSession {
 
 func call(t *testing.T, session *sdk.ClientSession, tool string, args any) (text string, ok bool) {
 	t.Helper()
-	res, err := session.CallTool(t.Context(), &sdk.CallToolParams{Name: tool, Arguments: args})
+	res, err := session.CallTool(bounded(t), &sdk.CallToolParams{Name: tool, Arguments: args})
 	require.NoError(t, err)
 	require.Len(t, res.Content, 1)
 	content, isText := res.Content[0].(*sdk.TextContent)
@@ -445,9 +504,17 @@ func call(t *testing.T, session *sdk.ClientSession, tool string, args any) (text
 	return content.Text, !res.IsError
 }
 
+// bounded ends a call that would wait forever, so that the test fails on its own.
+func bounded(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), wait)
+	t.Cleanup(cancel)
+	return ctx
+}
+
 func freeAddress(t *testing.T) string {
 	t.Helper()
-	listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	listener, err := new(net.ListenConfig).Listen(bounded(t), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer func() { _ = listener.Close() }()
 	return listener.Addr().String()

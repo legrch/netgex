@@ -6,6 +6,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/grafana/pyroscope-go"
@@ -16,8 +19,21 @@ import (
 	"github.com/legrch/netgex/config"
 )
 
+// withoutEnvironment removes the variables that start with prefix for the time of the
+// test: a library that reads them would override the configuration under test.
+func withoutEnvironment(t *testing.T, prefix string) {
+	t.Helper()
+	for _, variable := range os.Environ() {
+		if name, _, _ := strings.Cut(variable, "="); strings.HasPrefix(name, prefix) {
+			t.Setenv(name, "") // restores it
+			require.NoError(t, os.Unsetenv(name))
+		}
+	}
+}
+
 func profilingService(t *testing.T, backend, endpoint string) *Service {
 	t.Helper()
+	withoutEnvironment(t, "PYROSCOPE_")
 	cfg := config.NewConfig()
 	cfg.ServiceName, cfg.ServiceVersion, cfg.Environment = "orders", "1.2.3", "staging"
 	cfg.Telemetry.Logging.Enabled = false
@@ -75,9 +91,40 @@ func TestService_ProfilingBackendsWithoutAProfiler(t *testing.T) {
 
 func TestService_ProfilerThatCannotStartFailsPreRun(t *testing.T) {
 	s := profilingService(t, "pyroscope", "http://[::1") // not a URL
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
 
 	require.ErrorContains(t, s.PreRun(context.Background()), "failed to start pyroscope profiler")
 	assert.Nil(t, s.profiler)
+}
+
+type countingProfiler struct {
+	stops    atomic.Int32
+	entered  chan struct{}
+	released chan struct{}
+}
+
+func (p *countingProfiler) Stop() error {
+	if p.stops.Add(1) == 1 {
+		close(p.entered)
+	}
+	<-p.released
+	return nil
+}
+
+func TestService_ConcurrentShutdownsStopTheProfilerOnce(t *testing.T) {
+	profiler := &countingProfiler{entered: make(chan struct{}), released: make(chan struct{})}
+	s := profilingService(t, "none", "")
+	s.profiler = profiler
+	first := make(chan error, 1)
+	go func() { first <- s.Shutdown(context.Background()) }()
+	receive(t, profiler.entered)
+
+	second := make(chan error, 1)
+	go func() { second <- s.Shutdown(context.Background()) }()
+	require.NoError(t, receive(t, second)) // while the first is still stopping it
+	close(profiler.released)
+	require.NoError(t, receive(t, first))
+	assert.EqualValues(t, 1, profiler.stops.Load())
 }
 
 // What the profiler says, its upload failures for one, reaches the service's
