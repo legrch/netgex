@@ -1,0 +1,78 @@
+syntax = "proto3";
+
+// Synthetic services for the tests of this repository.
+package netgex.testapi.v1;
+
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/legrch/netgex/internal/testkit/testapi;testapi";
+
+service Workspace {
+  // Read has no effect.
+  rpc Read(ReadRequest) returns (ReadResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // Apply has an effect.
+  rpc Apply(ApplyRequest) returns (ApplyResponse);
+  // Search has a request that flags cannot express.
+  rpc Search(SearchRequest) returns (ReadResponse);
+  // Watch is not unary.
+  rpc Watch(ReadRequest) returns (stream ReadResponse);
+}
+
+// Account has only unary methods.
+service Account {
+  // Show has an empty request and no effect.
+  rpc Show(google.protobuf.Empty) returns (AccountResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // Rename has an effect.
+  rpc Rename(RenameRequest) returns (AccountResponse);
+}
+
+message RenameRequest {
+  string name = 1;
+  repeated string tags = 2;
+}
+
+message AccountResponse {
+  string name = 1;
+  string plan = 2;
+}
+
+enum Mode {
+  MODE_UNSPECIFIED = 0;
+  MODE_FAST = 1;
+}
+
+message ReadRequest {
+  string workspace_id = 1;
+  optional uint64 offset = 2;
+  uint32 length = 3;
+  int64 since = 4;
+  int32 depth = 5;
+  bool hidden = 6;
+  Mode mode = 7;
+}
+
+message ReadResponse {
+  string content = 1;
+  uint64 size = 2;
+  optional uint64 offset = 3;
+  string owner = 4;
+  ApplyResponse detail = 5;
+  google.protobuf.Timestamp until = 6;
+}
+
+message ApplyRequest {
+  string change = 1;
+}
+
+message ApplyResponse {
+  uint64 revision = 1;
+}
+
+message SearchRequest {
+  repeated string words = 1;
+}

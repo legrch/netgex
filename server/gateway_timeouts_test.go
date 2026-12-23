@@ -7,7 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/legrch/netgex/config"
-	"github.com/legrch/netgex/internal/gateway"
+	"github.com/legrch/netgex/server/internal/gateway"
 )
 
 // The config can carry a budget and the gateway can accept one, and the service

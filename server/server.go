@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/legrch/netgex/config"
-	"github.com/legrch/netgex/internal/telemetry"
+	"github.com/legrch/netgex/server/internal/telemetry"
 	"github.com/legrch/netgex/service"
 	"github.com/legrch/netgex/splash"
 
@@ -24,15 +24,15 @@ import (
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/status"
 
-	"github.com/legrch/netgex/internal/gateway"
-	"github.com/legrch/netgex/internal/interceptor"
-	"github.com/legrch/netgex/internal/metrics"
-	"github.com/legrch/netgex/internal/pprof"
-	"github.com/legrch/netgex/internal/safelog"
+	"github.com/legrch/netgex/internal/safe"
+	"github.com/legrch/netgex/server/internal/gateway"
+	"github.com/legrch/netgex/server/internal/interceptor"
+	"github.com/legrch/netgex/server/internal/metrics"
+	"github.com/legrch/netgex/server/internal/pprof"
 
-	"github.com/legrch/netgex/internal/errjoin"
-	"github.com/legrch/netgex/internal/errmap"
-	grpcserver "github.com/legrch/netgex/internal/grpc"
+	"github.com/legrch/netgex/server/internal/errjoin"
+	"github.com/legrch/netgex/server/internal/errmap"
+	grpcserver "github.com/legrch/netgex/server/internal/grpc"
 )
 
 // Constants
@@ -172,7 +172,7 @@ func (s *Server) Run(ctx context.Context) error {
 	// The handler of the logger is code of the application: every line the server
 	// writes, at the start, in a rollback and in the goroutines of a shutdown, goes
 	// through one that cannot panic, and the components are given that logger.
-	s.logger = safelog.New(s.logger)
+	s.logger = safe.Logger(s.logger)
 
 	s.logger.Info("starting application")
 
@@ -346,7 +346,7 @@ func (s *Server) publish(ctx context.Context, processes []Process, publish func(
 // logSafely runs a log call, and survives a log handler that panics or ends its
 // goroutine with runtime.Goexit: it is called where either would end the rollback of
 // a start or of a stop half way. What is to be released is released before it.
-func (*Server) logSafely(write func()) { safelog.Call(write) }
+func (*Server) logSafely(write func()) { safe.Log(write) }
 
 // waitForStop waits for the context to end or for a process to fail, and returns
 // that failure, nil for the context. It logs nothing: the stop begins first.

@@ -5,7 +5,7 @@ import (
 
 	"google.golang.org/grpc/status"
 
-	"github.com/legrch/netgex/internal/errmap"
+	"github.com/legrch/netgex/server/internal/errmap"
 )
 
 // ErrorStatus returns the status the error mapper installed by

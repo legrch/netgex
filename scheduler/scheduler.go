@@ -15,7 +15,7 @@ import (
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
 
-	"github.com/legrch/netgex/internal/safelog"
+	"github.com/legrch/netgex/internal/safe"
 )
 
 const defaultShutdownTimeout = 60 * time.Second
@@ -57,7 +57,7 @@ func New(logger *slog.Logger, opts ...Option) (*Scheduler, error) {
 	}
 	s := &Scheduler{
 		// A panicking handler must not end a run or the process.
-		logger:          safelog.New(logger).With("component", "scheduler"),
+		logger:          safe.Logger(logger).With("component", "scheduler"),
 		location:        time.UTC,
 		shutdownTimeout: defaultShutdownTimeout,
 		lockTimeout:     defaultLockTimeout,

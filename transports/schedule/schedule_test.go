@@ -12,9 +12,9 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
-	"github.com/legrch/netgex/internal/testapi"
-	"github.com/legrch/netgex/internal/testapi/fake"
-	"github.com/legrch/netgex/internal/testapi/testapiconnect"
+	"github.com/legrch/netgex/internal/testkit/testapi"
+	"github.com/legrch/netgex/internal/testkit/testapi/fake"
+	"github.com/legrch/netgex/internal/testkit/testapi/testapiconnect"
 	"github.com/legrch/netgex/rpc"
 	"github.com/legrch/netgex/scheduler"
 	"github.com/legrch/netgex/transports/schedule"

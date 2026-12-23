@@ -9,7 +9,7 @@ import (
 
 	"github.com/go-co-op/gocron/v2"
 
-	"github.com/legrch/netgex/internal/safelog"
+	"github.com/legrch/netgex/internal/safe"
 )
 
 type runResult struct {
@@ -154,7 +154,7 @@ func (s *Scheduler) logCallbackResult(job Job, completion *callbackResult) {
 	if completion.result.status == RunStatusSuccess {
 		return
 	}
-	safelog.Call(func() {
+	safe.Log(func() {
 		switch {
 		case completion.result.status == RunStatusPanic:
 			s.logger.Error("job panicked", "job", job.Name, "panic", completion.panicValue, "stack", string(completion.stack))

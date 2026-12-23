@@ -13,8 +13,8 @@ import (
 	"google.golang.org/grpc/health"
 
 	"github.com/legrch/netgex/config"
-	"github.com/legrch/netgex/internal/errmap"
-	"github.com/legrch/netgex/internal/interceptor"
+	"github.com/legrch/netgex/server/internal/errmap"
+	"github.com/legrch/netgex/server/internal/interceptor"
 	"github.com/legrch/netgex/service"
 )
 

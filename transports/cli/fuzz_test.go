@@ -9,7 +9,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/legrch/netgex/internal/testapi"
+	"github.com/legrch/netgex/internal/testkit/testapi"
 	"github.com/legrch/netgex/transports/cli"
 )
 

@@ -26,9 +26,9 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/legrch/netgex/errx"
-	"github.com/legrch/netgex/internal/testapi"
-	"github.com/legrch/netgex/internal/testapi/fake"
-	"github.com/legrch/netgex/internal/testapi/testapiconnect"
+	"github.com/legrch/netgex/internal/testkit/testapi"
+	"github.com/legrch/netgex/internal/testkit/testapi/fake"
+	"github.com/legrch/netgex/internal/testkit/testapi/testapiconnect"
 	"github.com/legrch/netgex/server"
 	bridge "github.com/legrch/netgex/transports/grpc"
 )

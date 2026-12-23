@@ -29,8 +29,8 @@ import (
 
 	"github.com/legrch/netgex/errx"
 
-	"github.com/legrch/netgex/internal/gateway"
-	grpcserver "github.com/legrch/netgex/internal/grpc"
+	"github.com/legrch/netgex/server/internal/gateway"
+	grpcserver "github.com/legrch/netgex/server/internal/grpc"
 )
 
 // collector records what an OTLP exporter sends to it.
