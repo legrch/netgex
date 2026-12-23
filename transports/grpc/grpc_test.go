@@ -33,7 +33,7 @@ import (
 	bridge "github.com/legrch/netgex/transports/grpc"
 )
 
-const service = "netgex.testapi.v1.Account"
+const accountName = "netgex.testapi.v1.Account"
 
 var notFound = errx.Define(errx.NotFound, "netgex.test", "no_account", "no such account")
 
@@ -55,7 +55,7 @@ func bridged(t *testing.T, account *fake.Account, chain ...connect.ServerInterce
 	return func(s *grpc.Server) {
 		srv := connect.NewServer(chain...)
 		testapiconnect.RegisterAccountHandler(srv, account)
-		if err := bridge.Register(s, srv, bridge.Service{Name: service, Implementation: account}); err != nil {
+		if err := bridge.Register(s, srv, bridge.Service{Name: accountName, Implementation: account}); err != nil {
 			t.Error(err)
 		}
 	}
@@ -364,7 +364,7 @@ func TestPoliciesRunOnce(t *testing.T) {
 			return next(ctx, spec, stream)
 		}
 	}), server.WithGRPCUnaryInterceptors(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
-		if _, typed := req.(*emptypb.Empty); typed && info.FullMethod == "/"+service+"/Show" {
+		if _, typed := req.(*emptypb.Empty); typed && info.FullMethod == "/"+accountName+"/Show" {
 			outer.Add(1)
 		}
 		return next(ctx, req)
@@ -381,6 +381,23 @@ func TestPoliciesRunOnce(t *testing.T) {
 	ctx := metadata.AppendToOutgoingContext(t.Context(), "authorization", "Bearer x")
 	if _, err := r.client.Show(ctx, &emptypb.Empty{}); err != nil || account.Calls.Load() != 1 || inner.Load() != 3 || outer.Load() != 3 {
 		t.Errorf("%v: method %d, chain %d, gRPC interceptor %d", err, account.Calls.Load(), inner.Load(), outer.Load())
+	}
+}
+
+// The bridge serves the methods a direct registration does, no more and no fewer.
+func TestSameMethodsAsDirect(t *testing.T) {
+	account := &fake.Account{}
+	var served [2]map[string]grpc.ServiceInfo
+	for i, r := range []registrar{direct(account), bridged(t, account)} {
+		s := grpc.NewServer()
+		r.RegisterGRPC(s)
+		served[i] = s.GetServiceInfo()
+		for _, info := range served[i] {
+			slices.SortFunc(info.Methods, func(a, b grpc.MethodInfo) int { return strings.Compare(a.Name, b.Name) })
+		}
+	}
+	if len(served[0][accountName].Methods) != 2 || !reflect.DeepEqual(served[0], served[1]) {
+		t.Errorf("bridged %v\ndirect  %v", served[1], served[0])
 	}
 }
 
@@ -473,14 +490,14 @@ func TestRegisterRefuses(t *testing.T) {
 		want     string
 	}{
 		"no services":           {srv, nil, "no services"},
-		"no implementation":     {srv, []bridge.Service{{Name: service}}, "has no implementation"},
-		"a stream":              {srv, named(service, workspace), "Workspace/Watch streams"},
+		"no implementation":     {srv, []bridge.Service{{Name: accountName}}, "has no implementation"},
+		"a stream":              {srv, named(accountName, workspace), "Workspace/Watch streams"},
 		"a stream called unary": {other, named(workspace), "Workspace/Watch streams"},
-		"another schema":        {other, named(service), "Account/Show has the schema of another method"},
-		"an unknown service":    {srv, named(service, "netgex.testapi.v1.Acount"), "netgex.testapi.v1.Acount"},
+		"another schema":        {other, named(accountName), "Account/Show has the schema of another method"},
+		"an unknown service":    {srv, named(accountName, "netgex.testapi.v1.Acount"), "netgex.testapi.v1.Acount"},
 		"a message":             {srv, named("netgex.testapi.v1.ReadRequest"), "is not a service"},
-		"a service named twice": {srv, named(service, service), "named twice"},
-		"not on the server":     {connect.NewServer(), named(service), "Account/Show is not registered"},
+		"a service named twice": {srv, named(accountName, accountName), "named twice"},
+		"not on the server":     {connect.NewServer(), named(accountName), "Account/Show is not registered"},
 	} {
 		g := grpc.NewServer()
 		if err := bridge.Register(g, tc.srv, tc.services...); err == nil || !strings.Contains(err.Error(), tc.want) {

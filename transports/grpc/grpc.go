@@ -26,7 +26,8 @@ type Service struct {
 	// Name is its full name in the contract, such as "acme.v1.Billing".
 	Name string
 	// Implementation is what was registered on the connect.Server. Calls do not go
-	// to it directly: gRPC interceptors find it in grpc.UnaryServerInfo.Server.
+	// to it directly: gRPC interceptors find it in grpc.UnaryServerInfo.Server. Pass
+	// the same instance, or they decide by the state of another one.
 	Implementation any
 }
 
