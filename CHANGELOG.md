@@ -7,9 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-23
+
 Code written against 1.6.0 compiles unchanged, except a `DeadlinePolicy` or `ErrorMapperConfig`
-literal without field names, and a server behaves as before. The module now needs Go 1.27, and `google.golang.org/protobuf` rises to 1.36.11. The new MCP SDK dependency raises
-the minimum versions of the `golang.org/x` modules; a program links it only with `transports/mcp`.
+literal without field names, and a server behaves as before. The module now needs Go 1.27, and
+`google.golang.org/protobuf` rises to 1.36.11. The new MCP SDK dependency raises the minimum versions
+of the `golang.org/x` modules; a program links it only with `transports/mcp`.
 
 ### Added
 - `errx.Find` returns the classified error that decides how an error is reported. It is the
@@ -22,6 +25,7 @@ the minimum versions of the `golang.org/x` modules; a program links it only with
 - `transports/mcp` offers such methods to assistants as tools of an MCP server. Each tool lists the
   response fields that may leave the process and says where its caller comes from. A field that is
   one `google.protobuf.Timestamp` is sent as an RFC 3339 string.
+- `transports/schedule` runs such methods as jobs of `scheduler`, through the same interceptors.
 - `transports/grpc` serves such methods on a gRPC server, with the interceptors of that server around
   them and the original error passed on. `rpc.Method.CallWithHeaders` returns the headers and trailers
   a method set.
