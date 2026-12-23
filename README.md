@@ -350,6 +350,8 @@ mapper produces for an error. The client receives that status, with one
 exception: an outermost `GRPCStatus()` with the code OK passes the mapper
 unchanged, but the call returned an error, so the built-in recovery answers it
 `Unknown` (with `WithRecovery(false)` gRPC picks the failure code itself).
+`ErrorStatus` does not know `InspectJoined`: with that setting, test the answer to
+an error with several causes through a server.
 
 Mapping follows this order:
 
@@ -359,7 +361,8 @@ Mapping follows this order:
 3. The first classified `errx` error on a single-cause chain is mapped to its
    gRPC code and public details. This wins over the caller's context state.
 4. Encountering a multi-cause error maps to neutral `Unavailable`; a
-   classified error inside its branches does not select the result.
+   classified error inside its branches does not select the result. With
+   `InspectJoined` this step is left out, and steps 5 to 7 answer.
 5. An ended caller deadline maps to `DeadlineExceeded`; a canceled caller maps
    to `Canceled`.
 6. An inner error wrapping `context.Canceled` or

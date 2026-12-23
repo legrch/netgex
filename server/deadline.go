@@ -7,7 +7,8 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/status"
+
+	"github.com/legrch/netgex/internal/errmap"
 )
 
 var errBudget = errors.New("server deadline budget exceeded")
@@ -67,8 +68,10 @@ func (p DeadlinePolicy) unary(ctx context.Context, req any, info *grpc.UnaryServ
 	// Once the server's own budget has fired the call has failed, whatever the handler
 	// returned after it. The caller's cancellation, if it came first, is not the budget.
 	if errors.Is(context.Cause(budgetCtx), errBudget) {
-		if direct, ok := err.(interface{ GRPCStatus() *status.Status }); ok && p.KeepStatus && direct.GRPCStatus() != nil {
-			return nil, err
+		if p.KeepStatus {
+			if kept, ok := errmap.KeepStatus(err); ok {
+				return nil, kept
+			}
 		}
 		return nil, context.DeadlineExceeded
 	}

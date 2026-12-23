@@ -85,8 +85,19 @@ func (e *statusWrapper) Error() string {
 func (e *statusWrapper) GRPCStatus() *status.Status { return e.status }
 func (e *statusWrapper) Unwrap() error              { return e.original }
 
-// Original returns the error the mapper was given for err, the error of a call: err
-// itself when no mapper made it.
+// KeepStatus returns err with the status its GRPCStatus method returns, and false
+// when it has none. The method is called once: a mapper outside, and whoever reads
+// the error after it, use the status read here.
+func KeepStatus(err error) (error, bool) {
+	kept := outermostStatus(err)
+	if kept == nil {
+		return nil, false
+	}
+	return &statusWrapper{status: kept, original: err}, true
+}
+
+// Original returns the error the application gave for err, the error of a call: err
+// itself when neither the mapper nor KeepStatus made it.
 func Original(err error) error {
 	if mapped, ok := err.(*statusWrapper); ok {
 		return mapped.original
@@ -105,6 +116,9 @@ func (s *reportingStream) Context() context.Context { return s.ctx }
 func (m *Mapper) mapError(ctx context.Context, method string, err error) error {
 	if err == nil {
 		return nil
+	}
+	if kept, ok := err.(*statusWrapper); ok {
+		return kept
 	}
 	var mapped *status.Status
 	var dropped []string
