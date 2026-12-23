@@ -943,7 +943,9 @@ This project uses [Task](https://taskfile.dev) as a task runner instead of Make.
 `task ci` runs everything a pull request has to pass, and GitHub runs the same command: the build, the
 linter, the check of `go.mod` and of the generated code, all the tests with the race detector and
 PostgreSQL, the coverage, the tests again with newer versions of gRPC, and the fuzzing. It takes a few
-minutes and needs Go, Docker and Task; every other tool runs at the version `Taskfile.yml` names.
+minutes and needs Go, Docker and Task; every other tool runs at the version `Taskfile.yml` names. It
+changes no files, except that an input which fails the fuzzing is kept in `testdata`, for you to commit
+with the fix.
 
 Its parts, while you work:
 - `task check` - Everything that runs no tests: `build`, `lint` and `generated`
@@ -967,8 +969,8 @@ Its parts, while you work:
 - `tests/arch` checks these rules.
 
 `task test` skips the tests that need PostgreSQL unless `NETGEX_TEST_DATABASE_URL` names a test
-database. `task test:coverage`, and so `task ci`, starts one in Docker when it is not set, and fails when
-less than 90 % of the statements of the library are covered.
+database. `task ci` and `task test:coverage` start one in Docker when it is not set, and fail when less
+than 90 % of the statements of the library are covered.
 
 ### Release Process
 

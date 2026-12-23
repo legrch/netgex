@@ -5,6 +5,7 @@ version: '3'
 vars:
   BUF: go run github.com/bufbuild/buf/cmd/buf@v1.47.2
   GOLANGCI_LINT: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+  COVERAGE: 90 # percent of the statements, at least
 
 env:
   GOTOOLCHAIN: go1.27.5
@@ -20,7 +21,7 @@ tasks:
     cmds:
       - go version
       - task: check
-      - task: test:coverage
+      - ./scripts/with-postgres.sh ./scripts/test-coverage.sh {{.COVERAGE}}
       - task: test:newer
       - task: test:fuzz
 
@@ -67,11 +68,9 @@ tasks:
       - go test -race $(go list ./... | grep -v /tests/)
 
   test:coverage:
-    desc: Run all the tests, with PostgreSQL, and check how much of the library they cover
+    desc: Run all the tests, with PostgreSQL, and write what they cover to coverage.html
     cmds:
-      - ./scripts/with-postgres.sh go test -race -coverpkg=./... -coverprofile=coverage.out ./...
-      - ./scripts/check-coverage.sh coverage.out 90
-      - go tool cover -html=coverage.out -o coverage.html
+      - ./scripts/with-postgres.sh ./scripts/test-coverage.sh {{.COVERAGE}} coverage.html
 
   # Programs select newer versions than the floor in go.mod, and the gateway's handling of
   # errors and trailers differs between them.
@@ -88,7 +87,7 @@ tasks:
     desc: Run the tests against the latest release of OpenTelemetry
     vars:
       MODULES:
-        sh: go list -m all | awk '$1 ~ "^go.opentelemetry.io/otel" { printf "%s@latest ", $1 }'
+        sh: set -o pipefail; go list -m all | awk '$1 ~ "^go.opentelemetry.io/otel" { printf "%s@latest ", $1 }'
     cmds:
       - ./scripts/with-modules.sh '{{.MODULES}}' ./scripts/with-postgres.sh go test -race ./...
 
@@ -97,8 +96,8 @@ tasks:
     vars:
       TIME: '{{.TIME | default "20s"}}'
     cmds:
-      - go test -run '^$' -fuzz '^FuzzCallJSON$' -fuzztime {{.TIME}} ./rpc
-      - go test -run '^$' -fuzz '^FuzzRun$' -fuzztime {{.TIME}} ./transports/cli
+      - ./scripts/fuzz.sh ./rpc FuzzCallJSON {{.TIME}}
+      - ./scripts/fuzz.sh ./transports/cli FuzzRun {{.TIME}}
 
   # Release tasks
   prepare-release:

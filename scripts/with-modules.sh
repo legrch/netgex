@@ -7,6 +7,10 @@ set -eu
 
 modules=$1
 shift
+if [ -z "$modules" ]; then
+	echo "no modules are given" >&2
+	exit 1
+fi
 
 directory=$(mktemp -d)
 trap 'rm -rf "$directory"' EXIT

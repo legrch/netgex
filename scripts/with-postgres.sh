@@ -28,5 +28,11 @@ until docker exec "$container" pg_isready --quiet --host 127.0.0.1 --username po
 	sleep 0.5
 done
 
-address=$(docker port "$container" 5432/tcp | head -n 1)
+address=$(docker port "$container" 5432/tcp)
+case $address in
+*[!0-9.:]* | 127.0.0.1: | "") # without a port the tests would take any server they find
+	echo "PostgreSQL has no address: '$address'" >&2
+	exit 1
+	;;
+esac
 NETGEX_TEST_DATABASE_URL="postgres://postgres@$address/postgres?sslmode=disable" "$@"
