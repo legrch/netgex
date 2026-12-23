@@ -20,7 +20,8 @@ the minimum versions of the `golang.org/x` modules; a program links it only with
   contract gives them, and `Method.CallJSON` takes a protobuf JSON request.
 - `transports/cli` runs such methods as commands, with the fields of the request as flags.
 - `transports/mcp` offers such methods to assistants as tools of an MCP server. Each tool lists the
-  response fields that may leave the process and says where its caller comes from.
+  response fields that may leave the process and says where its caller comes from. A field that is
+  one `google.protobuf.Timestamp` is sent as an RFC 3339 string.
 - `transports/grpc` serves such methods on a gRPC server, with the interceptors of that server around
   them and the original error passed on. `rpc.Method.CallWithHeaders` returns the headers and trailers
   a method set.

@@ -12,6 +12,7 @@ import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	emptypb "google.golang.org/protobuf/types/known/emptypb"
+	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
@@ -273,6 +274,7 @@ type ReadResponse struct {
 	Offset        *uint64                `protobuf:"varint,3,opt,name=offset,proto3,oneof" json:"offset,omitempty"`
 	Owner         string                 `protobuf:"bytes,4,opt,name=owner,proto3" json:"owner,omitempty"`
 	Detail        *ApplyResponse         `protobuf:"bytes,5,opt,name=detail,proto3" json:"detail,omitempty"`
+	Until         *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=until,proto3" json:"until,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -338,6 +340,13 @@ func (x *ReadResponse) GetOwner() string {
 func (x *ReadResponse) GetDetail() *ApplyResponse {
 	if x != nil {
 		return x.Detail
+	}
+	return nil
+}
+
+func (x *ReadResponse) GetUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Until
 	}
 	return nil
 }
@@ -478,7 +487,7 @@ var File_testapi_proto protoreflect.FileDescriptor
 
 const file_testapi_proto_rawDesc = "" +
 	"\n" +
-	"\rtestapi.proto\x12\x11netgex.testapi.v1\x1a\x1bgoogle/protobuf/empty.proto\"7\n" +
+	"\rtestapi.proto\x12\x11netgex.testapi.v1\x1a\x1bgoogle/protobuf/empty.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"7\n" +
 	"\rRenameRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
 	"\x04tags\x18\x02 \x03(\tR\x04tags\"9\n" +
@@ -493,13 +502,14 @@ const file_testapi_proto_rawDesc = "" +
 	"\x05depth\x18\x05 \x01(\x05R\x05depth\x12\x16\n" +
 	"\x06hidden\x18\x06 \x01(\bR\x06hidden\x12+\n" +
 	"\x04mode\x18\a \x01(\x0e2\x17.netgex.testapi.v1.ModeR\x04modeB\t\n" +
-	"\a_offset\"\xb4\x01\n" +
+	"\a_offset\"\xe6\x01\n" +
 	"\fReadResponse\x12\x18\n" +
 	"\acontent\x18\x01 \x01(\tR\acontent\x12\x12\n" +
 	"\x04size\x18\x02 \x01(\x04R\x04size\x12\x1b\n" +
 	"\x06offset\x18\x03 \x01(\x04H\x00R\x06offset\x88\x01\x01\x12\x14\n" +
 	"\x05owner\x18\x04 \x01(\tR\x05owner\x128\n" +
-	"\x06detail\x18\x05 \x01(\v2 .netgex.testapi.v1.ApplyResponseR\x06detailB\t\n" +
+	"\x06detail\x18\x05 \x01(\v2 .netgex.testapi.v1.ApplyResponseR\x06detail\x120\n" +
+	"\x05until\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\x05untilB\t\n" +
 	"\a_offset\"&\n" +
 	"\fApplyRequest\x12\x16\n" +
 	"\x06change\x18\x01 \x01(\tR\x06change\"+\n" +
@@ -534,36 +544,38 @@ func file_testapi_proto_rawDescGZIP() []byte {
 var file_testapi_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
 var file_testapi_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_testapi_proto_goTypes = []any{
-	(Mode)(0),               // 0: netgex.testapi.v1.Mode
-	(*RenameRequest)(nil),   // 1: netgex.testapi.v1.RenameRequest
-	(*AccountResponse)(nil), // 2: netgex.testapi.v1.AccountResponse
-	(*ReadRequest)(nil),     // 3: netgex.testapi.v1.ReadRequest
-	(*ReadResponse)(nil),    // 4: netgex.testapi.v1.ReadResponse
-	(*ApplyRequest)(nil),    // 5: netgex.testapi.v1.ApplyRequest
-	(*ApplyResponse)(nil),   // 6: netgex.testapi.v1.ApplyResponse
-	(*SearchRequest)(nil),   // 7: netgex.testapi.v1.SearchRequest
-	(*emptypb.Empty)(nil),   // 8: google.protobuf.Empty
+	(Mode)(0),                     // 0: netgex.testapi.v1.Mode
+	(*RenameRequest)(nil),         // 1: netgex.testapi.v1.RenameRequest
+	(*AccountResponse)(nil),       // 2: netgex.testapi.v1.AccountResponse
+	(*ReadRequest)(nil),           // 3: netgex.testapi.v1.ReadRequest
+	(*ReadResponse)(nil),          // 4: netgex.testapi.v1.ReadResponse
+	(*ApplyRequest)(nil),          // 5: netgex.testapi.v1.ApplyRequest
+	(*ApplyResponse)(nil),         // 6: netgex.testapi.v1.ApplyResponse
+	(*SearchRequest)(nil),         // 7: netgex.testapi.v1.SearchRequest
+	(*timestamppb.Timestamp)(nil), // 8: google.protobuf.Timestamp
+	(*emptypb.Empty)(nil),         // 9: google.protobuf.Empty
 }
 var file_testapi_proto_depIdxs = []int32{
 	0, // 0: netgex.testapi.v1.ReadRequest.mode:type_name -> netgex.testapi.v1.Mode
 	6, // 1: netgex.testapi.v1.ReadResponse.detail:type_name -> netgex.testapi.v1.ApplyResponse
-	3, // 2: netgex.testapi.v1.Workspace.Read:input_type -> netgex.testapi.v1.ReadRequest
-	5, // 3: netgex.testapi.v1.Workspace.Apply:input_type -> netgex.testapi.v1.ApplyRequest
-	7, // 4: netgex.testapi.v1.Workspace.Search:input_type -> netgex.testapi.v1.SearchRequest
-	3, // 5: netgex.testapi.v1.Workspace.Watch:input_type -> netgex.testapi.v1.ReadRequest
-	8, // 6: netgex.testapi.v1.Account.Show:input_type -> google.protobuf.Empty
-	1, // 7: netgex.testapi.v1.Account.Rename:input_type -> netgex.testapi.v1.RenameRequest
-	4, // 8: netgex.testapi.v1.Workspace.Read:output_type -> netgex.testapi.v1.ReadResponse
-	6, // 9: netgex.testapi.v1.Workspace.Apply:output_type -> netgex.testapi.v1.ApplyResponse
-	4, // 10: netgex.testapi.v1.Workspace.Search:output_type -> netgex.testapi.v1.ReadResponse
-	4, // 11: netgex.testapi.v1.Workspace.Watch:output_type -> netgex.testapi.v1.ReadResponse
-	2, // 12: netgex.testapi.v1.Account.Show:output_type -> netgex.testapi.v1.AccountResponse
-	2, // 13: netgex.testapi.v1.Account.Rename:output_type -> netgex.testapi.v1.AccountResponse
-	8, // [8:14] is the sub-list for method output_type
-	2, // [2:8] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	8, // 2: netgex.testapi.v1.ReadResponse.until:type_name -> google.protobuf.Timestamp
+	3, // 3: netgex.testapi.v1.Workspace.Read:input_type -> netgex.testapi.v1.ReadRequest
+	5, // 4: netgex.testapi.v1.Workspace.Apply:input_type -> netgex.testapi.v1.ApplyRequest
+	7, // 5: netgex.testapi.v1.Workspace.Search:input_type -> netgex.testapi.v1.SearchRequest
+	3, // 6: netgex.testapi.v1.Workspace.Watch:input_type -> netgex.testapi.v1.ReadRequest
+	9, // 7: netgex.testapi.v1.Account.Show:input_type -> google.protobuf.Empty
+	1, // 8: netgex.testapi.v1.Account.Rename:input_type -> netgex.testapi.v1.RenameRequest
+	4, // 9: netgex.testapi.v1.Workspace.Read:output_type -> netgex.testapi.v1.ReadResponse
+	6, // 10: netgex.testapi.v1.Workspace.Apply:output_type -> netgex.testapi.v1.ApplyResponse
+	4, // 11: netgex.testapi.v1.Workspace.Search:output_type -> netgex.testapi.v1.ReadResponse
+	4, // 12: netgex.testapi.v1.Workspace.Watch:output_type -> netgex.testapi.v1.ReadResponse
+	2, // 13: netgex.testapi.v1.Account.Show:output_type -> netgex.testapi.v1.AccountResponse
+	2, // 14: netgex.testapi.v1.Account.Rename:output_type -> netgex.testapi.v1.AccountResponse
+	9, // [9:15] is the sub-list for method output_type
+	3, // [3:9] is the sub-list for method input_type
+	3, // [3:3] is the sub-list for extension type_name
+	3, // [3:3] is the sub-list for extension extendee
+	0, // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_testapi_proto_init() }
