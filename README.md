@@ -28,6 +28,7 @@ This package offers a unified approach to create and manage various server compo
 - `scheduler/pglock/` - Optional PostgreSQL advisory locks for scheduled jobs
 - `config/` - Configuration utilities
 - `clientaddr/` - The network address a call came from, for limits on callers without an account
+- `command/` - The table of the commands of a program
 - `errx/` - Transport-neutral error definitions and occurrences
 - `httpx/` - Middlewares for the HTTP side of a server
 - `ratelimit/` - Limits how often something may happen for each key, in the memory of one process
@@ -466,6 +467,23 @@ os.Exit(commands.Run(ctx, os.Args[1:], os.Stdout, os.Stderr))
   when nothing ran. It does not use 2, the exit code of a Go program that panics.
   When the reader of stdout may leave early, call `signal.Notify` for `SIGPIPE`:
   otherwise the signal ends the process before it can say that the result was lost.
+
+A program with commands of its own puts them in a table, and one entry can hold the
+methods. Nothing is printed for an unknown command, so the usage and its exit code
+are yours:
+
+```go
+table, err := command.New( // fails for a name that comes twice
+	command.Command{Name: "serve", Run: serve},
+	command.Command{Name: "plan", Run: func(args []string, _ io.ReadCloser, out io.WriteCloser, diagnostics io.Writer) int {
+		return commands().Run(ctx, append([]string{"plan"}, args...), out, diagnostics)
+	}},
+)
+if err != nil {
+	return err
+}
+code, found := table.Dispatch(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+```
 
 `transports/grpc` serves whole services of the same server on gRPC, and through
 grpc-gateway on HTTP. Call it where you register a service with gRPC:
