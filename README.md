@@ -451,7 +451,8 @@ os.Exit(commands.Run(ctx, os.Args[1:], os.Stdout, os.Stderr))
   tells that the JSON was not a request and the method did not run.
 - `Method.Call` takes a decoder of your own instead. Until it has returned nil the
   method has not started, so a loop can tell a call that was refused or cancelled
-  before the method from one with an unknown outcome.
+  before the method from one with an unknown outcome. Record that in the decoder and
+  not by the error: a call whose context ended before is not decoded at all.
   [This test](tests/integration/jsonrpc/jsonrpc_test.go) is such a loop.
 - The error of the method comes back unchanged, and `errx.Find` tells whether the
   application classified it. Nothing here repeats a call. Whether an action took
