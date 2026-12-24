@@ -66,6 +66,10 @@ func New(methods map[string]rpc.Method) (*Commands, error) {
 // unset fields included; everything else goes to stderr. A classified error shows
 // its public message and any other shows "internal error", so log the original in
 // an interceptor.
+//
+// A response that was not written gives Failed after the method took effect. When
+// stdout is the one of the process and its reader left, SIGPIPE ends the process
+// before Run can say so, unless the program notifies that signal.
 func (c *Commands) Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	name, ok := c.match(args)
 	if !ok {

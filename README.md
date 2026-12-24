@@ -464,6 +464,8 @@ os.Exit(commands.Run(ctx, os.Args[1:], os.Stdout, os.Stderr))
   is private.
 - `cli` exits with 0 for success, 1 for a failure and 64 for a wrong command line,
   when nothing ran. It does not use 2, the exit code of a Go program that panics.
+  When the reader of stdout may leave early, call `signal.Notify` for `SIGPIPE`:
+  otherwise the signal ends the process before it can say that the result was lost.
 
 `transports/grpc` serves whole services of the same server on gRPC, and through
 grpc-gateway on HTTP. Call it where you register a service with gRPC:
