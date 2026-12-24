@@ -1,23 +1,14 @@
 version: "3.8"
 
 services:
-  app:
-    build:
-      context: ../..
-      dockerfile: Dockerfile
-    ports:
-      - "8080:8080"  # HTTP API
-      - "9090:9090"  # gRPC
-      - "9091:9091"  # Metrics
-      - "6060:6060"  # pprof
-    command: ["go", "run", "examples/basic-telemetry/test.go"]
-
   prometheus:
     image: prom/prometheus:latest
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
-      - "9090:9090"
+      - "9095:9090" # 9090 is the gRPC port of the application
 
   grafana:
     image: grafana/grafana:latest

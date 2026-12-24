@@ -29,7 +29,7 @@ This will start:
 Run the example app directly:
 
 ```bash
-go run app.go
+go run .
 ```
 
 The app will:
@@ -80,7 +80,7 @@ Check the `configs/otel-collector-config.yaml` file for details.
 The example app uses the NetGeX configuration system. You can override settings using environment variables:
 
 ```bash
-TRACING_ENDPOINT=localhost:4318 PROFILING_ENDPOINT=http://localhost:4040 go run app.go
+TRACING_ENDPOINT=localhost:4318 PROFILING_ENDPOINT=http://localhost:4040 go run .
 ```
 
 See `app.go` for the default configuration and available settings. 

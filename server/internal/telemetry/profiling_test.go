@@ -94,11 +94,27 @@ func TestService_BackendNone(t *testing.T) {
 }
 
 func TestService_ProfilerThatCannotStartFailsPreRun(t *testing.T) {
-	s := profilingService(t, "pyroscope", "http://[::1") // not a URL
-	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+	for _, endpoint := range []string{"http://[::1", "localhost:4040", "", "ftp://user:secret@host"} {
+		s := profilingService(t, "pyroscope", endpoint)
+		err := s.PreRun(context.Background())
+		require.ErrorIs(t, err, errProfilingEndpoint, endpoint)
+		assert.NotContains(t, err.Error(), "secret")
+		assert.Nil(t, s.profiler)
+		require.NoError(t, s.Shutdown(context.Background()))
+	}
+}
 
-	require.ErrorContains(t, s.PreRun(context.Background()), "failed to start pyroscope profiler")
-	assert.Nil(t, s.profiler)
+// The profiler takes no context, and an upload may hang.
+func TestService_StopDoesNotWaitForAStuckProfiler(t *testing.T) {
+	profiler := &countingProfiler{entered: make(chan struct{}), released: make(chan struct{})}
+	t.Cleanup(func() { close(profiler.released) })
+	s := profilingService(t, "none", "")
+	s.profiler = profiler
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // which leaves the grace
+	err := s.Shutdown(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorContains(t, err, "profiler shutdown")
 }
 
 type countingProfiler struct {

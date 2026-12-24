@@ -46,7 +46,7 @@ curl http://localhost:8000/health
 
 Expected response:
 ```json
-{"status":"OK"}
+OK
 ```
 
 ### Metrics Endpoint

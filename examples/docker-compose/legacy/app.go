@@ -39,7 +39,7 @@ func main() {
 	// Tracing with Jaeger - use localhost instead of container names
 	cfg.Telemetry.Tracing.Enabled = true
 	cfg.Telemetry.Tracing.Backend = "jaeger"
-	cfg.Telemetry.Tracing.Endpoint = getEnv("TRACING_ENDPOINT", "http://localhost:14268/api/traces")
+	cfg.Telemetry.Tracing.Endpoint = getEnv("TRACING_ENDPOINT", "localhost:4318")
 	cfg.Telemetry.Tracing.SampleRate = 1.0 // 100% sampling for demo
 
 	// Metrics with Prometheus
@@ -61,18 +61,9 @@ func main() {
 	// exampleService := &ExampleService{}
 	// srv.WithServices(exampleService)
 
-	// Start the server in a goroutine
-	go func() {
-		log.Println("Starting server...")
-		if err := srv.Run(ctx); err != nil {
-			log.Fatalf("Server error: %v", err)
-		}
-	}()
-
 	// Simulate some load to generate metrics/traces/profiles
 	go generateLoad()
 
-	log.Println("Server started successfully")
 	log.Printf("HTTP endpoint: http://localhost%s", cfg.HTTPAddress)
 	log.Printf("gRPC endpoint: localhost%s", cfg.GRPCAddress)
 	log.Printf("Metrics endpoint: http://localhost%s/metrics", cfg.MetricsAddress)
@@ -81,9 +72,10 @@ func main() {
 	log.Println("Prometheus UI: http://localhost:9090")
 	log.Println("Grafana: http://localhost:3000")
 
-	// Wait for termination signal
-	<-ctx.Done()
-	log.Println("Shutting down...")
+	// Run returns once the server has stopped and sent its last telemetry
+	if err := srv.Run(ctx); err != nil {
+		log.Fatalf("Server error: %v", err)
+	}
 }
 
 // ExampleService demonstrates service registration

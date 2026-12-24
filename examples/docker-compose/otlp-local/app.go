@@ -68,14 +68,6 @@ func main() {
 		server.WithTelemetry(),
 	)
 
-	// Start the server in a goroutine
-	go func() {
-		log.Println("Starting server...")
-		if err := srv.Run(ctx); err != nil {
-			log.Fatalf("Server error: %v", err)
-		}
-	}()
-
 	// Get a tracer from the global provider
 	tracer = otel.Tracer("manual-trace-generator")
 
@@ -85,7 +77,6 @@ func main() {
 	// Simulate some load to generate metrics/traces/profiles
 	go generateLoad()
 
-	log.Println("Server started successfully")
 	log.Printf("HTTP endpoint: http://localhost%s", cfg.HTTPAddress)
 	log.Printf("gRPC endpoint: localhost%s", cfg.GRPCAddress)
 	log.Printf("Metrics endpoint: http://localhost%s/metrics", cfg.MetricsAddress)
@@ -96,9 +87,10 @@ func main() {
 	log.Println("Tempo (via Grafana): http://localhost:3000/explore (select Tempo)")
 	log.Println("For explicit trace generation: http://localhost:8099/trace")
 
-	// Wait for termination signal
-	<-ctx.Done()
-	log.Println("Shutting down...")
+	// Run returns once the server has stopped and sent its last telemetry
+	if err := srv.Run(ctx); err != nil {
+		log.Fatalf("Server error: %v", err)
+	}
 }
 
 // startTraceServer starts a simple HTTP server for generating traces

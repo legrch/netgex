@@ -45,27 +45,24 @@ func main() {
 	// Tracing with OTLP to Grafana Cloud
 	cfg.Telemetry.Tracing.Enabled = true
 	cfg.Telemetry.Tracing.Backend = "otlp"
-	cfg.Telemetry.Tracing.Endpoint = getEnv("TRACING_ENDPOINT", "tempo-us-central1.grafana.net:4318")
+	cfg.Telemetry.Tracing.Endpoint = getEnv("TRACING_ENDPOINT", "https://otlp-gateway-prod-us-central-0.grafana.net/otlp")
 	cfg.Telemetry.Tracing.Insecure = false
 	cfg.Telemetry.Tracing.SampleRate = 0.1 // 10% sampling for production
 
-	// We need to set authorization in environment variables for OTLP
+	// The credentials are "Basic" and base64 of the instance ID, a colon and the token
 	os.Setenv("OTEL_EXPORTER_OTLP_HEADERS", fmt.Sprintf("Authorization=Basic %s", apiKey))
 
 	// Metrics with OTLP to Grafana Cloud
 	cfg.Telemetry.Metrics.Enabled = true
 	cfg.Telemetry.Metrics.Backend = "otlp"
-	cfg.Telemetry.Metrics.Endpoint = getEnv("METRICS_ENDPOINT", "prometheus-us-central1.grafana.net:4318")
+	cfg.Telemetry.Metrics.Endpoint = getEnv("METRICS_ENDPOINT", "https://otlp-gateway-prod-us-central-0.grafana.net/otlp")
 	cfg.Telemetry.Metrics.Insecure = false
 
 	// The same environment variable is used for both traces and metrics
 
-	// Profiling with Pyroscope to Grafana Cloud
+	// Profiling with pprof: netgex sends no credentials to Pyroscope
 	cfg.Telemetry.Profiling.Enabled = true
-	cfg.Telemetry.Profiling.Backend = "pyroscope"
-	cfg.Telemetry.Profiling.Endpoint = getEnv("PROFILING_ENDPOINT", "profiles-prod-006.grafana.net:4040")
-
-	// Pyroscope auth token is added at runtime by the telemetry service
+	cfg.Telemetry.Profiling.Backend = "pprof"
 
 	// Create the server with telemetry enabled
 	srv := server.NewServer(
@@ -73,18 +70,9 @@ func main() {
 		server.WithTelemetry(),
 	)
 
-	// Start the server in a goroutine
-	go func() {
-		log.Println("Starting server...")
-		if err := srv.Run(ctx); err != nil {
-			log.Fatalf("Server error: %v", err)
-		}
-	}()
-
 	// Simulate workload
 	go simulateProduction()
 
-	log.Println("Server started successfully")
 	log.Printf("HTTP endpoint: http://localhost%s", cfg.HTTPAddress)
 	log.Printf("gRPC endpoint: localhost%s", cfg.GRPCAddress)
 	log.Printf("Metrics endpoint: http://localhost%s/metrics", cfg.MetricsAddress)
@@ -92,9 +80,10 @@ func main() {
 	log.Println("Grafana Cloud data should be visible at your Grafana Cloud instance")
 	log.Println("Local Grafana: http://localhost:3000")
 
-	// Wait for termination signal
-	<-ctx.Done()
-	log.Println("Shutting down...")
+	// Run returns once the server has stopped and sent its last telemetry
+	if err := srv.Run(ctx); err != nil {
+		log.Fatalf("Server error: %v", err)
+	}
 }
 
 func simulateProduction() {

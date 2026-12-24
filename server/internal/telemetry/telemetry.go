@@ -322,7 +322,18 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	s.profiler = nil
 	s.mu.Unlock()
 	if profiler != nil {
-		if err := profiler.Stop(); err != nil {
+		// It takes no context, and waits for an upload that may take half a minute
+		stopped := make(chan error, 1)
+		go func() { stopped <- profiler.Stop() }()
+		profilerCtx, cancel := providerContext(ctx)
+		defer cancel()
+		var err error
+		select {
+		case err = <-stopped:
+		case <-profilerCtx.Done():
+			err = profilerCtx.Err()
+		}
+		if err != nil {
 			errs = append(errs, fmt.Errorf("profiler shutdown: %w", err))
 		}
 	}

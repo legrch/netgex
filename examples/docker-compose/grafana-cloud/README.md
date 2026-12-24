@@ -42,7 +42,7 @@ go run app.go
 The app will:
 - Generate traces and send them to Grafana Tempo via OTLP
 - Send metrics to Grafana Prometheus via OTLP
-- Send continuous profiling data to Grafana Pyroscope
+- Serve profiles with pprof
 
 ## Endpoints
 
@@ -59,7 +59,6 @@ The app uses non-standard ports to avoid conflicts:
 2. Navigate to Explore to view:
    - Traces in Tempo
    - Metrics in Prometheus
-   - Profiles in Pyroscope
 
 ### Local Grafana (if using)
 1. Open Grafana at http://localhost:3000
@@ -76,19 +75,13 @@ SERVICE_NAME=my-cloud-app ENVIRONMENT=staging go run app.go
 
 ### Important Environment Variables
 
-- `GRAFANA_CLOUD_API_KEY`: Your Grafana Cloud API key (required)
-- `TRACING_ENDPOINT`: Grafana Cloud Tempo endpoint 
-- `METRICS_ENDPOINT`: Grafana Cloud Prometheus endpoint
-- `PROFILING_ENDPOINT`: Grafana Cloud Pyroscope endpoint
+- `GRAFANA_CLOUD_API_KEY`: base64 of `<instance ID>:<token>` (required)
+- `TRACING_ENDPOINT`: the OTLP address of your stack
+- `METRICS_ENDPOINT`: the same address
 
 See `app.go` for the default configuration and available settings.
 
 ## Grafana Cloud Regions
 
-The default endpoints in this example are for the US Central region. If your Grafana Cloud instance is in a different region, update the endpoints accordingly:
-
-- US: `tempo-us-central1.grafana.net:4318`
-- EU: `tempo-eu-west-0.grafana.net:4318`
-- APAC: `tempo-ap-southeast-0.grafana.net:4318`
-
-Similar patterns apply for Prometheus and Pyroscope endpoints. 
+The default address is the one of a US region. Take that of your stack from its
+"OpenTelemetry" page in Grafana Cloud.

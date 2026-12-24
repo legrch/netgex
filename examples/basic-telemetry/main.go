@@ -31,7 +31,7 @@ func main() {
 	// In a production environment, you might want to enable tracing too:
 	// cfg.Telemetry.Tracing.Enabled = true
 	// cfg.Telemetry.Tracing.Backend = "jaeger"
-	// cfg.Telemetry.Tracing.Endpoint = "http://localhost:14268/api/traces"
+	// cfg.Telemetry.Tracing.Endpoint = "localhost:4318"
 
 	// Create the server with telemetry enabled
 	srv := server.NewServer(
@@ -39,20 +39,13 @@ func main() {
 		server.WithTelemetry(),
 	)
 
-	// Start the server in a goroutine
-	go func() {
-		log.Println("Starting server...")
-		if err := srv.Run(ctx); err != nil {
-			log.Fatalf("Server error: %v", err)
-		}
-	}()
-
 	// Simulate some load to generate metrics/profiles
 	go generateLoad()
 
-	// Wait for termination signal
-	<-ctx.Done()
-	log.Println("Shutting down...")
+	// Run returns once the server has stopped and sent its last telemetry
+	if err := srv.Run(ctx); err != nil {
+		log.Fatalf("Server error: %v", err)
+	}
 }
 
 func generateLoad() {

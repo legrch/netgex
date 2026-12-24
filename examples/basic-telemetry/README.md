@@ -9,7 +9,7 @@ This example demonstrates how to test the telemetry system in NetGeX, showing:
 
 ```bash
 # Run the test application directly
-go run cmd/test/main.go
+go run .
 
 # Check the endpoints
 curl http://localhost:9091/metrics
@@ -25,7 +25,7 @@ go tool pprof -http=:8080 cpu.prof
 ## Running with Docker Compose
 
 ```bash
-# Build and start the stack
+# Start Prometheus and Grafana, and run the application itself with "go run ."
 docker-compose up -d
 
 # Check the services are running
@@ -37,7 +37,7 @@ docker-compose ps
 - **Grafana**: [http://localhost:3000](http://localhost:3000)
   - Add Prometheus as a data source using URL: `http://prometheus:9090`
 
-- **Prometheus**: [http://localhost:9090](http://localhost:9090)
+- **Prometheus**: [http://localhost:9095](http://localhost:9095)
   - Try querying metrics like `netgex_*`
 
 - **pprof**: [http://localhost:6060/debug/pprof/](http://localhost:6060/debug/pprof/)

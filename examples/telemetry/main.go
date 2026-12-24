@@ -42,7 +42,7 @@ func main() {
 		// Configure tracing
 		cfg.Telemetry.Tracing.Enabled = true
 		cfg.Telemetry.Tracing.Backend = "otlp"
-		cfg.Telemetry.Tracing.Endpoint = "tempo-us-central1.grafana.net:4318"
+		cfg.Telemetry.Tracing.Endpoint = "https://otlp-gateway-prod-us-central-0.grafana.net/otlp"
 		cfg.Telemetry.Tracing.Insecure = false
 		cfg.Telemetry.Tracing.SampleRate = 0.1 // 10% sampling in production
 

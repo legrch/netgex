@@ -2,12 +2,17 @@ package telemetry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strings"
 
 	"github.com/grafana/pyroscope-go"
 )
+
+// errProfilingEndpoint does not repeat the endpoint, which may have a password in it.
+var errProfilingEndpoint = errors.New("the profiling endpoint must be a URL with http or https, such as http://localhost:4040")
 
 // samplesPerUnit converts the configured sample rate to a sampling frequency
 const samplesPerUnit = 100
@@ -23,7 +28,9 @@ func (s *Service) setupProfiling(_ context.Context) error {
 
 	switch cfg.Backend {
 	case "pyroscope", "phlare":
-		// Configure Pyroscope profiler
+		if u, err := url.Parse(cfg.Endpoint); err != nil || u.Host == "" || !overHTTP(u) {
+			return errProfilingEndpoint
+		}
 		profileTypes := parseProfileTypes(cfg.Types)
 
 		profiler, err := pyroscope.Start(pyroscope.Config{

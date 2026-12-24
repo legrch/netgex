@@ -46,6 +46,14 @@ func LimitBodyFunc(limit func(r *http.Request) int64) func(http.Handler) http.Ha
 				}
 				limited := *r // a handler must not change the request it was given
 				limited.Body = http.MaxBytesReader(innermost(w), r.Body, bound)
+				if r.MultipartForm == nil {
+					// net/http removes the files of an upload for its own request only
+					defer func() {
+						if limited.MultipartForm != nil {
+							_ = limited.MultipartForm.RemoveAll()
+						}
+					}()
+				}
 				r = &limited
 			}
 			next.ServeHTTP(w, r)

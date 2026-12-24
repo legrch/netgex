@@ -46,7 +46,6 @@ func main() {
 		cfg.Telemetry.OTEL.Enabled = true
 		cfg.Telemetry.OTEL.Endpoint = "otel-collector:4318"
 		cfg.Telemetry.OTEL.Insecure = true
-		cfg.Telemetry.OTEL.Protocol = "http"
 		cfg.Telemetry.OTEL.Headers = "Authorization=Basic YOUR_API_KEY"
 		cfg.Telemetry.OTEL.TracesEnabled = true
 		cfg.Telemetry.OTEL.MetricsEnabled = true
@@ -68,7 +67,6 @@ func main() {
 		// export OTEL_ENABLED=true
 		// export OTEL_ENDPOINT=otel-collector:4318
 		// export OTEL_INSECURE=true
-		// export OTEL_PROTOCOL=http
 		// export OTEL_HEADERS="Authorization=Basic YOUR_API_KEY"
 		// export OTEL_TRACES_ENABLED=true
 		// export OTEL_METRICS_ENABLED=true

@@ -73,7 +73,7 @@ go tool pprof -http=:8080 cpu.prof
 The example app uses the NetGeX configuration system. You can override settings using environment variables:
 
 ```bash
-TRACING_ENDPOINT=http://localhost:14268/api/traces go run app.go
+TRACING_ENDPOINT=localhost:4318 go run app.go
 ```
 
 See `app.go` for the default configuration and available settings. 

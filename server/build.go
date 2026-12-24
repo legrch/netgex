@@ -166,7 +166,9 @@ func (s *Server) buildProcesses() *assembly {
 		telemetryService := telemetry.NewService(s.logger, s.cfg, registry)
 		registered = append(registered, telemetryService.Expect)
 		publish = telemetryService.Publish
-		processes = append(processes, telemetryService)
+		// First, so that it stops after the processes of the application, which
+		// finish spans of their own while they drain
+		processes = append([]Process{telemetryService}, processes...)
 		unary = append(unary, telemetryService.GetUnaryInterceptors()...)
 		stream = append(stream, telemetryService.GetStreamInterceptors()...)
 	}
@@ -245,7 +247,7 @@ func (s *Server) buildProcesses() *assembly {
 
 	// Processes stop in reverse order, so the diagnostic servers, which are first
 	// here, stop last: a scrape or a profile of a server that is draining is
-	// when it is most wanted. Telemetry stops before them, and has its last
+	// when it is most wanted. Telemetry stops just before them, and has its last
 	// metrics exposed until then
 	return &assembly{
 		processes: append(s.diagnostics(registry), processes...),

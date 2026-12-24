@@ -1,10 +1,13 @@
 package httpx
 
 import (
+	"bytes"
 	"errors"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -92,6 +95,36 @@ func TestLimitBody(t *testing.T) {
 	resp, err := serve(t, LimitBody(0)(echo))(http.MethodPost, "/", strings.NewReader("1"))
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusRequestEntityTooLarge, resp.code, "zero is a limit")
+}
+
+// net/http removes the files of an upload from the request that it made, not from a copy.
+func TestLimitBody_RemovesTheFilesOfAnUpload(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	files := func() int {
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		return len(entries)
+	}
+	var form bytes.Buffer
+	parts := multipart.NewWriter(&form)
+	file, err := parts.CreateFormFile("file", "name")
+	require.NoError(t, err)
+	_, err = file.Write(make([]byte, 1000))
+	require.NoError(t, err)
+	require.NoError(t, parts.Close())
+
+	during := 0
+	h := LimitBody(1 << 20)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		// Without memory for the files; the reader keeps some for the rest of the form
+		assert.NoError(t, r.ParseMultipartForm(-10<<20))
+		during = files()
+	}))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", &form)
+	req.Header.Set("Content-Type", parts.FormDataContentType())
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	assert.Equal(t, 1, during, "the upload had no file")
+	assert.Zero(t, files())
 }
 
 // The answer must not wait for the rest of a body that is too long already.
