@@ -93,3 +93,19 @@ func TestServer_ClientAddress(t *testing.T) {
 	assert.Equal(t, "127.0.0.1", testkit.Receive(t, keys))
 	require.NoError(t, r.stop(t))
 }
+
+// The panic handler is called by the outermost recovery when a chained server option
+// panics, and it knows the caller all the same.
+func TestServer_ClientAddressForThePanicHandler(t *testing.T) {
+	keys := make(chan string, 1)
+	r := start(t, server.WithServices(newWhoami()), server.WithClientAddress(clientaddr.Forwarded(0)),
+		server.WithGRPCServerOptions(grpc.ChainUnaryInterceptor(
+			func(context.Context, any, *grpc.UnaryServerInfo, grpc.UnaryHandler) (any, error) { panic("boom") })),
+		server.WithPanicHandler(func(ctx context.Context, _ string, _ any) { keys <- clientaddr.Key(ctx) }))
+	resp, err := noKeepAlive.Get(r.httpURL + "/v1/account") //nolint:noctx // bounded by the client timeout
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+	assert.Equal(t, "127.0.0.1", testkit.Receive(t, keys))
+	require.NoError(t, r.stop(t))
+}

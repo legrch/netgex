@@ -29,9 +29,12 @@ func TestAddress(t *testing.T) {
 	known := NewAddress(func(*http.Request) (netip.Addr, bool) { return client, true })
 	unknown := NewAddress(func(*http.Request) (netip.Addr, bool) { return client, false })
 	invalid := NewAddress(func(*http.Request) (netip.Addr, bool) { return netip.Addr{}, true })
+	zoned := NewAddress(func(*http.Request) (netip.Addr, bool) { return netip.MustParseAddr("fe80::1%сеть"), true })
 	request := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
 	forged := metadata.Pairs(addressKey, "guess 198.51.100.1")
 	tcp := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 4711}
+
+	assert.Equal(t, []string{zoned.proof + " fe80::1"}, zoned.Annotate(t.Context(), request).Get(addressKey))
 
 	for name, tt := range map[string]struct {
 		address *Address
@@ -43,6 +46,7 @@ func TestAddress(t *testing.T) {
 		"with a forged value":    {known, metadata.Join(forged, known.Annotate(t.Context(), request)), tcp, "203.0.113.7"},
 		"unknown to the gateway": {unknown, unknown.Annotate(t.Context(), request), tcp, clientaddr.Unknown},
 		"an invalid address":     {invalid, invalid.Annotate(t.Context(), request), tcp, clientaddr.Unknown},
+		"a zone":                 {zoned, zoned.Annotate(t.Context(), request), tcp, "fe80::/64"},
 		"direct":                 {known, metadata.MD{}, tcp, "192.0.2.1"},
 		"direct and forged":      {known, forged, tcp, "192.0.2.1"},
 		"by another gateway":     {known, unknown.Annotate(t.Context(), request), tcp, "192.0.2.1"},

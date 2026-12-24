@@ -37,7 +37,7 @@ func NewAddress(source clientaddr.Source) *Address {
 func (a *Address) Annotate(_ context.Context, r *http.Request) metadata.MD {
 	text := ""
 	if addr, ok := a.source(r); ok && addr.IsValid() {
-		text = addr.String()
+		text = addr.Unmap().WithZone("").String() // a zone may be no text for metadata
 	}
 	return metadata.Pairs(addressKey, a.proof+" "+text)
 }

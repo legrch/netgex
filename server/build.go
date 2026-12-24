@@ -61,16 +61,16 @@ func (s *Server) gatewayOptions() []gateway.Option {
 	return opts
 }
 
-// appendAddress adds the optional address of the client: the interceptors that read it
-// and the option of the gateway that tells them.
-func (s *Server) appendAddress(
-	unary []grpc.UnaryServerInterceptor, stream []grpc.StreamServerInterceptor, opts []gateway.Option,
-) ([]grpc.UnaryServerInterceptor, []grpc.StreamServerInterceptor, []gateway.Option) {
+// withAddress returns the interceptors that read the optional address of the client, and
+// opts with what makes the gateway tell them.
+func (s *Server) withAddress(opts []gateway.Option) (
+	[]grpc.UnaryServerInterceptor, []grpc.StreamServerInterceptor, []gateway.Option,
+) {
 	if s.clientAddress == nil {
-		return unary, stream, opts
+		return nil, nil, opts
 	}
 	address := interceptor.NewAddress(s.clientAddress)
-	return append(unary, address.Unary), append(stream, address.Stream),
+	return []grpc.UnaryServerInterceptor{address.Unary}, []grpc.StreamServerInterceptor{address.Stream},
 		append(opts, gateway.WithMuxOptions(runtime.WithMetadata(address.Annotate)))
 }
 
@@ -97,10 +97,10 @@ func (s *Server) appendMapperAndDeadlines(
 func (s *Server) buildProcesses() *assembly {
 	processes := slices.Clone(s.processes)
 	publish := func(context.Context) {}
-	// The chain, outermost first: the outer recovery, request logging, the
-	// optional error mapper, the deadline policy, chained gRPC server options,
-	// telemetry, a middle recovery, the application's netgex interceptors, the
-	// inner recovery, and the handler.
+	// The chain, outermost first: the optional client address, the outer recovery,
+	// request logging, the optional error mapper, the deadline policy, chained gRPC
+	// server options, telemetry, a middle recovery, the application's netgex
+	// interceptors, the inner recovery, and the handler.
 	// Telemetry is ahead of the application's interceptors so that a call one of
 	// them rejects, an authentication interceptor's Unauthenticated, still gets
 	// its span and its metric. The middle recovery is there for the same reason
@@ -117,9 +117,9 @@ func (s *Server) buildProcesses() *assembly {
 	var stream []grpc.StreamServerInterceptor
 	registry := prometheus.NewRegistry()
 	// Interceptors in outerUnary and outerStream run before any the caller
-	// passed as a server option
-	var outerUnary []grpc.UnaryServerInterceptor
-	var outerStream []grpc.StreamServerInterceptor
+	// passed as a server option. The address of the client comes first of all: the
+	// panic handler and the log handler, which the outer recovery calls, get it too
+	outerUnary, outerStream, gatewayOptions := s.withAddress(s.gatewayOptions())
 
 	// registered hooks learn which methods the gRPC server serves
 	var registered []func(map[string]grpc.ServiceInfo)
@@ -156,12 +156,8 @@ func (s *Server) buildProcesses() *assembly {
 		outerStream = append(outerStream, recovery.OutermostStream())
 	}
 
-	// The address of the client is there for everything from here on, the log
-	// handler of the application included
-	outerUnary, outerStream, gatewayOptions := s.appendAddress(outerUnary, outerStream, s.gatewayOptions())
-
-	// Request logging comes right after the outer recovery, but for the address, so it
-	// records the code the caller receives
+	// Request logging comes right after the outer recovery, so it records the code
+	// the caller receives
 	if s.cfg.RequestLogging {
 		logErrors := interceptor.LogErrors{Enabled: s.requestLogErrors, NoRefusals: s.requestLogNoRefusals}
 		outerUnary = append(outerUnary, interceptor.UnaryLogging(s.logger, logErrors))
