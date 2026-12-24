@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `scheduler.Scheduler.Shutdown` no longer keeps a processor core busy while it waits for a job to return.
+
 ## [1.11.0] - 2026-12-24
 
 ### Changed

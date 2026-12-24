@@ -30,7 +30,15 @@ var errJobExitedWithoutReturning = errors.New("job exited without returning")
 const unlockTimeout = 5 * time.Second
 
 func (s *Scheduler) runJob(ctx context.Context, job Job) {
-	admissionCtx := s.runContext()
+	admissionCtx, ok := s.beginRun()
+	if !ok {
+		return
+	}
+	defer s.runs.Done()
+	// gocron ends ctx only after the runs have ended; Shutdown has to end it first.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(s.stopping, cancel)()
 	if !s.isAdmitted(ctx, admissionCtx) {
 		return
 	}
@@ -105,7 +113,7 @@ func (s *Scheduler) isAdmitted(ctx, admissionCtx context.Context) bool {
 	return !s.admissionClosed.Load() && ctx.Err() == nil && (admissionCtx == nil || admissionCtx.Err() == nil)
 }
 
-// jobContext is the context a job runs in: ctx, which gocron ends at shutdown, or with
+// jobContext is the context a job runs in: ctx, which ends when Shutdown begins, or with
 // WithRunContext one from the context of Run that ends with ctx too.
 func (s *Scheduler) jobContext(ctx, runCtx context.Context) (context.Context, context.CancelFunc) {
 	if !s.jobsInRunContext || runCtx == nil {
@@ -119,10 +127,16 @@ func (s *Scheduler) jobContext(ctx, runCtx context.Context) (context.Context, co
 	}
 }
 
-func (s *Scheduler) runContext() context.Context {
+// beginRun counts a run in, for Shutdown to wait for, and returns the context of Run. It refuses a run
+// once Shutdown has begun. The caller of a run that was not refused calls s.runs.Done at its end.
+func (s *Scheduler) beginRun() (context.Context, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.runCtx
+	if s.isStopping() {
+		return nil, false
+	}
+	s.runs.Add(1)
+	return s.runCtx, true
 }
 
 func (s *Scheduler) invoke(ctx context.Context, job Job) (runResult, time.Duration) {
