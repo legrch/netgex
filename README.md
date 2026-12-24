@@ -469,8 +469,8 @@ os.Exit(commands.Run(ctx, os.Args[1:], os.Stdout, os.Stderr))
   otherwise the signal ends the process before it can say that the result was lost.
 
 A program with commands of its own puts them in a table, and one entry can hold the
-methods. Nothing is printed for an unknown command, so the usage and its exit code
-are yours:
+methods. For an unknown command `Dispatch` prints nothing and returns 0 and false, so
+the usage and its exit code are yours:
 
 ```go
 table, err := command.New( // fails for a name that comes twice
@@ -483,6 +483,11 @@ if err != nil {
 	return err
 }
 code, found := table.Dispatch(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+if !found {
+	fmt.Fprintln(os.Stderr, "usage: app serve | plan")
+	code = cli.Usage
+}
+os.Exit(code)
 ```
 
 `transports/grpc` serves whole services of the same server on gRPC, and through

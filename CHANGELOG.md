@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `rpc.Method.Call` and `CallJSON` no longer start a method when their context ended before it asked for its
   request, as when a call was cancelled while it waited in an interceptor. The transports over them follow.
+- `interceptors/deadline` no longer starts a method after its limit, as when an interceptor inside it took too long.
 - `cli.Commands.Run` reports a response that its writer took only a part of without an error, instead of exiting
   with 0.
 
