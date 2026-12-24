@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 
+	"github.com/legrch/netgex/clientaddr"
 	"github.com/legrch/netgex/config"
 	"github.com/legrch/netgex/internal/safe"
 	"github.com/legrch/netgex/server/internal/errjoin"
@@ -77,6 +78,7 @@ type Server struct {
 	gwServerMuxOptions           []runtime.ServeMuxOption
 	gwCORSEnabled                bool
 	gwCORSOptions                cors.Options
+	clientAddress                clientaddr.Source
 	telemetryEnabled             bool
 	healthServer                 *health.Server
 	readinessEnabled             bool

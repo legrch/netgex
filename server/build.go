@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
@@ -73,6 +74,19 @@ func (s *Server) gatewayOptions() []gateway.Option {
 	return opts
 }
 
+// withAddress returns the interceptors that read the optional address of the client, and
+// opts with what makes the gateway tell them.
+func (s *Server) withAddress(opts []gateway.Option) (
+	[]grpc.UnaryServerInterceptor, []grpc.StreamServerInterceptor, []gateway.Option,
+) {
+	if s.clientAddress == nil {
+		return nil, nil, opts
+	}
+	address := interceptor.NewAddress(s.clientAddress)
+	return []grpc.UnaryServerInterceptor{address.Unary}, []grpc.StreamServerInterceptor{address.Stream},
+		append(opts, gateway.WithMuxOptions(runtime.WithMetadata(address.Annotate)))
+}
+
 // diagnostics returns the servers for scrapes and profiles.
 func (s *Server) diagnostics(registry *prometheus.Registry) []Process {
 	metricsServer := metrics.NewServer(s.logger, s.cfg.MetricsAddress, s.cfg.CloseTimeout, registry)
@@ -86,8 +100,10 @@ func (s *Server) diagnostics(registry *prometheus.Registry) []Process {
 }
 
 // newGateway returns the gateway, which answers with ready unless it is nil.
-func (s *Server) newGateway(serving <-chan struct{}, ready *readiness.Readiness) *gateway.Server {
-	opts := append(s.gatewayOptions(), gateway.WithServing(serving))
+func (s *Server) newGateway(
+	opts []gateway.Option, serving <-chan struct{}, ready *readiness.Readiness,
+) *gateway.Server {
+	opts = append(opts, gateway.WithServing(serving))
 	if ready != nil {
 		opts = append(opts, gateway.WithReadiness(ready))
 	}
@@ -117,10 +133,10 @@ func (s *Server) appendMapperAndDeadlines(
 func (s *Server) buildProcesses() *assembly {
 	processes := slices.Clone(s.processes)
 	publish := func(context.Context) {}
-	// The chain, outermost first: the outer recovery, request logging, the
-	// optional error mapper, the deadline policy, chained gRPC server options,
-	// telemetry, a middle recovery, the application's netgex interceptors, the
-	// inner recovery, and the handler.
+	// The chain, outermost first: the optional client address, the outer recovery,
+	// request logging, the optional error mapper, the deadline policy, chained gRPC
+	// server options, telemetry, a middle recovery, the application's netgex
+	// interceptors, the inner recovery, and the handler.
 	// Telemetry is ahead of the application's interceptors so that a call one of
 	// them rejects, an authentication interceptor's Unauthenticated, still gets
 	// its span and its metric. The middle recovery is there for the same reason
@@ -137,9 +153,9 @@ func (s *Server) buildProcesses() *assembly {
 	var stream []grpc.StreamServerInterceptor
 	registry := prometheus.NewRegistry()
 	// Interceptors in outerUnary and outerStream run before any the caller
-	// passed as a server option
-	var outerUnary []grpc.UnaryServerInterceptor
-	var outerStream []grpc.StreamServerInterceptor
+	// passed as a server option. The address of the client comes first of all: the
+	// panic handler and the log handler, which the outer recovery calls, get it too
+	outerUnary, outerStream, gatewayOptions := s.withAddress(s.gatewayOptions())
 
 	// registered hooks learn which methods the gRPC server serves
 	var registered []func(map[string]grpc.ServiceInfo)
@@ -217,7 +233,7 @@ func (s *Server) buildProcesses() *assembly {
 	)
 
 	ready := s.newReadiness()
-	gatewayServer := s.newGateway(grpcServer.Serving(), ready)
+	gatewayServer := s.newGateway(gatewayOptions, grpcServer.Serving(), ready)
 
 	// Readiness stops after the gateway, which asks it, and before the processes of the
 	// application, which its checks may use

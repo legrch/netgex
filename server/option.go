@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 
+	"github.com/legrch/netgex/clientaddr"
 	"github.com/legrch/netgex/config"
 	"github.com/legrch/netgex/server/internal/errmap"
 	"github.com/legrch/netgex/server/internal/interceptor"
@@ -210,6 +211,23 @@ func WithGatewayCORS(options cors.Options) Option {
 	return func(s *Server) {
 		s.gwCORSEnabled = true
 		s.gwCORSOptions = options
+	}
+}
+
+// WithClientAddress puts the address a call came from in its context, for unary and
+// streaming calls: clientaddr.FromContext returns it, and clientaddr.Key what to count
+// a client by. For a call through the gateway source finds it in the HTTP request, and
+// for a direct gRPC call it is the other end of the connection. Pass
+// clientaddr.Forwarded(0) when there is no proxy in front of the gateway.
+//
+// The address is set before every interceptor but a single grpc.UnaryInterceptor or
+// grpc.StreamInterceptor passed as a server option. The gateway passes it to the gRPC
+// server in the metadata, with a secret that is made anew for every Run and that
+// methods do not see, so no client can choose it. An HTTP handler that a registrar
+// mounts on the gateway itself has the request, and can call source.
+func WithClientAddress(source clientaddr.Source) Option {
+	return func(s *Server) {
+		s.clientAddress = source
 	}
 }
 
