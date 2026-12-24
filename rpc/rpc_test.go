@@ -269,6 +269,24 @@ func TestCallAbandonedByAnInterceptor(t *testing.T) {
 	}
 }
 
+// A call that waited in an interceptor for too long does not start its method.
+func TestACancelledCallDoesNotStart(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	workspace, methods := serve(t, before(func(context.Context, connect.Spec) error {
+		cancel()
+		return nil
+	}))
+	decoded := false
+	_, err := methods["apply"].Call(ctx, nil, func(proto.Message) error { decoded = true; return nil })
+	if !errors.Is(err, context.Canceled) || decoded || workspace.Calls.Load() != 0 {
+		t.Errorf("Call() = %v, decoded: %v, ran %d times", err, decoded, workspace.Calls.Load())
+	}
+	// Not even its JSON is looked at.
+	if _, err := methods["apply"].CallJSON(ctx, nil, []byte(`{`)); !errors.Is(err, context.Canceled) || rpc.IsInvalidParams(err) {
+		t.Errorf("CallJSON() = %v", err)
+	}
+}
+
 // The transport reuses its buffer once CallJSON returned. A method that an
 // interceptor abandoned before it read the request must not read the next one.
 func TestNoRequestIsReadAfterTheCallEnded(t *testing.T) {

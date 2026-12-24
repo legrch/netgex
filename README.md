@@ -448,6 +448,10 @@ os.Exit(commands.Run(ctx, os.Args[1:], os.Stdout, os.Stderr))
 - `Method.CallJSON` calls a method with a protobuf JSON request, for a program
   with its own message loop such as JSON-RPC over a pipe. `rpc.IsInvalidParams`
   tells that the JSON was not a request and the method did not run.
+- `Method.Call` takes a decoder of your own instead. Until it has returned nil the
+  method has not started, so a loop can tell a call that was refused or cancelled
+  before the method from one with an unknown outcome.
+  [This test](tests/integration/jsonrpc/jsonrpc_test.go) is such a loop.
 - The error of the method comes back unchanged, and `errx.Find` tells whether the
   application classified it. Nothing here repeats a call. Whether an action took
   effect is for the application to say: after an error it did not classify, such

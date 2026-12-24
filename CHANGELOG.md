@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `rpc.Method.Call` and `CallJSON` no longer start a method when their context ended before it asked for its
+  request, as when a call was cancelled while it waited in an interceptor. The transports over them follow.
+
 ## [1.11.1] - 2026-12-24
 
 ### Fixed
