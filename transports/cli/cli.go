@@ -216,7 +216,10 @@ func write(stdout io.Writer, resp proto.Message) error {
 		return err
 	}
 	line.WriteByte('\n')
-	_, err = stdout.Write(line.Bytes())
+	n, err := stdout.Write(line.Bytes())
+	if err == nil && n != line.Len() {
+		err = io.ErrShortWrite
+	}
 	return err
 }
 

@@ -203,6 +203,28 @@ func TestRunReportsALostResult(t *testing.T) {
 	}
 }
 
+// shortWriter takes a part of a line and, against the contract of io.Writer, no error.
+type shortWriter struct{ writes int }
+
+func (w *shortWriter) Write(line []byte) (int, error) {
+	w.writes++
+	return len(line) - 1, nil
+}
+
+// A cut answer is a lost one, and neither the method nor the write is repeated.
+func TestRunReportsAShortWrite(t *testing.T) {
+	workspace, c := commands(t, map[string]string{"Apply": "apply"})
+	var stdout shortWriter
+	var stderr bytes.Buffer
+	code := c.Run(t.Context(), []string{"apply"}, &stdout, &stderr)
+	if code != cli.Failed || stderr.String() != "error: the command succeeded, but its result was not written\n" {
+		t.Errorf("Run() = %d, stderr %q", code, &stderr)
+	}
+	if workspace.Calls.Load() != 1 || stdout.writes != 1 {
+		t.Errorf("the method ran %d times, stdout was written %d times", workspace.Calls.Load(), stdout.writes)
+	}
+}
+
 // Any command line either runs the method once and prints one line of JSON, or
 // asks for help or is wrong and never reaches the method.
 func FuzzRun(f *testing.F) {
