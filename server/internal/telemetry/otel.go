@@ -27,11 +27,13 @@ func (s *Service) setupOTEL(ctx context.Context) error {
 	}
 
 	s.logger.Info("initializing OpenTelemetry provider",
-		"endpoint", cfg.Endpoint,
-		"protocol", cfg.Protocol,
 		"traces_enabled", cfg.TracesEnabled,
 		"metrics_enabled", cfg.MetricsEnabled,
 		"logs_enabled", cfg.LogsEnabled)
+
+	if protocol := strings.ToLower(cfg.Protocol); protocol != "" && !strings.HasPrefix(protocol, "http") {
+		s.logger.Warn("OTEL_PROTOCOL has no effect: OTLP goes over HTTP, whose usual port is 4318", "protocol", cfg.Protocol)
+	}
 
 	// Create common resource with service information
 	res, err := resource.New(ctx,
@@ -76,7 +78,10 @@ func (s *Service) setupOTELTracing(
 	headers map[string]string,
 ) (*sdktrace.TracerProvider, error) {
 	// Create HTTP exporter as the default
-	opts := traceExportOptions(cfg.Endpoint, cfg.Insecure)
+	opts, err := traceExportOptions(cfg.Endpoint, cfg.Insecure)
+	if err != nil {
+		return nil, err
+	}
 
 	// Add headers if provided
 	if len(headers) > 0 {
@@ -90,10 +95,7 @@ func (s *Service) setupOTELTracing(
 
 	// Create TracerProvider with the exporter
 	tp := sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(exporter,
-			sdktrace.WithMaxExportBatchSize(cfg.BatchSize),
-			sdktrace.WithBatchTimeout(cfg.BatchTimeout),
-		),
+		sdktrace.WithBatcher(exporter, batching(cfg.BatchSize, cfg.BatchTimeout)...),
 		sdktrace.WithResource(res),
 		sdktrace.WithSampler(sdktrace.TraceIDRatioBased(cfg.SampleRate)),
 	)
@@ -126,12 +128,9 @@ func (s *Service) setupOTELMetrics(
 	headers map[string]string,
 ) (*metric.MeterProvider, error) {
 	// Create HTTP exporter as the default
-	opts := []otlpmetrichttp.Option{
-		otlpmetrichttp.WithEndpoint(cfg.Endpoint),
-	}
-
-	if cfg.Insecure {
-		opts = append(opts, otlpmetrichttp.WithInsecure())
+	opts, err := metricExportOptions(cfg.Endpoint, cfg.Insecure)
+	if err != nil {
+		return nil, err
 	}
 
 	// Add headers if provided

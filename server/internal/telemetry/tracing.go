@@ -11,19 +11,6 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.21.0"
 )
 
-// traceExportOptions says where the spans go, and that they go as protobuf, as the
-// metrics do: the exporter of the spans alone would follow OTEL_EXPORTER_OTLP_PROTOCOL.
-func traceExportOptions(endpoint string, insecure bool) []otlptracehttp.Option {
-	opts := []otlptracehttp.Option{
-		otlptracehttp.WithEndpoint(endpoint),
-		otlptracehttp.WithEncoding(otlptracehttp.EncodingProtobuf),
-	}
-	if insecure {
-		opts = append(opts, otlptracehttp.WithInsecure())
-	}
-	return opts
-}
-
 // setupTracing configures distributed tracing based on the provided configuration
 func (s *Service) setupTracing(ctx context.Context) error {
 	cfg := s.config.Telemetry.Tracing
@@ -49,23 +36,16 @@ func (s *Service) setupTracing(ctx context.Context) error {
 
 	// Configure based on backend type
 	switch cfg.Backend {
-	case backendOTLP:
-		// Create OTLP exporter
-		exp, err := otlptracehttp.New(ctx, traceExportOptions(cfg.Endpoint, cfg.Insecure)...)
+	case backendOTLP, "jaeger": // Jaeger takes OTLP
+		opts, err := traceExportOptions(cfg.Endpoint, cfg.Insecure)
+		if err != nil {
+			return err
+		}
+		exporter, err = otlptracehttp.New(ctx, opts...)
 		if err != nil {
 			return fmt.Errorf("failed to create OTLP trace exporter: %w", err)
 		}
-		exporter = exp
-		s.logger.Info("initialized OTLP trace exporter", "endpoint", cfg.Endpoint)
-
-	case "jaeger":
-		// Jaeger now recommends using OTLP
-		exp, err := otlptracehttp.New(ctx, traceExportOptions(cfg.Endpoint, cfg.Insecure)...)
-		if err != nil {
-			return fmt.Errorf("failed to create OTLP trace exporter for Jaeger: %w", err)
-		}
-		exporter = exp
-		s.logger.Info("initialized OTLP trace exporter for Jaeger", "endpoint", cfg.Endpoint)
+		s.logger.Info("initialized OTLP trace exporter", "backend", cfg.Backend, "endpoint", cfg.Endpoint)
 
 	case backendNone:
 		s.logger.Info("tracing has no backend")
@@ -77,10 +57,7 @@ func (s *Service) setupTracing(ctx context.Context) error {
 
 	// Create TracerProvider with the exporter
 	tp := sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(exporter,
-			sdktrace.WithMaxExportBatchSize(cfg.BatchSize),
-			sdktrace.WithBatchTimeout(cfg.BatchTimeout),
-		),
+		sdktrace.WithBatcher(exporter, batching(cfg.BatchSize, cfg.BatchTimeout)...),
 		sdktrace.WithResource(res),
 		sdktrace.WithSampler(sdktrace.TraceIDRatioBased(cfg.SampleRate)),
 	)

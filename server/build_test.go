@@ -115,7 +115,7 @@ func (w worker) Shutdown(ctx context.Context) error {
 }
 
 // Processes stop in reverse order of their start: the HTTP gateway first, then
-// gRPC, telemetry and the application's own, and the diagnostic servers last.
+// gRPC, the application's own, telemetry, and the diagnostic servers last.
 func TestServer_StopOrder(t *testing.T) {
 	srv := NewServer(WithLogger(testkit.QuietLogger()), WithTelemetry(), WithPprof(true), WithProcesses(worker{}))
 
@@ -126,7 +126,7 @@ func TestServer_StopOrder(t *testing.T) {
 		names[len(processes)-1-i] = fmt.Sprintf("%T", processes[i])
 	}
 	assert.Equal(t, []string{
-		"*gateway.Server", "*grpc.Server", "*telemetry.Service", "server.worker", "*pprof.Server", "*metrics.Server",
+		"*gateway.Server", "*grpc.Server", "server.worker", "*telemetry.Service", "*pprof.Server", "*metrics.Server",
 	}, names)
 }
 

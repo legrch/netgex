@@ -69,6 +69,29 @@ func TestServer_OpenTelemetryRecordsCallSpans(t *testing.T) {
 	assert.True(t, c.saw(unaryMethod), "the call produced no span")
 }
 
+// What a process of the application records while it drains is sent too.
+func TestServer_SpansOfADrainingProcess(t *testing.T) {
+	restoreGlobals(t)
+
+	c := &collector{}
+	endpoint := httptest.NewServer(c)
+	t.Cleanup(endpoint.Close)
+
+	started := make(chan struct{})
+	r := start(t, server.WithTelemetry(), server.WithOTEL(endpoint.URL, true),
+		server.WithProcesses(server.NewWorker("sweep", func(ctx context.Context) error {
+			close(started)
+			<-ctx.Done()
+			_, span := otel.Tracer("app").Start(ctx, "last-item")
+			time.Sleep(50 * time.Millisecond) // past the stop of the servers
+			span.End()
+			return nil
+		})))
+	testkit.Receive(t, started)
+	require.NoError(t, r.stop(t))
+	assert.True(t, c.saw("last-item"))
+}
+
 // With the Prometheus backend, a call is counted under its method.
 func TestServer_CallMetrics(t *testing.T) {
 	r := start(t, server.WithMetricsBackend("prometheus", ""), server.WithServices(calls{func() error { return nil }}))

@@ -42,14 +42,10 @@ func (s *Service) setupMetrics(ctx context.Context) error {
 
 	case backendOTLP:
 		// Create OTLP metrics exporter
-		opts := []otlpmetrichttp.Option{
-			otlpmetrichttp.WithEndpoint(cfg.Endpoint),
+		opts, err := metricExportOptions(cfg.Endpoint, cfg.Insecure)
+		if err != nil {
+			return err
 		}
-
-		if cfg.Insecure {
-			opts = append(opts, otlpmetrichttp.WithInsecure())
-		}
-
 		exp, err := otlpmetrichttp.New(ctx, opts...)
 		if err != nil {
 			return fmt.Errorf("failed to create OTLP metric exporter: %w", err)

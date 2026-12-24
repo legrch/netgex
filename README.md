@@ -716,9 +716,10 @@ you, and an interceptor of your own sees the panic. Without one, the process end
 When the server starts to stop, the gRPC health service turns `NOT_SERVING`,
 then the context given to every process is canceled. The gateway drains first,
 then the gRPC server, each for up to `CLOSE_TIMEOUT`, and whatever is left is
-closed. Then the telemetry service stops, then the processes from
-`WithProcesses`, in the reverse order they were given, and the metrics and pprof servers stop last,
-so that metrics can be scraped and a profile taken while the application drains.
+closed, except a connection that an HTTP handler has hijacked, such as a WebSocket: its
+handler has to end it. Then the processes from `WithProcesses` stop, in the reverse order they were
+given, then the telemetry service, which sends what they recorded while they drained. The metrics and
+pprof servers stop last, so that metrics can be scraped and a profile taken while the application drains.
 Every process is stopped with a context of its own that allows `CLOSE_TIMEOUT`,
 so a slow drain does not leave it an expired one. Give the platform's kill timeout room for the worst case, about
 (N + 1) x `CLOSE_TIMEOUT` plus two seconds for each process, where N is the number

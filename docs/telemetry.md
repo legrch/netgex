@@ -31,7 +31,6 @@ export ENVIRONMENT=production
 export OTEL_ENABLED=true
 export OTEL_ENDPOINT=otel-collector:4318
 export OTEL_INSECURE=true
-export OTEL_PROTOCOL=http  # http or grpc
 export OTEL_HEADERS="Authorization=Basic $API_KEY"  # Optional headers
 export OTEL_TRACES_ENABLED=true
 export OTEL_METRICS_ENABLED=true
@@ -50,7 +49,7 @@ export TRACING_SAMPLE_RATE=0.1  # 10% sampling in production
 export METRICS_ENABLED=true
 export METRICS_BACKEND=prometheus  # Options: prometheus, otlp, none
 export METRICS_PATH=/metrics
-export METRICS_PORT=9091
+export METRICS_ADDRESS=:9091
 
 # Logging Configuration
 export LOGGING_ENABLED=true
@@ -60,19 +59,32 @@ export LOGGING_BACKEND=stdout  # global also makes the logger the default one of
 export PROFILING_ENABLED=true
 export PROFILING_BACKEND=pyroscope  # Options: pyroscope, pprof, none
 export PROFILING_ENDPOINT=http://pyroscope:4040
-export PROFILING_TYPES=cpu,heap  # Comma-separated list
+export PROFILING_TYPES=cpu,heap  # Also alloc, goroutine, mutex, block
 ```
+
+An OTLP endpoint is `host:port`, for which the `INSECURE` setting selects `http` or `https`,
+or a URL with either, which may have a path before `/v1/traces` and `/v1/metrics`, but no
+user or query: credentials go in the headers. An
+`http://` URL with `INSECURE=false` stops the start. OTLP goes over HTTP, usually to port
+4318, never over gRPC. A Pyroscope endpoint is a URL, which may
+have a user and a password for basic authentication: `https://user:token@host`.
+For the `mutex` and `block` profiles, turn the sampling on in the application with
+`runtime.SetMutexProfileFraction` and `runtime.SetBlockProfileRate`.
+
+The sample rate is a share of all traces, chosen by the ID of the trace. The decision of
+the caller is not followed, as anyone could make it: services that share traces need
+the same rate for whole ones.
 
 ### Using Server Options
 
 ```go
 // Basic usage - enable all telemetry with default settings
-srv := server.New(
+srv := server.NewServer(
     server.WithTelemetry(),
 )
 
 // Advanced usage - configure specific backends (legacy approach)
-srv := server.New(
+srv := server.NewServer(
     server.WithTelemetry(),
     server.WithTracingBackend("otlp", "otel-collector:4318"),
     server.WithMetricsBackend("prometheus", ""),
@@ -80,7 +92,7 @@ srv := server.New(
 )
 
 // OpenTelemetry unified approach (preferred)
-srv := server.New(
+srv := server.NewServer(
     server.WithTelemetry(),
     server.WithOTEL("otel-collector:4318", true),  // endpoint, insecure
     server.WithProfilingBackend("pprof", ""),  // Profiling is configured separately
@@ -157,11 +169,12 @@ docker-compose up
 
 Configuration:
 ```go
-srv := server.New(
+srv := server.NewServer(
     // Cloud endpoints
-    server.WithTracingBackend("otlp", "tempo-us-central1.grafana.net:4318"),
-    server.WithMetricsBackend("otlp", "prometheus-us-central1.grafana.net:4318"),
-    server.WithProfilingBackend("pyroscope", "profiles-prod-006.grafana.net:4040"),
+    // The OTLP address of your stack; OTEL_EXPORTER_OTLP_HEADERS has its credentials.
+    // Say https: a host and a port alone would go without TLS.
+    server.WithTracingBackend("otlp", "https://otlp-gateway-prod-us-central-0.grafana.net/otlp"),
+    server.WithMetricsBackend("otlp", "https://otlp-gateway-prod-us-central-0.grafana.net/otlp"),
 )
 ```
 
@@ -183,7 +196,7 @@ Example:
 logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
 // Telemetry will respect and enhance your logger
-srv := server.New(
+srv := server.NewServer(
     server.WithLogger(logger),
     server.WithTelemetry(),
 )
@@ -226,7 +239,7 @@ The server splash screen shows active telemetry backends:
 ### Development
 
 ```go
-srv := server.New(
+srv := server.NewServer(
     server.WithTelemetry(),
     server.WithTracingBackend("otlp", "otel-collector:4318"),
     server.WithMetricsBackend("prometheus", ""),
@@ -237,20 +250,21 @@ srv := server.New(
 ### Production (Grafana Cloud)
 
 ```go
-srv := server.New(
+srv := server.NewServer(
     server.WithTelemetry(),
-    server.WithTracingBackend("otlp", "tempo-us-central1.grafana.net:4318"),
-    server.WithMetricsBackend("otlp", "prometheus-us-central1.grafana.net:4318"),
-    server.WithProfilingBackend("pyroscope", "profiles-prod-006.grafana.net:4040"),
+    // The OTLP address of your stack; OTEL_EXPORTER_OTLP_HEADERS has its credentials.
+    // Say https: a host and a port alone would go without TLS.
+    server.WithTracingBackend("otlp", "https://otlp-gateway-prod-us-central-0.grafana.net/otlp"),
+    server.WithMetricsBackend("otlp", "https://otlp-gateway-prod-us-central-0.grafana.net/otlp"),
 )
 ```
 
 ### Production (Self-hosted)
 
 ```go
-srv := server.New(
+srv := server.NewServer(
     server.WithTelemetry(),
-    server.WithTracingBackend("otlp", "tempo:4317"),
+    server.WithTracingBackend("otlp", "tempo:4318"),
     server.WithMetricsBackend("prometheus", ""),
     server.WithProfilingBackend("pyroscope", "http://pyroscope:4040"),
 )

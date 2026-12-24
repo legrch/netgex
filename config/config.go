@@ -105,11 +105,12 @@ type TracingConfig struct {
 
 // MetricsConfig configures metrics collection
 type MetricsConfig struct {
-	Enabled   bool   `envconfig:"METRICS_ENABLED" default:"false"`
-	Backend   string `envconfig:"METRICS_BACKEND" default:"prometheus"` // "prometheus", "otlp", "none"
-	Endpoint  string `envconfig:"METRICS_ENDPOINT" default:"localhost:4318"`
-	Insecure  bool   `envconfig:"METRICS_INSECURE" default:"true"`
-	Path      string `envconfig:"METRICS_PATH" default:"/metrics"`
+	Enabled  bool   `envconfig:"METRICS_ENABLED" default:"false"`
+	Backend  string `envconfig:"METRICS_BACKEND" default:"prometheus"` // "prometheus", "otlp", "none"
+	Endpoint string `envconfig:"METRICS_ENDPOINT" default:"localhost:4318"`
+	Insecure bool   `envconfig:"METRICS_INSECURE" default:"true"`
+	Path     string `envconfig:"METRICS_PATH" default:"/metrics"`
+	// Port has no effect: Config.MetricsAddress is where the metrics are served
 	Port      int    `envconfig:"METRICS_PORT" default:"9091"`
 	Namespace string `envconfig:"METRICS_NAMESPACE" default:"netgex"`
 }
@@ -137,16 +138,22 @@ type ProfilingConfig struct {
 	Endpoint string `envconfig:"PROFILING_ENDPOINT" default:"http://localhost:4040"`
 	// SampleRate has no effect: the profiler always samples 100 times a second
 	SampleRate float64 `envconfig:"PROFILING_SAMPLE_RATE" default:"1.0"`
-	Types      string  `envconfig:"PROFILING_TYPES" default:"cpu,heap"` // Comma-separated: "cpu,heap,goroutine,mutex,block"
+	// Types are the profiles to send. For "mutex" and "block" the application turns the
+	// sampling on itself, with runtime.SetMutexProfileFraction and SetBlockProfileRate.
+	Types string `envconfig:"PROFILING_TYPES" default:"cpu,heap"` // Comma-separated: "cpu,heap,goroutine,mutex,block"
 }
 
 // OTELConfig configures OpenTelemetry as a unified observability provider
 type OTELConfig struct {
-	Enabled  bool   `envconfig:"OTEL_ENABLED" default:"false"`
+	Enabled bool `envconfig:"OTEL_ENABLED" default:"false"`
+	// Endpoint, like those of tracing and metrics with OTLP, is host:port, for which
+	// Insecure selects http or https, or a URL with either. The path of a signal, such as
+	// /v1/traces, is added to that of the URL. An http URL needs Insecure too.
 	Endpoint string `envconfig:"OTEL_ENDPOINT" default:"localhost:4318"`
 	Insecure bool   `envconfig:"OTEL_INSECURE" default:"true"`
-	Headers  string `envconfig:"OTEL_HEADERS" default:""`      // Format: "key1=value1,key2=value2"
-	Protocol string `envconfig:"OTEL_PROTOCOL" default:"http"` // "http" or "grpc"
+	Headers  string `envconfig:"OTEL_HEADERS" default:""` // Format: "key1=value1,key2=value2"
+	// Protocol has no effect: OTLP is sent over HTTP
+	Protocol string `envconfig:"OTEL_PROTOCOL" default:"http"`
 
 	// Signal-specific configuration
 	TracesEnabled  bool          `envconfig:"OTEL_TRACES_ENABLED" default:"true"`

@@ -286,6 +286,33 @@ func providerContext(ctx context.Context) (context.Context, context.CancelFunc) 
 	return context.WithTimeout(context.WithoutCancel(ctx), grace)
 }
 
+// stopProfiler starts to stop the profiler, if there is one, and returns the channel of
+// the result. Stop takes no context and waits for an upload that may take half a minute:
+// it is left behind when the time of a provider is over.
+func (s *Service) stopProfiler(ctx context.Context) <-chan error {
+	// It panics when it is stopped twice, so one Shutdown takes it
+	s.mu.Lock()
+	profiler := s.profiler
+	s.profiler = nil
+	s.mu.Unlock()
+	if profiler == nil {
+		return nil
+	}
+	stopped, result := make(chan error, 1), make(chan error, 1)
+	go func() { stopped <- profiler.Stop() }()
+	go func() {
+		limited, cancel := providerContext(ctx)
+		defer cancel()
+		select {
+		case err := <-stopped:
+			result <- err
+		case <-limited.Done():
+			result <- limited.Err()
+		}
+	}()
+	return result
+}
+
 // Shutdown gracefully terminates telemetry components
 func (s *Service) Shutdown(ctx context.Context) error {
 	// First the process-wide providers of this service are retired: the rollback
@@ -311,18 +338,15 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		}
 	}
 
+	// The profiler stops at the same time, so that it does not add to their time
+	profilerStopped := s.stopProfiler(ctx)
+
 	stop("trace provider", s.tracer)
 	stop("meter provider", s.meter)
 	stop("OTEL provider", s.otelProvider)
 
-	// Shutdown profiler
-	// It panics when it is stopped twice, so one Shutdown takes it
-	s.mu.Lock()
-	profiler := s.profiler
-	s.profiler = nil
-	s.mu.Unlock()
-	if profiler != nil {
-		if err := profiler.Stop(); err != nil {
+	if profilerStopped != nil {
+		if err := <-profilerStopped; err != nil {
 			errs = append(errs, fmt.Errorf("profiler shutdown: %w", err))
 		}
 	}

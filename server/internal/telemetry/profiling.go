@@ -2,12 +2,17 @@ package telemetry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strings"
 
 	"github.com/grafana/pyroscope-go"
 )
+
+// errProfilingEndpoint does not repeat the endpoint, which may have a password in it.
+var errProfilingEndpoint = errors.New("the profiling endpoint must be a URL with http or https, such as http://localhost:4040")
 
 // samplesPerUnit converts the configured sample rate to a sampling frequency
 const samplesPerUnit = 100
@@ -23,14 +28,23 @@ func (s *Service) setupProfiling(_ context.Context) error {
 
 	switch cfg.Backend {
 	case "pyroscope", "phlare":
-		// Configure Pyroscope profiler
+		endpoint, err := url.Parse(cfg.Endpoint)
+		if err != nil || endpoint.Host == "" || !overHTTP(endpoint) {
+			return errProfilingEndpoint
+		}
+		// The profiler logs the address, which must not have the password in it
+		password, _ := endpoint.User.Password()
+		user := endpoint.User.Username()
+		endpoint.User = nil
 		profileTypes := parseProfileTypes(cfg.Types)
 
 		profiler, err := pyroscope.Start(pyroscope.Config{
-			ApplicationName: s.config.ServiceName,
-			ServerAddress:   cfg.Endpoint,
-			Logger:          newPyroscopeLogger(s.logger),
-			ProfileTypes:    profileTypes,
+			ApplicationName:   s.config.ServiceName,
+			ServerAddress:     endpoint.String(),
+			BasicAuthUser:     user,
+			BasicAuthPassword: password,
+			Logger:            newPyroscopeLogger(s.logger),
+			ProfileTypes:      profileTypes,
 			Tags: map[string]string{
 				"version":     s.config.ServiceVersion,
 				"environment": s.config.Environment,
@@ -44,7 +58,7 @@ func (s *Service) setupProfiling(_ context.Context) error {
 
 		s.profiler = profiler
 		s.logger.Info("pyroscope profiler initialized",
-			"endpoint", cfg.Endpoint,
+			"endpoint", endpoint.String(),
 			"types", cfg.Types)
 
 	case "pprof":

@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-24
+
+### Changed
+- The telemetry service stops after the processes of the application, not before them: what they record
+  while they drain is sent. A server with telemetry prepares it before them too.
+- An endpoint of telemetry that could not work stops the start: a Pyroscope one that is no URL, an OTLP one
+  with another scheme than `http` or `https`, a user or a query in it, and an `http://` one with the insecure
+  setting off. Before, the server started and sent nothing.
+- An empty OTLP endpoint, as in a configuration built by hand, is `localhost:4318`.
+
+### Added
+- An OTLP endpoint can be a URL, with a path before the one of the signal, such as `https://host/otlp`.
+
+### Fixed
+- `OTEL_INSECURE=false`, `TRACING_INSECURE=false` and `METRICS_INSECURE=false` always mean `https`. An
+  `OTEL_EXPORTER_OTLP_ENDPOINT` with `http://` in the environment, which the SDK reads, turned it off, and the
+  headers with the credentials went in plain text. A redirect to `http` is refused. The path of the variable
+  is no longer added to the endpoint either.
+- A batch timeout of zero, as in a configuration built by hand, no longer keeps a processor core busy, and a
+  negative batch size no longer panics.
+- The temporary files of a multipart upload are removed after a handler of the gateway, and after any behind
+  `httpx.LimitBody`. They stayed for good.
+- The log no longer has the user and the password of a Pyroscope endpoint.
+- A Pyroscope server that hangs no longer holds the stop of telemetry past its time.
+- `OTEL_PROTOCOL=grpc`, which never had an effect, is reported in the log. The documentation says so of
+  `METRICS_PORT` too, what the mutex and block profiles need and that sampling does not follow the caller.
+- The examples in the documentation compile, and those in `examples` wait for the server to stop.
+
 ## [1.10.1] - 2026-12-24
 
 ### Changed

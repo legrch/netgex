@@ -46,7 +46,7 @@ export PROFILING_ENDPOINT=http://pyroscope:4040
 ### Using Server Options
 
 ```go
-srv := server.New(
+srv := server.NewServer(
     // Core server options
     server.WithConfig(cfg),
     server.WithLogger(logger),
@@ -69,8 +69,8 @@ srv := server.New(
   - Compatible with Tempo, Jaeger, or any OTLP-compatible backend
   - Example: `WithTracingBackend("otlp", "otel-collector:4318")`
 
-- **Jaeger**: Legacy tracing (direct)
-  - Example: `WithTracingBackend("jaeger", "http://jaeger:14268/api/traces")`
+- **Jaeger**: OTLP to Jaeger, which takes it on port 4318
+  - Example: `WithTracingBackend("jaeger", "jaeger:4318")`
 
 ### Metrics Backends
 
@@ -153,7 +153,7 @@ cfg := config.NewConfig()
 // Tracing configuration
 cfg.Telemetry.Tracing.Enabled = true
 cfg.Telemetry.Tracing.Backend = "otlp"
-cfg.Telemetry.Tracing.Endpoint = "tempo-us-central1.grafana.net:4318"
+cfg.Telemetry.Tracing.Endpoint = "https://otlp-gateway-prod-us-central-0.grafana.net/otlp"
 cfg.Telemetry.Tracing.SampleRate = 0.1
 cfg.Telemetry.Tracing.Insecure = false
 cfg.Telemetry.Tracing.BatchSize = 100
@@ -172,7 +172,7 @@ cfg.Telemetry.Profiling.Endpoint = "http://pyroscope:4040"
 cfg.Telemetry.Profiling.SampleRate = 1.0
 cfg.Telemetry.Profiling.Types = "cpu,heap,goroutine"
 
-srv := server.New(
+srv := server.NewServer(
     server.WithConfig(cfg),
     server.WithTelemetry(),
 )
@@ -183,10 +183,11 @@ srv := server.New(
 For production use with Grafana Cloud:
 
 ```go
-srv := server.New(
-    server.WithTracingBackend("otlp", "tempo-us-central1.grafana.net:4318"),
-    server.WithMetricsBackend("otlp", "prometheus-us-central1.grafana.net:4318"),
-    server.WithProfilingBackend("pyroscope", "profiles-prod-006.grafana.net:4040"),
+srv := server.NewServer(
+    // The OTLP address of your stack; OTEL_EXPORTER_OTLP_HEADERS has its credentials.
+    // Say https: a host and a port alone would go without TLS.
+    server.WithTracingBackend("otlp", "https://otlp-gateway-prod-us-central-0.grafana.net/otlp"),
+    server.WithMetricsBackend("otlp", "https://otlp-gateway-prod-us-central-0.grafana.net/otlp"),
 )
 ```
 
@@ -195,8 +196,8 @@ srv := server.New(
 For self-hosted production:
 
 ```go
-srv := server.New(
-    server.WithTracingBackend("otlp", "tempo.monitoring:4317"),
+srv := server.NewServer(
+    server.WithTracingBackend("otlp", "tempo.monitoring:4318"),
     server.WithMetricsBackend("prometheus", ""),
     server.WithProfilingBackend("pyroscope", "http://pyroscope.monitoring:4040"),
 )

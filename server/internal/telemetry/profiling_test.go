@@ -1,13 +1,16 @@
 package telemetry
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	pyroscope "github.com/grafana/pyroscope-go"
 	"github.com/prometheus/client_golang/prometheus"
@@ -94,11 +97,70 @@ func TestService_BackendNone(t *testing.T) {
 }
 
 func TestService_ProfilerThatCannotStartFailsPreRun(t *testing.T) {
-	s := profilingService(t, "pyroscope", "http://[::1") // not a URL
-	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+	for _, endpoint := range []string{"http://[::1", "localhost:4040", "", "ftp://user:secret@host"} {
+		s := profilingService(t, "pyroscope", endpoint)
+		err := s.PreRun(context.Background())
+		require.ErrorIs(t, err, errProfilingEndpoint, endpoint)
+		assert.NotContains(t, err.Error(), "secret")
+		assert.Nil(t, s.profiler)
+		require.NoError(t, s.Shutdown(context.Background()))
+	}
+}
 
-	require.ErrorContains(t, s.PreRun(context.Background()), "failed to start pyroscope profiler")
-	assert.Nil(t, s.profiler)
+// The credentials of the URL go with an upload, and not into the log.
+func TestService_ProfilerCredentials(t *testing.T) {
+	credentials := make(chan string, 16)
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		user, password, _ := r.BasicAuth()
+		select {
+		case credentials <- user + " " + password:
+		default:
+		}
+	}))
+	t.Cleanup(server.Close)
+	s := profilingService(t, "pyroscope", strings.Replace(server.URL, "http://", "http://user:s%2Fcret@", 1))
+	var lines bytes.Buffer
+	s.logger = slog.New(slog.NewTextHandler(&lines, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	require.NoError(t, s.PreRun(context.Background()))
+	profiler, ok := s.profiler.(*pyroscope.Profiler)
+	require.True(t, ok)
+	profiler.Flush(true)
+	assert.Equal(t, "user s/cret", testkit.Receive(t, credentials))
+	require.NoError(t, s.Shutdown(context.Background()))
+	assert.Contains(t, lines.String(), "endpoint="+server.URL)
+	assert.NotContains(t, lines.String(), "cret")
+}
+
+type stuckProvider struct{}
+
+func (stuckProvider) Shutdown(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+
+// The server waits for the close timeout and two seconds: a profiler that hangs too must
+// not take more than the providers do.
+func TestService_StopHasOneBudget(t *testing.T) {
+	profiler := &countingProfiler{entered: make(chan struct{}), released: make(chan struct{})}
+	t.Cleanup(func() { close(profiler.released) })
+	s := profilingService(t, "none", "")
+	s.tracer, s.meter, s.profiler = stuckProvider{}, stuckProvider{}, profiler
+	const closeTimeout = 1100 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+	defer cancel()
+	begin := time.Now()
+	require.ErrorContains(t, s.Shutdown(ctx), "profiler shutdown")
+	assert.Less(t, time.Since(begin), closeTimeout+shutdownGrace+shutdownGrace/2)
+}
+
+// The profiler takes no context, and an upload may hang.
+func TestService_StopDoesNotWaitForAStuckProfiler(t *testing.T) {
+	profiler := &countingProfiler{entered: make(chan struct{}), released: make(chan struct{})}
+	t.Cleanup(func() { close(profiler.released) })
+	s := profilingService(t, "none", "")
+	s.profiler = profiler
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // which leaves the grace
+	err := s.Shutdown(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorContains(t, err, "profiler shutdown")
 }
 
 type countingProfiler struct {
