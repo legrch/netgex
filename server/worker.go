@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"sync"
+
+	"github.com/legrch/netgex/server/internal/errjoin"
 )
 
 // Worker is a Process made of one function. Create it with NewWorker, and use a new one
@@ -60,7 +62,8 @@ func (w *Worker) Run(ctx context.Context) error {
 
 	defer close(w.done)
 	if err := w.run(ctx); err != nil {
-		return fmt.Errorf("worker %q: %w", w.name, err)
+		// Its text is asked for after the server has begun to stop
+		return errjoin.Wrap(fmt.Sprintf("worker %q", w.name), err)
 	}
 	return nil
 }

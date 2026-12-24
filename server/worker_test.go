@@ -67,3 +67,20 @@ func TestWorker_StoppedBeforeItRuns(t *testing.T) {
 	require.NoError(t, w.Shutdown(t.Context()))
 	require.NoError(t, w.Run(t.Context()))
 }
+
+// slowText is an error whose text waits for something.
+type slowText struct{ ready <-chan struct{} }
+
+func (e slowText) Error() string { <-e.ready; return "slow" }
+
+func TestWorker_DoesNotAskAFailureForItsText(t *testing.T) {
+	w := NewWorker("sweep", func(ctx context.Context) error { return slowText{ctx.Done()} })
+	done := make(chan error, 1)
+	go func() { done <- w.Run(t.Context()) }()
+	select {
+	case err := <-done:
+		require.EqualError(t, err, `worker "sweep": slow`)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the failure is not reported")
+	}
+}

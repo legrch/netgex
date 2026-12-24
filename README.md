@@ -790,7 +790,9 @@ never learns the cause: it is logged, with the name of the check, as `not ready`
 checks run at the same time and get two seconds together. All who ask at the moment
 share one run, and its answer is given again for a second and a half, so a public path
 costs the database at most one check in that time. A check that ignores its context
-is not started again until it returns. Route traffic by `/readyz`, and restart the
+is not started again until it returns. The stop ends the context of the checks and
+waits for them, for up to two seconds, before it stops the processes from
+`WithProcesses`, so a check may use one. Route traffic by `/readyz`, and restart the
 process by `/health`: a restart does not bring a database back.
 
 ### Request log

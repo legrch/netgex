@@ -149,23 +149,61 @@ func TestReady_StuckCheck(t *testing.T) {
 	})
 }
 
+// A check that passes after its time has failed, whoever looks at the result and when.
+func TestReady_LateCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := New(testkit.QuietLogger())
+		c := &check{Check: Check{"database", func(ctx context.Context) error { <-ctx.Done(); return nil }}}
+		ctx, cancel := context.WithTimeout(t.Context(), Timeout)
+		defer cancel()
+		results := make(chan result, 1)
+		r.runCheck(ctx, 0, c, results)
+		assert.ErrorIs(t, (<-results).err, context.DeadlineExceeded)
+	})
+}
+
 func TestStop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		var log bytes.Buffer
 		var runs atomic.Int32
-		r := New(testkit.QuietLogger(), Check{"database", func(context.Context) error {
+		returned := false
+		r := New(slog.New(slog.NewTextHandler(&log, nil)), Check{"database", func(ctx context.Context) error {
 			runs.Add(1)
-			time.Sleep(time.Second)
-			return nil
+			<-ctx.Done()
+			time.Sleep(time.Second) // to clean up
+			returned = true
+			return ctx.Err()
 		}})
 		waiting := make(chan bool, 1)
 		go func() { waiting <- r.Ready(t.Context()) }()
 		synctest.Wait()
 
-		r.Stop()
+		start := time.Now()
 		r.Stop()
 		require.False(t, <-waiting, "whoever waits is told at once")
-		time.Sleep(time.Minute)
+		assert.Zero(t, time.Since(start))
+		require.NoError(t, r.Shutdown(t.Context()))
+		assert.True(t, returned, "what the check uses may be closed now")
 		assert.False(t, r.Ready(t.Context()))
 		assert.EqualValues(t, 1, runs.Load(), "nothing is checked after the stop")
+		assert.Empty(t, log.String(), "the stop is no failure of the check")
+	})
+}
+
+func TestShutdown_StuckCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var log bytes.Buffer
+		release := make(chan struct{})
+		r := New(slog.New(slog.NewTextHandler(&log, nil)), Check{"database", func(context.Context) error { <-release; return nil }})
+		require.NoError(t, r.PreRun(t.Context()))
+		require.NoError(t, r.Run(t.Context()))
+		go r.Ready(t.Context())
+		synctest.Wait()
+
+		start := time.Now()
+		require.NoError(t, r.Shutdown(t.Context()))
+		assert.Equal(t, Timeout, time.Since(start))
+		assert.Contains(t, log.String(), "still running after the stop")
+		close(release)
 	})
 }

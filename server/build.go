@@ -73,15 +73,25 @@ func (s *Server) gatewayOptions() []gateway.Option {
 	return opts
 }
 
-// newGateway returns the gateway and the readiness it answers with, which is nil
-// without WithReadiness.
-func (s *Server) newGateway(serving <-chan struct{}) (*gateway.Server, *readiness.Readiness) {
+// diagnostics returns the servers for scrapes and profiles.
+func (s *Server) diagnostics(registry *prometheus.Registry) []Process {
+	metricsServer := metrics.NewServer(s.logger, s.cfg.MetricsAddress, s.cfg.CloseTimeout, registry)
+	if tm := s.cfg.Telemetry.Metrics; s.telemetryEnabled && tm.Enabled && tm.Backend == "prometheus" {
+		metricsServer.Mount(tm.Path)
+	}
+	if !s.cfg.PprofEnabled {
+		return []Process{metricsServer}
+	}
+	return []Process{metricsServer, pprof.NewServer(s.logger, s.cfg.PprofAddress)}
+}
+
+// newGateway returns the gateway, which answers with ready unless it is nil.
+func (s *Server) newGateway(serving <-chan struct{}, ready *readiness.Readiness) *gateway.Server {
 	opts := append(s.gatewayOptions(), gateway.WithServing(serving))
-	ready := s.newReadiness()
 	if ready != nil {
 		opts = append(opts, gateway.WithReadiness(ready))
 	}
-	return gateway.NewServer(s.logger, s.cfg.CloseTimeout, s.cfg.GRPCAddress, s.cfg.HTTPAddress, opts...), ready
+	return gateway.NewServer(s.logger, s.cfg.CloseTimeout, s.cfg.GRPCAddress, s.cfg.HTTPAddress, opts...)
 }
 
 // appendMapperAndDeadlines adds the optional error mapper and, inside it, the
@@ -206,27 +216,22 @@ func (s *Server) buildProcesses() *assembly {
 		grpcserver.WithOptions(serverOptions...),
 	)
 
-	gatewayServer, ready := s.newGateway(grpcServer.Serving())
+	ready := s.newReadiness()
+	gatewayServer := s.newGateway(grpcServer.Serving(), ready)
 
-	// Initialize metrics server
-	metricsServer := metrics.NewServer(s.logger, s.cfg.MetricsAddress, s.cfg.CloseTimeout, registry)
-	if tm := s.cfg.Telemetry.Metrics; s.telemetryEnabled && tm.Enabled && tm.Backend == "prometheus" {
-		metricsServer.Mount(tm.Path)
+	// Readiness stops after the gateway, which asks it, and before the processes of the
+	// application, which its checks may use
+	if ready != nil {
+		processes = append(processes, ready)
 	}
-
 	processes = append(processes, grpcServer, gatewayServer)
 
 	// Processes stop in reverse order, so the diagnostic servers, which are first
 	// here, stop last: a scrape or a profile of a server that is draining is
 	// when it is most wanted. Telemetry stops before them, and has its last
 	// metrics exposed until then
-	diagnostics := []Process{metricsServer}
-	if s.cfg.PprofEnabled {
-		diagnostics = append(diagnostics, pprof.NewServer(s.logger, s.cfg.PprofAddress))
-	}
-
 	return &assembly{
-		processes: append(diagnostics, processes...),
+		processes: append(s.diagnostics(registry), processes...),
 		health:    healthServer,
 		readiness: ready,
 		publish:   publish,

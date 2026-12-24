@@ -39,10 +39,13 @@ type Readiness struct {
 	checks []*check
 	now    func() time.Time
 
-	mu      sync.Mutex
-	last    *run
-	stopped chan struct{}
-	stop    sync.Once
+	// ctx ends with Stop, and with it that of every check
+	ctx  context.Context
+	stop context.CancelFunc
+
+	mu     sync.Mutex // Stop holds it, so no run starts after it
+	last   *run
+	active sync.WaitGroup // the runs, and the checks that outlive them
 }
 
 // check is a Check that never runs twice at a time, also when it outlives its run.
@@ -66,46 +69,78 @@ type result struct {
 // New returns a Readiness that writes the causes of a failure to the logger, which
 // must survive a panic of its handler.
 func New(logger *slog.Logger, checks ...Check) *Readiness {
-	r := &Readiness{logger: logger, now: time.Now, stopped: make(chan struct{})}
+	r := &Readiness{logger: logger, now: time.Now}
+	r.ctx, r.stop = context.WithCancel(context.Background())
 	for _, c := range checks {
 		r.checks = append(r.checks, &check{Check: c})
 	}
 	return r
 }
 
-// Stop makes every answer from now on, also to those who wait for one, a no.
-func (r *Readiness) Stop() { r.stop.Do(func() { close(r.stopped) }) }
+// Stop makes every answer from now on, also to those who wait for one, a no, and ends
+// the context of the checks that run.
+func (r *Readiness) Stop() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stop()
+}
+
+// PreRun makes a Readiness a process of the server, for its Shutdown.
+func (*Readiness) PreRun(context.Context) error { return nil }
+
+// Run makes a Readiness a process of the server, for its Shutdown.
+func (*Readiness) Run(context.Context) error { return nil }
+
+// Shutdown waits for the checks that still run, so that what they use can be closed
+// after it. One that ignores its context is waited for no longer than Timeout.
+func (r *Readiness) Shutdown(ctx context.Context) error {
+	r.Stop()
+	done := make(chan struct{})
+	go func() {
+		r.active.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(Timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	for _, c := range r.checks {
+		if c.running.Load() {
+			r.logger.Warn("a readiness check is still running after the stop", "check", c.Name)
+		}
+	}
+	return nil
+}
 
 // Ready reports whether every check passes. The checks do not run in ctx: it only ends
 // the wait of this caller, as others may wait for the same run.
 func (r *Readiness) Ready(ctx context.Context) bool {
-	if r.isStopped() {
+	current := r.current()
+	if current == nil {
 		return false
 	}
-	current := r.current()
 	select {
 	case <-current.done:
-		return current.ready && !r.isStopped()
-	case <-r.stopped:
+		return current.ready && r.ctx.Err() == nil
+	case <-r.ctx.Done():
 		return false
 	case <-ctx.Done():
 		return false
 	}
 }
 
-func (r *Readiness) isStopped() bool {
-	select {
-	case <-r.stopped:
-		return true
-	default:
-		return false
-	}
-}
-
 // current returns the run under way or a recent one, and starts one if there is none.
+// It returns nil after Stop.
 func (r *Readiness) current() *run {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.ctx.Err() != nil {
+		return nil
+	}
 	if r.last != nil {
 		select {
 		case <-r.last.done:
@@ -118,8 +153,9 @@ func (r *Readiness) current() *run {
 	}
 	previous := r.last
 	r.last = &run{done: make(chan struct{})}
-	go r.do(r.last, previous)
-	return r.last
+	current := r.last
+	r.active.Go(func() { r.do(current, previous) })
+	return current
 }
 
 func (r *Readiness) do(current, previous *run) {
@@ -127,6 +163,10 @@ func (r *Readiness) do(current, previous *run) {
 	current.ready, current.at = len(failed) == 0, r.now()
 	close(current.done)
 
+	// A check that the stop has ended has not failed
+	if r.ctx.Err() != nil {
+		return
+	}
 	// Logged after the answer is given: the handler is code of the application
 	for i, err := range failed {
 		r.logger.Warn("not ready", "check", r.checks[i].Name, "error", err)
@@ -139,7 +179,7 @@ func (r *Readiness) do(current, previous *run) {
 // failures runs the checks at the same time and returns the errors by the index of the
 // check. A check that ignores its context is not waited for.
 func (r *Readiness) failures() map[int]error {
-	ctx, cancel := context.WithTimeout(context.Background(), Timeout)
+	ctx, cancel := context.WithTimeout(r.ctx, Timeout)
 	defer cancel()
 
 	failed := make(map[int]error)
@@ -150,7 +190,7 @@ func (r *Readiness) failures() map[int]error {
 			results <- result{i, errStillRunning}
 			continue
 		}
-		go func() { r.runCheck(ctx, i, c, results) }()
+		r.active.Go(func() { r.runCheck(ctx, i, c, results) })
 	}
 	for range r.checks {
 		select {
@@ -168,6 +208,9 @@ func (r *Readiness) failures() map[int]error {
 func (r *Readiness) runCheck(ctx context.Context, i int, c *check, results chan<- result) {
 	err := errNoReturn
 	defer func() {
+		if err == nil { // the time counts, and not when somebody looks at the result
+			err = ctx.Err()
+		}
 		c.running.Store(false)
 		results <- result{i, err}
 	}()
