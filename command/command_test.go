@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -57,8 +58,8 @@ func TestNewRefuses(t *testing.T) {
 			if err == nil || err.Error() != tt.want {
 				t.Errorf("New() = %v, want %s", err, tt.want)
 			}
-			if _, found := made.Dispatch([]string{"serve"}, nil, nil, nil); found {
-				t.Error("the refused table finds a command")
+			if !reflect.DeepEqual(made, command.Table{}) {
+				t.Errorf("New() returned %v with its error", made)
 			}
 		})
 	}

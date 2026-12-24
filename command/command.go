@@ -25,8 +25,9 @@ type Command struct {
 // finds nothing.
 type Table struct{ commands []Command }
 
-// New makes a table. It fails for a command without a name or without Run and for a
-// name that comes twice. It runs no command.
+// New makes a table of its own copy of commands. It fails for a command without a
+// name or without Run and for a name that comes twice, and then returns the zero
+// Table. It runs no command.
 func New(commands ...Command) (Table, error) {
 	seen := make(map[string]bool, len(commands))
 	for _, c := range commands {
@@ -45,7 +46,8 @@ func New(commands ...Command) (Table, error) {
 
 // Dispatch runs the command whose name is exactly args[0], the first argument after
 // the name of the program, and returns its exit code. The command gets args[1:]
-// itself and the very streams given here: nothing copies, wraps or closes them.
+// itself and the very streams given here, nil ones too: nothing copies, wraps or
+// closes them.
 //
 // When no command has the name, or there are no arguments, Dispatch returns 0 and
 // false and writes nothing, so the usage and its exit code are the program's own. It
