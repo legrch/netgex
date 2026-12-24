@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 
+	"github.com/legrch/netgex/clientaddr"
 	"github.com/legrch/netgex/config"
 	"github.com/legrch/netgex/server/internal/errmap"
 	"github.com/legrch/netgex/server/internal/interceptor"
@@ -157,7 +158,8 @@ type ErrorMapperConfig struct {
 	// with two %w) like one with a single unclassified cause: by the caller's
 	// context, then Unavailable when any cause is a context error, and Internal
 	// otherwise. Without it such an error is Unavailable "unavailable", whatever its
-	// causes. A classified error in a branch is not used in either case.
+	// causes. A classified error in a branch is not used in either case, while one
+	// around the several causes is: the error is answered by it, as any classified one.
 	InspectJoined bool
 }
 
@@ -201,7 +203,7 @@ func WithAdditionalGatewayMuxOptions(options ...runtime.ServeMuxOption) Option {
 }
 
 // WithHTTPMiddleware adds middlewares around everything the gateway serves: the methods,
-// GET /health, the Swagger UI and what registrars mount. The first is outermost, and
+// GET /health, GET /readyz, the Swagger UI and what registrars mount. The first is outermost, and
 // those of a later call are inside. CORS is around all of them, so a browser can read an
 // answer that a middleware gives itself, and never sends them a preflight request.
 //
@@ -223,6 +225,23 @@ func WithGatewayCORS(options cors.Options) Option {
 	return func(s *Server) {
 		s.gwCORSEnabled = true
 		s.gwCORSOptions = options
+	}
+}
+
+// WithClientAddress puts the address a call came from in its context, for unary and
+// streaming calls: clientaddr.FromContext returns it, and clientaddr.Key what to count
+// a client by. For a call through the gateway source finds it in the HTTP request, and
+// for a direct gRPC call it is the other end of the connection. Pass
+// clientaddr.Forwarded(0) when there is no proxy in front of the gateway.
+//
+// The address is set before every interceptor but a single grpc.UnaryInterceptor or
+// grpc.StreamInterceptor passed as a server option. The gateway passes it to the gRPC
+// server in the metadata, with a secret that is made anew for every Run and that
+// methods do not see, so no client can choose it. An HTTP handler that a registrar
+// mounts on the gateway itself has the request, and can call source.
+func WithClientAddress(source clientaddr.Source) Option {
+	return func(s *Server) {
+		s.clientAddress = source
 	}
 }
 

@@ -27,8 +27,10 @@ This package offers a unified approach to create and manage various server compo
 - `scheduler/` - Periodic jobs that run as a server process
 - `scheduler/pglock/` - Optional PostgreSQL advisory locks for scheduled jobs
 - `config/` - Configuration utilities
+- `clientaddr/` - The network address a call came from, for limits on callers without an account
 - `errx/` - Transport-neutral error definitions and occurrences
 - `httpx/` - Middlewares for the HTTP side of a server
+- `ratelimit/` - Limits how often something may happen for each key, in the memory of one process
 - `rpc/` - Calls to the methods of a `connect.Server` from transports that are not HTTP
 - `transports/` - The methods of a `connect.Server` on other transports:
   - `cli/` - as commands of a program
@@ -236,6 +238,8 @@ The server package provides the following configuration options:
 - `WithReflection(enabled bool)` - Enables or disables gRPC reflection
 - `WithHealthCheck(enabled bool)` - Enables or disables health checks
 - `WithHealthServer(healthServer *health.Server)` - Serves health checks from a server the application can set statuses on
+- `WithClientAddress(source clientaddr.Source)` - Puts the address a call came from in its context, see [The address of a client](#the-address-of-a-client)
+- `WithReadiness(checks ...ReadinessCheck)` - Serves `GET /readyz` on the gateway, see [Readiness](#readiness)
 - `WithRecovery(enabled bool)` - Enables or disables panic recovery (on by default)
 - `WithCallSpans(enabled bool)` - Enables or disables the span recorded for every gRPC call when tracing is on (on by default; turn it off when otelgrpc records the calls)
 - `WithPanicHandler(handler func(ctx context.Context, method string, p any))` - Calls handler with every panic the recovery catches, to report it
@@ -298,7 +302,9 @@ server logger, and does not change the mapped status.
 An error with several causes, such as one made by `errors.Join`, answers
 `Unavailable` whatever its causes are. With `ErrorMapperConfig.InspectJoined` it is
 answered like an unclassified error with one cause: `Unavailable` when one of them
-is a context error, `Internal` otherwise.
+is a context error, `Internal` otherwise. This is about classified errors inside its
+branches. One that wraps the several causes answers for all of them, with or without
+the setting: `errBusy.Cause(errors.Join(a, b))` is `errBusy`.
 
 A definition can do more than `Define` alone:
 
@@ -624,6 +630,52 @@ interceptors in the gRPC chain. A single `grpc.UnaryInterceptor` or
 For unary calls, interceptors and handlers in the chain receive the bounded
 context and can use its cancellation to stop work.
 
+### Rate limits
+
+`ratelimit` answers whether something may happen now for a key, such as the address or
+the account of a caller. The method decides what to count and what to refuse with:
+
+```go
+limiter, err := ratelimit.New(ratelimit.Config{
+	Key:   ratelimit.Rate{Events: 10, Per: time.Minute, Burst: 5}, // for each caller
+	Total: ratelimit.PerMinute(300),                               // for all of them, optional
+})
+
+if !limiter.Allow(key) {
+	return nil, errTooOften
+}
+```
+
+`Take` also says which limit refused and when to come back. A refused event uses
+nothing. The number of keys in memory is bounded: a key is remembered only until its limit is whole
+again, and while `MaxKeys` of them are not, a new key is refused. Each replica counts
+for itself, so several allow several times the limit.
+### The address of a client
+
+A limit on callers without an account needs to know where a call came from, and most
+of what a request says about that is written by the caller. `WithClientAddress` finds
+it once and puts it in the context of every call:
+
+```go
+server.WithClientAddress(clientaddr.Forwarded(1)) // one proxy in front of the gateway
+
+func (s *Service) SignUp(ctx context.Context, req *pb.SignUpRequest) (*pb.SignUpResponse, error) {
+	if !s.limiter.Allow(clientaddr.Key(ctx)) {
+```
+
+- `clientaddr.Forwarded(n)` believes the entries that `n` proxies of yours have added to
+  `X-Forwarded-For`, and nothing before them. `Forwarded(0)` is for a gateway that
+  clients reach directly.
+- `clientaddr.Header(name)` reads a header that your proxy sets itself, such as
+  `Fly-Client-IP`. Every request must come through that proxy.
+- For anything else, such as two proxies in a row where only one proves itself, write
+  the function: it gets the HTTP request and may use `clientaddr.Parse`.
+
+A direct gRPC call has the address of the other end of its connection, and its metadata
+is not believed. When the address cannot be found, `FromContext` says so, and `Key`
+returns one key for all such calls, not that of the gateway. `Key` counts an IPv6
+client by its /64 network, as one subscriber has all the addresses in it.
+
 ### Panics, health and shutdown
 
 A panic in a gRPC call, in a handler or an interceptor, is answered with
@@ -796,6 +848,33 @@ options to change it.
 The metrics server serves the default Prometheus registry, where applications
 register their collectors, together with netgex's own per-server metrics.
 
+### Readiness
+
+`GET /health` says that the process is up and checks nothing. `WithReadiness` adds
+`GET /readyz`, which says whether it can take traffic:
+
+```go
+server.WithReadiness(server.ReadinessCheck{Name: "database", Check: pool.Ping})
+```
+
+It answers 200 `{"status":"ready"}` when every check passes, and 503
+`{"status":"unavailable"}` otherwise and once the server begins to stop. The caller
+never learns the cause: it is logged, with the name of the check, as `not ready`. The
+checks run at the same time and get two seconds together. All who ask at the moment
+share one run, and its answer is given again for a second and a half, so a public path
+costs the database at most one check in that time. A check that ignores its context
+is not started again until it returns. The stop ends the context of the checks and
+waits for them, for up to two seconds, before it stops the processes from
+`WithProcesses`, so a check may use one. Route traffic by `/readyz`, and restart the
+process by `/health`: a restart does not bring a database back.
+
+### Request log
+
+`WithRequestLogging`, with `WithRequestLogErrors` and `WithRequestLogRefusals(false)`,
+replaces a logging interceptor of your own: remove that one when you turn them on. With
+both, a failure is logged twice, and the interceptor still writes the message of a
+refusal that the setting leaves out.
+
 ### Security defaults
 
 The defaults favor a service that is easy to start, not one that is closed. Check
@@ -871,6 +950,21 @@ Then add your process to the server:
 ```go
 server.WithProcesses(yourCustomProcess)
 ```
+
+### Workers
+
+`server.NewWorker` makes a process of one function:
+
+```go
+server.WithProcesses(server.NewWorker("outbox", func(ctx context.Context) error {
+	return scheduler.Poll(ctx, 5*time.Second, sendNext, logFailure)
+}))
+```
+
+The context ends when the server begins to stop, and the stop waits for the function
+before it goes on to the processes given before the worker. An error returned before
+that stops the server, so a failure that must not do so is handled in the function. One
+that returns nil has done its work, and the server goes on.
 
 ### Scheduled jobs
 
