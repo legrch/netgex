@@ -32,10 +32,12 @@ func WithLogger(logger *slog.Logger) Option {
 
 // WithConfig sets the configuration for the Server. It replaces the whole
 // configuration, including everything an option such as WithGRPCAddress or
-// WithRecovery has set before it, so pass it first, ahead of the switches.
+// WithRecovery has set before it, so pass it first, ahead of the switches. The server
+// works on a copy: other options do not change config, and servers can share one.
 func WithConfig(config *config.Config) Option {
 	return func(s *Server) {
-		s.cfg = config
+		own := *config
+		s.cfg = &own
 	}
 }
 

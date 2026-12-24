@@ -58,7 +58,7 @@ func (s *Service) setupProfiling(_ context.Context) error {
 		// Future: implement OTLP profiles when standard is more mature
 		return nil
 
-	case "none":
+	case backendNone:
 		s.logger.Info("profiling is explicitly disabled")
 		return nil
 

@@ -67,7 +67,8 @@ srv := server.NewServer(server.WithConfig(cfg))
 ## Environment Variables
 
 These are the variables of `config.Config` itself. Where `<PREFIX>` is the prefix
-given to `config.LoadFromEnv`, each is read as `<PREFIX>_NAME`, then as `NAME`.
+given to `config.LoadFromEnv`, each is read as `<PREFIX>_NAME`, then as `NAME`, and so are those of
+telemetry.
 
 | Variable                   | Description                                          | Default       |
 |----------------------------|------------------------------------------------------|---------------|

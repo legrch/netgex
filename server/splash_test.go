@@ -53,3 +53,10 @@ func TestServer_SplashOmitsDisabledPprof(t *testing.T) {
 	assert.Contains(t, NewServer().splashScreen().String(), "Profiling: :6060")
 	assert.NotContains(t, NewServer(WithPprof(false)).splashScreen().String(), "Profiling:")
 }
+
+// Without the directory the gateway has no Swagger UI, and a link to it would be broken.
+func TestSplashScreen_Swagger(t *testing.T) {
+	assert.Contains(t, NewServer(WithSwaggerDir(t.TempDir())).splashScreen().String(), "Swagger UI")
+	assert.NotContains(t, NewServer(WithSwaggerDir("absent")).splashScreen().String(), "Swagger UI")
+	assert.NotContains(t, NewServer(WithSwaggerDir(t.TempDir()), WithSwagger(false)).splashScreen().String(), "Swagger UI")
+}

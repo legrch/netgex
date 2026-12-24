@@ -144,11 +144,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/legrch/netgex/server"
 	"github.com/legrch/netgex/service"
 	"github.com/rs/cors"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/runtime"
 )
 
 func main() {
@@ -594,6 +594,10 @@ server.WithHTTPMiddleware(
 
 The first middleware is outermost, and CORS is around all of them.
 
+The gateway itself answers `/health`, so a method with that path is never reached. It also
+redirects a path with `//` in it to the clean one: send a path parameter that has slashes
+of its own, such as an address, with `%2F` in their place.
+
 ### gRPC deadlines
 
 Use `WithDeadlines` to set a unary default and override it by full gRPC method
@@ -1008,6 +1012,12 @@ each job a unique, nonzero `LockID` that is the same on every replica. The pool
 must connect directly to PostgreSQL or through a session-affine proxy. Transaction
 and statement pooling, including PgBouncer in those modes, is not supported. Prefer
 a dedicated pool because a running job holds one session until it finishes.
+
+The lock keeps two runs of a job from overlapping. It does not make the job run once for
+all replicas: one whose time comes after the run has ended runs the job again. With
+`Every` each replica counts from its own start, so the job runs up to once per interval on
+each of them; with `Cron` a clock that is late by more than the job takes is enough. Make
+a job harmless to repeat, or record in your store what is done.
 
 `scheduler.WithLockTimeout(d)` bounds the whole lock acquisition call, including
 pool checkout; its default is 10 seconds. A timeout skips the run and is logged

@@ -78,7 +78,7 @@ func TestParseLogLevel(t *testing.T) {
 		"warn":    slog.LevelWarn,
 		"error":   slog.LevelError,
 		"DEBUG":   slog.LevelDebug,
-		" Error ": slog.LevelError,
+		"Error\n": slog.LevelError,
 		"warning": slog.LevelWarn,
 		"WARNING": slog.LevelWarn,
 		"info+2":  slog.LevelInfo + 2,

@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/legrch/netgex/splash"
 )
@@ -35,8 +36,8 @@ func (s *Server) splashScreen() *splash.Splash {
 		splashOpts = append(splashOpts, splash.WithFeature("CORS"))
 	}
 
-	// Add swagger if enabled
-	if s.cfg.SwaggerEnabled {
+	// The gateway serves the Swagger UI only when it can read the directory
+	if _, err := os.ReadDir(s.cfg.SwaggerDir); s.cfg.SwaggerEnabled && err == nil {
 		splashOpts = append(splashOpts, splash.WithSwaggerBasePath(s.cfg.SwaggerBasePath))
 	}
 

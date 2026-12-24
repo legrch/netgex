@@ -75,6 +75,24 @@ func TestService_ProfilingBackendsWithoutAProfiler(t *testing.T) {
 	}
 }
 
+// "none" is the default backend of tracing: turning tracing on alone must not stop the
+// server from starting.
+func TestService_BackendNone(t *testing.T) {
+	cfg := config.NewConfig()
+	cfg.Telemetry.Tracing.Enabled = true
+	cfg.Telemetry.Metrics.Enabled = true
+	cfg.Telemetry.Metrics.Backend = "none"
+	s := NewService(testkit.QuietLogger(), cfg, prometheus.NewRegistry())
+	require.NoError(t, s.PreRun(context.Background()))
+	assert.Nil(t, s.tracer)
+	assert.Nil(t, s.meter)
+	require.NoError(t, s.Shutdown(context.Background()))
+
+	cfg.Telemetry.Metrics.Backend = "other"
+	s = NewService(testkit.QuietLogger(), cfg, prometheus.NewRegistry())
+	require.ErrorContains(t, s.PreRun(context.Background()), "unsupported metrics backend: other")
+}
+
 func TestService_ProfilerThatCannotStartFailsPreRun(t *testing.T) {
 	s := profilingService(t, "pyroscope", "http://[::1") // not a URL
 	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })

@@ -1,6 +1,10 @@
 package config
 
 import (
+	"errors"
+	"os"
+	"reflect"
+	"strings"
 	"time"
 
 	"github.com/kelseyhightower/envconfig"
@@ -225,9 +229,36 @@ func NewConfig() *Config {
 	}
 }
 
-// LoadFromEnv loads configuration from environment variables
+// LoadFromEnv loads configuration from environment variables: NAME, or <prefix>_NAME,
+// which comes first, when prefix is not empty.
 func LoadFromEnv(prefix string) (*Config, error) {
 	cfg := NewConfig()
-	err := envconfig.Process(prefix, cfg)
-	return cfg, err
+	if err := envconfig.Process(prefix, cfg); err != nil || prefix == "" {
+		return cfg, err
+	}
+	// envconfig puts the names of the outer fields before those of the telemetry settings
+	t := &cfg.Telemetry
+	return cfg, errors.Join(
+		loadPrefixed(prefix, "TRACING", &t.Tracing), loadPrefixed(prefix, "METRICS", &t.Metrics),
+		loadPrefixed(prefix, "LOGGING", &t.Logging), loadPrefixed(prefix, "PROFILING", &t.Profiling),
+		loadPrefixed(prefix, "OTEL", &t.OTEL))
+}
+
+// loadPrefixed sets the settings of group that have a variable <prefix>_NAME, except
+// those set by the name envconfig gives them, <prefix>_TELEMETRY_<name>_NAME.
+func loadPrefixed[T any](prefix, name string, group *T) error {
+	var loaded T
+	if err := envconfig.Process(prefix, &loaded); err != nil {
+		return err
+	}
+	to, from := reflect.ValueOf(group).Elem(), reflect.ValueOf(loaded)
+	for i := range to.NumField() {
+		variable := to.Type().Field(i).Tag.Get("envconfig")
+		_, short := os.LookupEnv(strings.ToUpper(prefix + "_" + variable))
+		_, long := os.LookupEnv(strings.ToUpper(prefix + "_TELEMETRY_" + name + "_" + variable))
+		if short && !long {
+			to.Field(i).Set(from.Field(i))
+		}
+	}
+	return nil
 }

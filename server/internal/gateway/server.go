@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -259,6 +260,10 @@ func (s *Server) prepare(ctx context.Context) error {
 	// Set up gRPC connection options
 	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		// The server is in this process: HTTPS_PROXY is not for it, and it bounds its
+		// own messages
+		grpc.WithNoProxy(),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(math.MaxInt32)),
 	}
 
 	// Generated handlers close their backend connection when this context is

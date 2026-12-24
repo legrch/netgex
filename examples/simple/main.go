@@ -37,17 +37,8 @@ func (s *ExampleService) RegisterGateway(ctx context.Context, mux *runtime.Serve
 	// In a real application, you would register your gRPC-Gateway handlers here
 	// Example: return pb.RegisterExampleServiceHandlerFromEndpoint(ctx, mux, endpoint, opts)
 
-	// For demonstration, we'll register a simple health check handler
-	err := mux.HandlePath("GET", "/health", func(w http.ResponseWriter, r *http.Request, pathParams map[string]string) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"status":"OK"}`))
-	})
-	if err != nil {
-		return status.Errorf(codes.Internal, "failed to register health handler: %v", err)
-	}
-
-	// And a simple hello world handler
-	err = mux.HandlePath("GET", "/hello/{name}", func(w http.ResponseWriter, r *http.Request, pathParams map[string]string) {
+	// For demonstration, a simple hello world handler. GET /health is there already.
+	err := mux.HandlePath("GET", "/hello/{name}", func(w http.ResponseWriter, r *http.Request, pathParams map[string]string) {
 		name := pathParams["name"]
 		if name == "" {
 			name = "world"

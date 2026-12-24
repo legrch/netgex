@@ -508,3 +508,42 @@ func TestRegisterRefuses(t *testing.T) {
 		}
 	}
 }
+
+// A connect error is an answer of its own, like a status is to gRPC. One that came from
+// another service is not: the code of that call says nothing about this one.
+func TestConnectErrors(t *testing.T) {
+	own := connect.NewError(connect.CodeUnauthenticated, "sign in \xff first").
+		WithDetail(&connect.ErrorDetail{Type: "google.protobuf.Empty"}).WithCause(errors.New("private"))
+	for name, tt := range map[string]struct {
+		err  error
+		want string // of the answer
+	}{
+		"own":           {own, "Unauthenticated sign in \uFFFD first"},
+		"remote":        {own.WithRemote(), "Internal internal error"},
+		"inside":        {fmt.Errorf("outer: %w", own), "Internal internal error"},
+		"nil":           {(*connect.Error)(nil), "Internal internal error"},
+		"unimplemented": {connect.NewError(connect.CodeUnimplemented, ""), "Unimplemented "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			seen := make(chan error, 1)
+			account := &fake.Account{OnShow: func(context.Context) (*testapi.AccountResponse, error) { return nil, tt.err }}
+			r := start(t, bridged(t, account),
+				server.WithGRPCUnaryInterceptors(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+					resp, err := next(ctx, req)
+					seen <- err
+					return resp, err
+				}))
+			_, err := r.client.Show(t.Context(), &emptypb.Empty{})
+			got := status.Convert(err)
+			if answer := got.Code().String() + " " + got.Message(); answer != tt.want {
+				t.Errorf("the answer is %q, want %q", answer, tt.want)
+			}
+			if inner := <-seen; !errors.Is(inner, tt.err) {
+				t.Errorf("an interceptor got %v without the error of the method", inner)
+			}
+			if name == "own" && (len(got.Details()) != 1 || fmt.Sprintf("%T", got.Details()[0]) != "*emptypb.Empty") {
+				t.Errorf("the details are %v", got.Details())
+			}
+		})
+	}
+}
