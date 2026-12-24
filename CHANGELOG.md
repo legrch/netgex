@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `server.WithHTTPMiddleware` puts middlewares around everything the gateway serves, and package `httpx` has
+  three: `Recover` for panics of HTTP handlers, `LimitBody` for the size of a request and `HeadAsGet`.
+
 ## [1.9.0] - 2026-12-23
 
 ### Added
