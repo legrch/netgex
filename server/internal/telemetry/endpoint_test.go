@@ -3,7 +3,13 @@ package telemetry
 import (
 	"bytes"
 	"context"
+	"encoding/pem"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,6 +43,9 @@ func TestSignalURL(t *testing.T) {
 		{"user:secret@host:4318", false, "", errEndpoint},
 		{"https://", false, "", errEndpoint},
 		{"host:port", false, "", errEndpoint},
+		{"https://host/otlp?key=secret", false, "", errEndpoint},
+		{"https://host/#secret", false, "", errEndpoint},
+		{"https://host/otlp/v1/metrics", false, "https://host/otlp/v1/traces", nil},
 	} {
 		got, err := signalURL(tt.endpoint, tt.insecure, "traces")
 		assert.Equal(t, tt.want, got, "%q, insecure %t", tt.endpoint, tt.insecure)
@@ -81,6 +90,37 @@ func TestService_StaysSecureWhateverTheEnvironmentSays(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
 			defer cancel()
 			require.Error(t, s.Shutdown(ctx), "the endpoint has no TLS")
+			endpoint.mu.Lock()
+			defer endpoint.mu.Unlock()
+			assert.Empty(t, endpoint.exports)
+		})
+	}
+}
+
+// A redirect takes the headers along, and with them the credentials.
+func TestService_FollowsNoRedirectWithoutTLS(t *testing.T) {
+	endpoint, address := newOTLPEndpoint(t)
+	var redirected atomic.Int32
+	front := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirected.Add(1)
+		http.Redirect(w, r, "http://"+address+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(front.Close)
+	// The TLS settings of the SDK stay in use
+	certificate := filepath.Join(t.TempDir(), "ca.pem")
+	block := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: front.Certificate().Raw})
+	require.NoError(t, os.WriteFile(certificate, block, 0o600))
+	t.Setenv("OTEL_EXPORTER_OTLP_CERTIFICATE", certificate)
+
+	for name, cfg := range each(front.URL, false) {
+		t.Run(name, func(t *testing.T) {
+			redirected.Store(0)
+			s := NewService(testkit.QuietLogger(), cfg, prometheus.NewRegistry())
+			require.NoError(t, s.PreRun(context.Background()))
+			_, span := s.traces.Tracer("app").Start(context.Background(), "app-span")
+			span.End()
+			require.Error(t, s.Shutdown(context.Background()))
+			assert.EqualValues(t, 2, redirected.Load(), "both signals reached the server with TLS")
 			endpoint.mu.Lock()
 			defer endpoint.mu.Unlock()
 			assert.Empty(t, endpoint.exports)

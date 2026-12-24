@@ -28,16 +28,23 @@ func (s *Service) setupProfiling(_ context.Context) error {
 
 	switch cfg.Backend {
 	case "pyroscope", "phlare":
-		if u, err := url.Parse(cfg.Endpoint); err != nil || u.Host == "" || !overHTTP(u) {
+		endpoint, err := url.Parse(cfg.Endpoint)
+		if err != nil || endpoint.Host == "" || !overHTTP(endpoint) {
 			return errProfilingEndpoint
 		}
+		// The profiler logs the address, which must not have the password in it
+		password, _ := endpoint.User.Password()
+		user := endpoint.User.Username()
+		endpoint.User = nil
 		profileTypes := parseProfileTypes(cfg.Types)
 
 		profiler, err := pyroscope.Start(pyroscope.Config{
-			ApplicationName: s.config.ServiceName,
-			ServerAddress:   cfg.Endpoint,
-			Logger:          newPyroscopeLogger(s.logger),
-			ProfileTypes:    profileTypes,
+			ApplicationName:   s.config.ServiceName,
+			ServerAddress:     endpoint.String(),
+			BasicAuthUser:     user,
+			BasicAuthPassword: password,
+			Logger:            newPyroscopeLogger(s.logger),
+			ProfileTypes:      profileTypes,
 			Tags: map[string]string{
 				"version":     s.config.ServiceVersion,
 				"environment": s.config.Environment,
@@ -51,7 +58,7 @@ func (s *Service) setupProfiling(_ context.Context) error {
 
 		s.profiler = profiler
 		s.logger.Info("pyroscope profiler initialized",
-			"endpoint", cfg.Endpoint,
+			"endpoint", endpoint.String(),
 			"types", cfg.Types)
 
 	case "pprof":

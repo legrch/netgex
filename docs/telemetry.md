@@ -63,9 +63,11 @@ export PROFILING_TYPES=cpu,heap  # Also alloc, goroutine, mutex, block
 ```
 
 An OTLP endpoint is `host:port`, for which the `INSECURE` setting selects `http` or `https`,
-or a URL with either, which may have a path before `/v1/traces` and `/v1/metrics`. An
+or a URL with either, which may have a path before `/v1/traces` and `/v1/metrics`, but no
+user or query: credentials go in the headers. An
 `http://` URL with `INSECURE=false` stops the start. OTLP goes over HTTP, usually to port
-4318, never over gRPC. A Pyroscope endpoint is a URL, and no credentials are sent to it.
+4318, never over gRPC. A Pyroscope endpoint is a URL, which may
+have a user and a password for basic authentication: `https://user:token@host`.
 For the `mutex` and `block` profiles, turn the sampling on in the application with
 `runtime.SetMutexProfileFraction` and `runtime.SetBlockProfileRate`.
 

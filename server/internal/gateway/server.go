@@ -235,6 +235,19 @@ func outgoingTrailer(key string) (string, bool) {
 	return runtime.MetadataTrailerPrefix + key, !strings.EqualFold(key, "grpc-status-details-bin")
 }
 
+// removeUploads removes the files of a multipart form that a handler has parsed. net/http
+// does so for its own request only, and the mux gives a handler a copy.
+func removeUploads(next runtime.HandlerFunc) runtime.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request, pathParams map[string]string) {
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
+		next(w, r, pathParams)
+	}
+}
+
 // prepare creates the handler of the server and registers the services on it.
 func (s *Server) prepare(ctx context.Context) error {
 	s.logger.Info("registering the gateway handlers", "grpc_address", s.grpcAddress)
@@ -253,6 +266,8 @@ func (s *Server) prepare(ctx context.Context) error {
 
 	// The application's options come last, so that they win
 	muxOptions := append([]runtime.ServeMuxOption{jsonOpts, runtime.WithOutgoingTrailerMatcher(outgoingTrailer)}, s.muxOptions...)
+	// Next to the handlers, whose request the middlewares of the application may have copied
+	muxOptions = append(muxOptions, runtime.WithMiddlewares(removeUploads))
 
 	// Create gRPC-Gateway mux
 	gwmux := runtime.NewServeMux(muxOptions...)

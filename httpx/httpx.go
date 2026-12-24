@@ -34,7 +34,8 @@ func LimitBody(limit int64) func(http.Handler) http.Handler {
 //
 // A request that declares a longer body is answered 413 before anything reads it. The
 // body of one that does not declare it ends with *http.MaxBytesError at the bound, which
-// grpc-gateway answers with 400.
+// grpc-gateway answers with 400. The files of a multipart form go when the handler is
+// done. One that copies the request before it parses the form removes them itself.
 func LimitBodyFunc(limit func(r *http.Request) int64) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

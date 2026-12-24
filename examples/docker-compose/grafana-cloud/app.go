@@ -60,7 +60,7 @@ func main() {
 
 	// The same environment variable is used for both traces and metrics
 
-	// Profiling with pprof: netgex sends no credentials to Pyroscope
+	// Profiling with pprof; Pyroscope takes https://<instance ID>:<token>@<host> as its endpoint
 	cfg.Telemetry.Profiling.Enabled = true
 	cfg.Telemetry.Profiling.Backend = "pprof"
 

@@ -3,7 +3,6 @@
 This example demonstrates how to use the NetGeX telemetry system with Grafana Cloud:
 - **Grafana Tempo** for distributed tracing
 - **Grafana Prometheus** for metrics
-- **Grafana Pyroscope** for continuous profiling
 - **Grafana Dashboard** for visualization
 
 ## Prerequisites
@@ -14,10 +13,10 @@ You need a Grafana Cloud account and API key to run this example. Get one at [gr
 
 ### 1. Set Your Grafana Cloud API Key
 
-Set the API key as an environment variable:
+Set it with the ID of your instance, in base64, as an environment variable:
 
 ```bash
-export GRAFANA_CLOUD_API_KEY="your-api-key"
+export GRAFANA_CLOUD_API_KEY="$(printf '%s' "$INSTANCE_ID:$TOKEN" | base64 | tr -d '\n')"
 ```
 
 ### 2. Start Local Grafana (Optional)
