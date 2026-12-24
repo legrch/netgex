@@ -29,6 +29,7 @@ This package offers a unified approach to create and manage various server compo
 - `config/` - Configuration utilities
 - `clientaddr/` - The network address a call came from, for limits on callers without an account
 - `errx/` - Transport-neutral error definitions and occurrences
+- `ratelimit/` - Limits how often something may happen for each key, in the memory of one process
 - `rpc/` - Calls to the methods of a `connect.Server` from transports that are not HTTP
 - `transports/` - The methods of a `connect.Server` on other transports:
   - `cli/` - as commands of a program
@@ -605,6 +606,26 @@ interceptors in the gRPC chain. A single `grpc.UnaryInterceptor` or
 For unary calls, interceptors and handlers in the chain receive the bounded
 context and can use its cancellation to stop work.
 
+### Rate limits
+
+`ratelimit` answers whether something may happen now for a key, such as the address or
+the account of a caller. The method decides what to count and what to refuse with:
+
+```go
+limiter, err := ratelimit.New(ratelimit.Config{
+	Key:   ratelimit.Rate{Events: 10, Per: time.Minute, Burst: 5}, // for each caller
+	Total: ratelimit.PerMinute(300),                               // for all of them, optional
+})
+
+if !limiter.Allow(key) {
+	return nil, errTooOften
+}
+```
+
+`Take` also says which limit refused and when to come back. A refused event uses
+nothing. The number of keys in memory is bounded: a key is remembered only until its limit is whole
+again, and while `MaxKeys` of them are not, a new key is refused. Each replica counts
+for itself, so several allow several times the limit.
 ### The address of a client
 
 A limit on callers without an account needs to know where a call came from, and most
