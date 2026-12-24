@@ -27,6 +27,7 @@ This package offers a unified approach to create and manage various server compo
 - `scheduler/` - Periodic jobs that run as a server process
 - `scheduler/pglock/` - Optional PostgreSQL advisory locks for scheduled jobs
 - `config/` - Configuration utilities
+- `clientaddr/` - The network address a call came from, for limits on callers without an account
 - `errx/` - Transport-neutral error definitions and occurrences
 - `rpc/` - Calls to the methods of a `connect.Server` from transports that are not HTTP
 - `transports/` - The methods of a `connect.Server` on other transports:
@@ -235,6 +236,7 @@ The server package provides the following configuration options:
 - `WithReflection(enabled bool)` - Enables or disables gRPC reflection
 - `WithHealthCheck(enabled bool)` - Enables or disables health checks
 - `WithHealthServer(healthServer *health.Server)` - Serves health checks from a server the application can set statuses on
+- `WithClientAddress(source clientaddr.Source)` - Puts the address a call came from in its context, see [The address of a client](#the-address-of-a-client)
 - `WithRecovery(enabled bool)` - Enables or disables panic recovery (on by default)
 - `WithCallSpans(enabled bool)` - Enables or disables the span recorded for every gRPC call when tracing is on (on by default; turn it off when otelgrpc records the calls)
 - `WithPanicHandler(handler func(ctx context.Context, method string, p any))` - Calls handler with every panic the recovery catches, to report it
@@ -599,6 +601,32 @@ interceptors in the gRPC chain. A single `grpc.UnaryInterceptor` or
 `grpc.StreamInterceptor` passed as a server option still runs outside the chain.
 For unary calls, interceptors and handlers in the chain receive the bounded
 context and can use its cancellation to stop work.
+
+### The address of a client
+
+A limit on callers without an account needs to know where a call came from, and most
+of what a request says about that is written by the caller. `WithClientAddress` finds
+it once and puts it in the context of every call:
+
+```go
+server.WithClientAddress(clientaddr.Forwarded(1)) // one proxy in front of the gateway
+
+func (s *Service) SignUp(ctx context.Context, req *pb.SignUpRequest) (*pb.SignUpResponse, error) {
+	if !s.limiter.Allow(clientaddr.Key(ctx)) {
+```
+
+- `clientaddr.Forwarded(n)` believes the entries that `n` proxies of yours have added to
+  `X-Forwarded-For`, and nothing before them. `Forwarded(0)` is for a gateway that
+  clients reach directly.
+- `clientaddr.Header(name)` reads a header that your proxy sets itself, such as
+  `Fly-Client-IP`. Every request must come through that proxy.
+- For anything else, such as two proxies in a row where only one proves itself, write
+  the function: it gets the HTTP request and may use `clientaddr.Parse`.
+
+A direct gRPC call has the address of the other end of its connection, and its metadata
+is not believed. When the address cannot be found, `FromContext` says so, and `Key`
+returns one key for all such calls, not that of the gateway. `Key` counts an IPv6
+client by its /64 network, as one subscriber has all the addresses in it.
 
 ### Panics, health and shutdown
 

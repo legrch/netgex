@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
@@ -58,6 +59,19 @@ func (s *Server) gatewayOptions() []gateway.Option {
 		s.cfg.HTTPIdleTimeout,
 	))
 	return opts
+}
+
+// appendAddress adds the optional address of the client: the interceptors that read it
+// and the option of the gateway that tells them.
+func (s *Server) appendAddress(
+	unary []grpc.UnaryServerInterceptor, stream []grpc.StreamServerInterceptor, opts []gateway.Option,
+) ([]grpc.UnaryServerInterceptor, []grpc.StreamServerInterceptor, []gateway.Option) {
+	if s.clientAddress == nil {
+		return unary, stream, opts
+	}
+	address := interceptor.NewAddress(s.clientAddress)
+	return append(unary, address.Unary), append(stream, address.Stream),
+		append(opts, gateway.WithMuxOptions(runtime.WithMetadata(address.Annotate)))
 }
 
 // appendMapperAndDeadlines adds the optional error mapper and, inside it, the
@@ -142,8 +156,12 @@ func (s *Server) buildProcesses() *assembly {
 		outerStream = append(outerStream, recovery.OutermostStream())
 	}
 
-	// Request logging comes right after the outer recovery, so it records the code
-	// the caller receives
+	// The address of the client is there for everything from here on, the log
+	// handler of the application included
+	outerUnary, outerStream, gatewayOptions := s.appendAddress(outerUnary, outerStream, s.gatewayOptions())
+
+	// Request logging comes right after the outer recovery, but for the address, so it
+	// records the code the caller receives
 	if s.cfg.RequestLogging {
 		logErrors := interceptor.LogErrors{Enabled: s.requestLogErrors, NoRefusals: s.requestLogNoRefusals}
 		outerUnary = append(outerUnary, interceptor.UnaryLogging(s.logger, logErrors))
@@ -187,7 +205,7 @@ func (s *Server) buildProcesses() *assembly {
 		s.cfg.CloseTimeout,
 		s.cfg.GRPCAddress,
 		s.cfg.HTTPAddress,
-		append(s.gatewayOptions(), gateway.WithServing(grpcServer.Serving()))...,
+		append(gatewayOptions, gateway.WithServing(grpcServer.Serving()))...,
 	)
 
 	// Initialize metrics server

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `server.WithClientAddress` and the package `clientaddr`: the network address a call came from, through the
+  gateway and its proxies or directly, in the context of the call. A client cannot choose it.
+
 ## [1.9.0] - 2026-12-23
 
 ### Added
