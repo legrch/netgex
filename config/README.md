@@ -71,7 +71,7 @@ given to `config.LoadFromEnv`, each is read as `<PREFIX>_NAME`, then as `NAME`.
 
 | Variable                   | Description                                          | Default       |
 |----------------------------|------------------------------------------------------|---------------|
-| `LOG_LEVEL`                | Log level: `debug`, `info`, `warn`, `error`          | `info`        |
+| `LOG_LEVEL`                | Log level: `debug`, `info`, `warn`, `error`, in any case | `info`        |
 | `CLOSE_TIMEOUT`            | Drain period of each server on shutdown              | `10s`         |
 | `GRPC_ADDRESS`             | gRPC server address                                  | `:9090`       |
 | `HTTP_ADDRESS`             | HTTP/REST gateway address                            | `:8080`       |

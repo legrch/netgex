@@ -70,13 +70,18 @@ func (l *lifecycle) Run(ctx context.Context) error {
 	return nil
 }
 
-// LOG_LEVEL takes the four names of slog; anything else is info.
+// LOG_LEVEL takes the names of slog as people write them; anything else is info.
 func TestParseLogLevel(t *testing.T) {
 	for name, want := range map[string]slog.Level{
 		"debug":   slog.LevelDebug,
 		"info":    slog.LevelInfo,
 		"warn":    slog.LevelWarn,
 		"error":   slog.LevelError,
+		"DEBUG":   slog.LevelDebug,
+		" Error ": slog.LevelError,
+		"warning": slog.LevelWarn,
+		"WARNING": slog.LevelWarn,
+		"info+2":  slog.LevelInfo + 2,
 		"":        slog.LevelInfo,
 		"verbose": slog.LevelInfo,
 	} {
