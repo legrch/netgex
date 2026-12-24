@@ -79,6 +79,8 @@ type Server struct {
 	gwCORSOptions                cors.Options
 	telemetryEnabled             bool
 	healthServer                 *health.Server
+	readinessEnabled             bool
+	readinessChecks              []ReadinessCheck
 	panicHandler                 func(ctx context.Context, method string, p any)
 }
 
@@ -96,9 +98,17 @@ func NewServer(opts ...Option) *Server {
 	return s
 }
 
+// validate checks what the options could not refuse.
+func (s *Server) validate() error {
+	if err := s.deadlinePolicy.validate(); err != nil {
+		return err
+	}
+	return validateReadiness(s.readinessChecks)
+}
+
 // Run starts the Server and all its processes
 func (s *Server) Run(ctx context.Context) error {
-	if err := s.deadlinePolicy.validate(); err != nil {
+	if err := s.validate(); err != nil {
 		return err
 	}
 
@@ -117,7 +127,7 @@ func (s *Server) Run(ctx context.Context) error {
 	s.logger.Info("starting application")
 
 	built := s.buildProcesses()
-	processes, healthServer := built.processes, built.health
+	processes := built.processes
 
 	// Run PreRun for all processes. When one fails, those prepared before it are
 	// stopped again: preparing may have started providers, listeners or workers.
@@ -195,9 +205,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	// Report NOT_SERVING before anything drains, so that no new work is sent
 	// here in the meantime
-	if healthServer != nil {
-		healthServer.Shutdown()
-	}
+	built.refuseWork()
 	cancelRun()
 	shutdownErrs := s.shutdown(ctx, processes)
 
