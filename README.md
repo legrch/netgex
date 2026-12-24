@@ -618,7 +618,7 @@ if !limiter.Allow(key) {
 ```
 
 `Take` also says which limit refused and when to come back. A refused event uses
-nothing. The memory is bounded: a key is remembered only until its limit is whole
+nothing. The number of keys in memory is bounded: a key is remembered only until its limit is whole
 again, and while `MaxKeys` of them are not, a new key is refused. Each replica counts
 for itself, so several allow several times the limit.
 

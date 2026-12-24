@@ -92,6 +92,45 @@ func TestTake_TooManyKeys(t *testing.T) {
 	})
 }
 
+// The time to come back is that of all the limits that refuse, not of the first.
+func TestTake_RetryAfterIsForEveryLimit(t *testing.T) {
+	for key, want := range map[string]Decision{
+		"a": {Reason: KeyLimit, RetryAfter: 5 * time.Second},
+		"c": {Reason: TooManyKeys, RetryAfter: 5 * time.Second},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			l := limiter(t, Config{Key: Rate{1, 10 * time.Second, 1}, Total: Rate{1, 5 * time.Second, 1}, MaxKeys: 2})
+			assert.True(t, l.Allow("a"))
+			time.Sleep(9 * time.Second)
+			assert.True(t, l.Allow("b"))
+			got := l.Take(key)
+			assert.Equal(t, want, got)
+			time.Sleep(got.RetryAfter - 1)
+			assert.Equal(t, Decision{Reason: TotalLimit, RetryAfter: 1}, l.Take(key))
+			time.Sleep(time.Nanosecond)
+			assert.True(t, l.Allow(key))
+		})
+	}
+}
+
+func TestTake_Bounds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		longest := limiter(t, Config{Key: Rate{1, math.MaxInt64, 1}})
+		assert.True(t, longest.Allow("a"))
+		assert.Equal(t, Decision{Reason: KeyLimit, RetryAfter: math.MaxInt64}, longest.Take("a"))
+
+		uneven := limiter(t, Config{Key: Rate{2, 3, 1}}) // two in three nanoseconds
+		allowed := 0
+		for range 3000 {
+			if uneven.Allow("a") {
+				allowed++
+			}
+			time.Sleep(time.Nanosecond)
+		}
+		assert.Equal(t, 1500, allowed, "rounded to fewer than 2000, never to more")
+	})
+}
+
 func TestNew_Errors(t *testing.T) {
 	const above = "one key may use more than the total limit allows"
 	for name, tt := range map[string]struct {

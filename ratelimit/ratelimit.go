@@ -10,6 +10,7 @@ import (
 	"container/heap"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -18,7 +19,7 @@ import (
 const DefaultMaxKeys = 10_000
 
 // Rate allows Events in every Per, evenly: after Burst events at once the next one is
-// allowed Per/Events later.
+// allowed Per/Events later, rounded up to a nanosecond.
 type Rate struct {
 	Events int
 	Per    time.Duration
@@ -40,7 +41,8 @@ type Config struct {
 	// costs you the same whoever asks: a caller with many addresses has many keys. It
 	// must allow at least as much as Key.
 	Total Rate
-	// MaxKeys bounds the memory. Zero is DefaultMaxKeys. A key is remembered only
+	// MaxKeys bounds the memory, together with the length of your keys: do not use a
+	// text of any length from a request as one. Zero is DefaultMaxKeys. A key is remembered only
 	// while it has used some of its limit. While there are as many of those, a new key
 	// is refused: to forget one instead would give its owner the limit anew.
 	MaxKeys int
@@ -62,8 +64,9 @@ const (
 // Decision is the answer for one event.
 type Decision struct {
 	Allowed bool
-	// Reason and RetryAfter are for a refusal. After RetryAfter the same event is
-	// allowed, if no other comes first.
+	// Reason and RetryAfter are for a refusal. When several limits refuse, Reason is
+	// that of the key first, and RetryAfter is for all of them: after it the same event
+	// is allowed, if no other comes first.
 	Reason     Reason
 	RetryAfter time.Duration
 }
@@ -120,21 +123,26 @@ func (l *Limiter) Take(key string) Decision {
 	if known != nil {
 		free = known.free
 	}
-	free, wait := l.key.take(free, now)
-	if wait > 0 {
-		return Decision{Reason: KeyLimit, RetryAfter: wait}
-	}
+	// Every limit is asked before one refuses: the event has to wait for all of them
+	keyWait, totalWait, roomWait := l.key.wait(free, now), l.total.wait(l.free, now), time.Duration(0)
 	if known == nil && len(l.keys) >= l.maxKeys {
-		return Decision{Reason: TooManyKeys, RetryAfter: l.queue[0].free.Sub(now)}
+		roomWait = l.queue[0].free.Sub(now)
 	}
-	if l.total.every > 0 {
-		total, wait := l.total.take(l.free, now)
-		if wait > 0 {
-			return Decision{Reason: TotalLimit, RetryAfter: wait}
+	if wait := max(keyWait, totalWait, roomWait); wait > 0 {
+		reason := TotalLimit
+		switch {
+		case keyWait > 0:
+			reason = KeyLimit
+		case roomWait > 0:
+			reason = TooManyKeys
 		}
-		l.free = total
+		return Decision{Reason: reason, RetryAfter: wait}
 	}
+
+	l.free = l.total.use(l.free, now)
+	free = l.key.use(free, now)
 	if known == nil {
+		key = strings.Clone(key) // it may be a part of a long request
 		known = &entry{key: key, free: free}
 		l.keys[key] = known
 		heap.Push(&l.queue, known)
@@ -168,9 +176,12 @@ func (r Rate) pace() (pace, error) {
 	if r.Events < 1 || r.Per <= 0 || burst < 1 {
 		return pace{}, fmt.Errorf("%d events in %s with a burst of %d", r.Events, r.Per, burst)
 	}
-	every := r.Per / time.Duration(r.Events)
-	if every <= 0 {
+	if r.Per < time.Duration(r.Events) {
 		return pace{}, errors.New("more than one event in a nanosecond")
+	}
+	every := r.Per / time.Duration(r.Events)
+	if r.Per%time.Duration(r.Events) != 0 {
+		every++ // rounded so that a key never gets more
 	}
 	total := every * time.Duration(burst)
 	if total/every != time.Duration(burst) {
@@ -182,13 +193,20 @@ func (r Rate) pace() (pace, error) {
 // events is how many may come at once.
 func (p pace) events() time.Duration { return p.burst / p.every }
 
-// take returns the new moment at which the limit is free, or how long to wait.
-func (p pace) take(free, now time.Time) (next time.Time, wait time.Duration) {
+// wait returns how long until an event is allowed. The zero pace allows every one.
+func (p pace) wait(free, now time.Time) time.Duration {
+	if !free.After(now) {
+		return 0
+	}
+	return max(0, free.Sub(now)-(p.burst-p.every))
+}
+
+// use returns the new moment at which the limit is free, after an event.
+func (p pace) use(free, now time.Time) time.Time {
 	if free.Before(now) {
 		free = now
 	}
-	next = free.Add(p.every)
-	return next, max(0, next.Sub(now)-p.burst)
+	return free.Add(p.every)
 }
 
 // entry is a key that has used some of its limit, until free.
