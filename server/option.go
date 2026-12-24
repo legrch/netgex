@@ -157,7 +157,8 @@ type ErrorMapperConfig struct {
 	// with two %w) like one with a single unclassified cause: by the caller's
 	// context, then Unavailable when any cause is a context error, and Internal
 	// otherwise. Without it such an error is Unavailable "unavailable", whatever its
-	// causes. A classified error in a branch is not used in either case.
+	// causes. A classified error in a branch is not used in either case, while one
+	// around the several causes is: the error is answered by it, as any classified one.
 	InspectJoined bool
 }
 

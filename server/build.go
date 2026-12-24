@@ -14,6 +14,7 @@ import (
 	"github.com/legrch/netgex/server/internal/interceptor"
 	"github.com/legrch/netgex/server/internal/metrics"
 	"github.com/legrch/netgex/server/internal/pprof"
+	"github.com/legrch/netgex/server/internal/readiness"
 	"github.com/legrch/netgex/server/internal/telemetry"
 )
 
@@ -22,9 +23,21 @@ type assembly struct {
 	processes []Process
 	// health is nil when health checks are disabled
 	health *health.Server
+	// readiness is nil without WithReadiness
+	readiness *readiness.Readiness
 	// publish, never nil, makes the telemetry providers the process-wide ones. It
 	// is to be called once the start has succeeded
 	publish func(context.Context)
+}
+
+// refuseWork tells whoever asks that the server takes no new work.
+func (a *assembly) refuseWork() {
+	if a.readiness != nil {
+		a.readiness.Stop()
+	}
+	if a.health != nil {
+		a.health.Shutdown()
+	}
 }
 
 // gatewayOptions assembles what the gateway server is built with.
@@ -72,6 +85,29 @@ func (s *Server) withAddress(opts []gateway.Option) (
 	address := interceptor.NewAddress(s.clientAddress)
 	return []grpc.UnaryServerInterceptor{address.Unary}, []grpc.StreamServerInterceptor{address.Stream},
 		append(opts, gateway.WithMuxOptions(runtime.WithMetadata(address.Annotate)))
+}
+
+// diagnostics returns the servers for scrapes and profiles.
+func (s *Server) diagnostics(registry *prometheus.Registry) []Process {
+	metricsServer := metrics.NewServer(s.logger, s.cfg.MetricsAddress, s.cfg.CloseTimeout, registry)
+	if tm := s.cfg.Telemetry.Metrics; s.telemetryEnabled && tm.Enabled && tm.Backend == "prometheus" {
+		metricsServer.Mount(tm.Path)
+	}
+	if !s.cfg.PprofEnabled {
+		return []Process{metricsServer}
+	}
+	return []Process{metricsServer, pprof.NewServer(s.logger, s.cfg.PprofAddress)}
+}
+
+// newGateway returns the gateway, which answers with ready unless it is nil.
+func (s *Server) newGateway(
+	opts []gateway.Option, serving <-chan struct{}, ready *readiness.Readiness,
+) *gateway.Server {
+	opts = append(opts, gateway.WithServing(serving))
+	if ready != nil {
+		opts = append(opts, gateway.WithReadiness(ready))
+	}
+	return gateway.NewServer(s.logger, s.cfg.CloseTimeout, s.cfg.GRPCAddress, s.cfg.HTTPAddress, opts...)
 }
 
 // appendMapperAndDeadlines adds the optional error mapper and, inside it, the
@@ -196,34 +232,24 @@ func (s *Server) buildProcesses() *assembly {
 		grpcserver.WithOptions(serverOptions...),
 	)
 
-	gatewayServer := gateway.NewServer(
-		s.logger,
-		s.cfg.CloseTimeout,
-		s.cfg.GRPCAddress,
-		s.cfg.HTTPAddress,
-		append(gatewayOptions, gateway.WithServing(grpcServer.Serving()))...,
-	)
+	ready := s.newReadiness()
+	gatewayServer := s.newGateway(gatewayOptions, grpcServer.Serving(), ready)
 
-	// Initialize metrics server
-	metricsServer := metrics.NewServer(s.logger, s.cfg.MetricsAddress, s.cfg.CloseTimeout, registry)
-	if tm := s.cfg.Telemetry.Metrics; s.telemetryEnabled && tm.Enabled && tm.Backend == "prometheus" {
-		metricsServer.Mount(tm.Path)
+	// Readiness stops after the gateway, which asks it, and before the processes of the
+	// application, which its checks may use
+	if ready != nil {
+		processes = append(processes, ready)
 	}
-
 	processes = append(processes, grpcServer, gatewayServer)
 
 	// Processes stop in reverse order, so the diagnostic servers, which are first
 	// here, stop last: a scrape or a profile of a server that is draining is
 	// when it is most wanted. Telemetry stops before them, and has its last
 	// metrics exposed until then
-	diagnostics := []Process{metricsServer}
-	if s.cfg.PprofEnabled {
-		diagnostics = append(diagnostics, pprof.NewServer(s.logger, s.cfg.PprofAddress))
-	}
-
 	return &assembly{
-		processes: append(diagnostics, processes...),
+		processes: append(s.diagnostics(registry), processes...),
 		health:    healthServer,
+		readiness: ready,
 		publish:   publish,
 	}
 }
