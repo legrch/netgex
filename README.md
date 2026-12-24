@@ -28,6 +28,7 @@ This package offers a unified approach to create and manage various server compo
 - `scheduler/pglock/` - Optional PostgreSQL advisory locks for scheduled jobs
 - `config/` - Configuration utilities
 - `errx/` - Transport-neutral error definitions and occurrences
+- `ratelimit/` - Limits how often something may happen for each key, in the memory of one process
 - `rpc/` - Calls to the methods of a `connect.Server` from transports that are not HTTP
 - `transports/` - The methods of a `connect.Server` on other transports:
   - `cli/` - as commands of a program
@@ -599,6 +600,27 @@ interceptors in the gRPC chain. A single `grpc.UnaryInterceptor` or
 `grpc.StreamInterceptor` passed as a server option still runs outside the chain.
 For unary calls, interceptors and handlers in the chain receive the bounded
 context and can use its cancellation to stop work.
+
+### Rate limits
+
+`ratelimit` answers whether something may happen now for a key, such as the address or
+the account of a caller. The method decides what to count and what to refuse with:
+
+```go
+limiter, err := ratelimit.New(ratelimit.Config{
+	Key:   ratelimit.Rate{Events: 10, Per: time.Minute, Burst: 5}, // for each caller
+	Total: ratelimit.PerMinute(300),                               // for all of them, optional
+})
+
+if !limiter.Allow(key) {
+	return nil, errTooOften
+}
+```
+
+`Take` also says which limit refused and when to come back. A refused event uses
+nothing. The memory is bounded: a key is remembered only until its limit is whole
+again, and while `MaxKeys` of them are not, a new key is refused. Each replica counts
+for itself, so several allow several times the limit.
 
 ### Panics, health and shutdown
 

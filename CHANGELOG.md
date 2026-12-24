@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Package `ratelimit`: a limit for each key, and optionally for all of them together, in bounded memory.
+
 ## [1.9.0] - 2026-12-23
 
 ### Added
