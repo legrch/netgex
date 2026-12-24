@@ -35,7 +35,7 @@ func (s *Scheduler) runJob(ctx context.Context, job Job) {
 		return
 	}
 	defer s.runs.Done()
-	// gocron ends ctx only after the runs have ended; Shutdown has to end it first.
+	// gocron ends ctx when drain removes the job, which can wait for a preparation; Shutdown ends it at once.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(s.stopping, cancel)()

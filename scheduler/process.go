@@ -104,7 +104,12 @@ func (s *Scheduler) stop() {
 // drain waits for the runs in progress, whose contexts have ended with stopping, and then shuts gocron down.
 // The wait is not left to gocron: it asks in a loop without a pause whether the jobs have ended (v2.21.2,
 // executor.stop), which keeps a processor core busy for as long as a job takes to return.
+// The jobs are removed first: gocron's own shutdown would stop their timers, and it comes only after the wait.
 func (s *Scheduler) drain(ctx context.Context, inner gocron.Scheduler) error {
+	// Removing a job stops its timer and ends the contexts of its runs, which stopping has ended already. It waits for no run.
+	for _, job := range inner.Jobs() {
+		_ = inner.RemoveJob(job.ID()) // fails only for a job that is gone
+	}
 	idle := make(chan struct{})
 	go func() {
 		s.runs.Wait()
@@ -114,7 +119,7 @@ func (s *Scheduler) drain(ctx context.Context, inner gocron.Scheduler) error {
 	case <-idle:
 		return inner.ShutdownWithContext(ctx)
 	case <-ctx.Done():
-		// gocron starts no run any more, and is shut down once the late jobs have returned.
+		// gocron has no jobs left to start, and is shut down once the late runs have returned.
 		go func() {
 			<-idle
 			_ = inner.Shutdown() // nobody waits for it: Shutdown has reported the timeout
