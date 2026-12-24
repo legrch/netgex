@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -93,6 +94,37 @@ func TestLimitBody(t *testing.T) {
 	assert.Equal(t, http.StatusRequestEntityTooLarge, resp.code, "zero is a limit")
 }
 
+// The answer must not wait for the rest of a body that is too long already.
+func TestLimitBody_AnswersAtOnce(t *testing.T) {
+	send := serve(t, Recover(func(*http.Request, any, []byte) {})(LimitBody(4)(echo)))
+	body, rest := io.Pipe()
+	defer func() { _ = rest.Close() }()
+	go func() { _, _ = rest.Write([]byte("12345")) }()
+	resp, err := send(http.MethodPost, "/", body)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusBadRequest, resp.code)
+}
+
+// The answer to HEAD is complete with the first flush, so a stream must not go on.
+func TestHeadAsGet_EndsAStream(t *testing.T) {
+	ended := make(chan struct{}, 1)
+	send := serve(t, HeadAsGet(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Kind", "stream")
+		_, _ = w.Write([]byte("one"))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		ended <- struct{}{}
+	})))
+	resp, err := send(http.MethodHead, "/", http.NoBody)
+	require.NoError(t, err)
+	assert.Equal(t, "stream", resp.header.Get("Kind"))
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stream goes on")
+	}
+}
+
 func TestHeadAsGet(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -138,6 +170,16 @@ func TestRecover(t *testing.T) {
 			t.Error(err)
 		}
 	})
+	mux.HandleFunc("/hijacked", func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = conn.Write([]byte("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n"))
+		defer func() { _ = conn.Close() }()
+		panic("boom")
+	})
 	reported := make(chan string, 1)
 	send := serve(t, Recover(func(r *http.Request, value any, stack []byte) {
 		if strings.Contains(string(stack), "httpx_test.go") {
@@ -164,6 +206,10 @@ func TestRecover(t *testing.T) {
 		require.Error(t, err, "%s: a part must not look like the whole", path)
 		assert.Equal(t, path+" boom", <-reported)
 	}
+	resp, err = send(http.MethodGet, "/hijacked", http.NoBody)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusAccepted, resp.code, "the connection is the handler's")
+	assert.Equal(t, "/hijacked boom", <-reported)
 	_, err = send(http.MethodGet, "/abort", http.NoBody)
 	require.Error(t, err)
 	assert.Empty(t, reported)

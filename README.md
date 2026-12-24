@@ -254,8 +254,8 @@ The server package provides the following configuration options:
 - `WithHTTPMiddleware(middleware ...func(http.Handler) http.Handler)` - Adds middlewares around everything the gateway serves, see [HTTP middlewares](#http-middlewares)
 - `WithGatewayCORS(options cors.Options)` - Enables CORS with the specified options for the gateway; without it no CORS headers are sent, and a zero `cors.Options{}` allows every origin
 
-The list options above, and `WithServices`, replace whatever an earlier call set.
-`WithAdditionalServices`, `WithAdditionalGRPCServerOptions`,
+The other list options above, and `WithServices`, replace whatever an earlier call set.
+`WithHTTPMiddleware`, `WithAdditionalServices`, `WithAdditionalGRPCServerOptions`,
 `WithAdditionalGRPCUnaryInterceptors`, `WithAdditionalGRPCStreamInterceptors`
 and `WithAdditionalGatewayMuxOptions` append instead.
 

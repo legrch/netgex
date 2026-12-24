@@ -206,7 +206,7 @@ func WithAdditionalGatewayMuxOptions(options ...runtime.ServeMuxOption) Option {
 // answer that a middleware gives itself, and never sends them a preflight request.
 //
 // Package httpx has some. A middleware that wraps the http.ResponseWriter must give it an
-// Unwrap method, and Flush for methods that stream.
+// Unwrap method, Flush for methods that stream, and Hijack for a mounted WebSocket.
 func WithHTTPMiddleware(middleware ...func(http.Handler) http.Handler) Option {
 	return func(s *Server) {
 		s.httpMiddleware = append(s.httpMiddleware, middleware...)

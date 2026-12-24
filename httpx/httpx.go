@@ -3,6 +3,9 @@
 package httpx
 
 import (
+	"bufio"
+	"context"
+	"net"
 	"net/http"
 
 	"github.com/legrch/netgex/internal/safe"
@@ -42,7 +45,7 @@ func LimitBodyFunc(limit func(r *http.Request) int64) func(http.Handler) http.Ha
 					return
 				}
 				limited := *r // a handler must not change the request it was given
-				limited.Body = http.MaxBytesReader(w, r.Body, bound)
+				limited.Body = http.MaxBytesReader(innermost(w), r.Body, bound)
 				r = &limited
 			}
 			next.ServeHTTP(w, r)
@@ -50,17 +53,32 @@ func LimitBodyFunc(limit func(r *http.Request) int64) func(http.Handler) http.Ha
 	}
 }
 
+// innermost returns the writer of net/http itself. http.MaxBytesReader tells only that one
+// that the bound was crossed, which then does not wait for the rest of the body.
+func innermost(w http.ResponseWriter) http.ResponseWriter {
+	for {
+		wrapper, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return w
+		}
+		w = wrapper.Unwrap()
+	}
+}
+
 // HeadAsGet answers a HEAD request like the GET request for the same address, without
 // the body. grpc-gateway has no HEAD routes and answers 501, while uptime checkers and
-// link previews ask with HEAD. The handler does all the work of a GET. It never sees
-// HEAD, so do not use it when one of yours treats HEAD differently.
+// link previews ask with HEAD. The handler does all the work of a GET, but the context of a
+// stream ends with its first flush: the answer to HEAD is complete then. The handler never
+// sees HEAD, so do not use it when one of yours treats HEAD differently.
 func HeadAsGet(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
 			// On a copy: net/http drops the body by the method of its own request
-			get := *r
-			get.Method = http.MethodGet
-			r = &get
+			r = r.WithContext(ctx)
+			r.Method = http.MethodGet
+			w = &watchedWriter{ResponseWriter: w, flushed: cancel}
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -110,6 +128,7 @@ func Recover(report Report) func(http.Handler) http.Handler {
 type watchedWriter struct {
 	http.ResponseWriter
 	started bool
+	flushed func() // may be nil
 }
 
 // WriteHeader implements http.ResponseWriter. The response comes after those below 200.
@@ -129,11 +148,25 @@ func (w *watchedWriter) Write(b []byte) (int, error) {
 // FlushError is what http.ResponseController calls.
 func (w *watchedWriter) FlushError() error {
 	w.started = true
-	return http.NewResponseController(w.ResponseWriter).Flush()
+	err := http.NewResponseController(w.ResponseWriter).Flush()
+	if w.flushed != nil {
+		w.flushed()
+	}
+	return err
 }
 
 // Flush implements http.Flusher, which streams ask for.
 func (w *watchedWriter) Flush() { _ = w.FlushError() }
+
+// Hijack implements http.Hijacker, which WebSocket libraries ask for. No answer can be
+// written after it.
+func (w *watchedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil {
+		w.started = true
+	}
+	return conn, rw, err
+}
 
 // Unwrap lets http.ResponseController reach the rest.
 func (w *watchedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
