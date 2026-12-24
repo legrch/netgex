@@ -23,6 +23,7 @@ const (
 	backendPrometheus = "prometheus"
 	backendOTLP       = "otlp"
 	backendGlobal     = "global"
+	backendNone       = "none"
 )
 
 // shutdownGrace is how long a provider gets to stop, flushing what it holds,

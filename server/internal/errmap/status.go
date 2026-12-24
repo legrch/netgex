@@ -46,6 +46,24 @@ func KeepStatus(err error) (error, bool) {
 	return &statusWrapper{status: kept, original: err, itself: true}, true
 }
 
+// Private returns err for a log, with what its text leaves out because a caller could see
+// it. An error says that there is such a part with a PrivateCause method, as those of
+// transports/grpc do; found is false when err has none.
+func Private(err error) (private error, found bool) {
+	if from, ok := err.(interface{ PrivateCause() error }); ok {
+		if cause := from.PrivateCause(); cause != nil {
+			return withCause{err, cause}, true
+		}
+	}
+	return err, false
+}
+
+// withCause is an error and its private cause in a log.
+type withCause struct{ err, cause error }
+
+func (e withCause) Error() string   { return e.err.Error() + ": " + e.cause.Error() }
+func (e withCause) Unwrap() []error { return []error{e.err, e.cause} }
+
 // Original returns the error the application gave for err, the error of a call: err
 // itself when neither the mapper nor KeepStatus made it.
 func Original(err error) error {

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -507,4 +508,100 @@ func TestRegisterRefuses(t *testing.T) {
 			t.Errorf("%s: something was registered", name)
 		}
 	}
+}
+
+// A connect error is an answer of its own, like a status is to gRPC. One that came from
+// another service is not: the code of that call says nothing about this one.
+func TestConnectErrors(t *testing.T) {
+	own := connect.NewError(connect.CodeUnauthenticated, "sign in \xff first").
+		WithDetail(&connect.ErrorDetail{Type: "google.protobuf.Empty"})
+	for name, tt := range map[string]struct {
+		err    error
+		want   string // of the answer
+		logged string // by the error mapper
+	}{
+		"own":           {own, "Unauthenticated sign in \uFFFD first", ""},
+		"with a cause":  {own.WithCause(errors.New("private")), "Unauthenticated sign in \uFFFD first", own.Error() + ": private"},
+		"remote":        {own.WithRemote(), "Internal internal error", "internal error: " + own.Error()},
+		"inside":        {fmt.Errorf("outer: %w", own), "Internal internal error", "outer: " + own.Error()},
+		"nil":           {(*connect.Error)(nil), "Internal internal error", "unknown"},
+		"unimplemented": {connect.NewError(connect.CodeUnimplemented, ""), "Unimplemented ", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			seen, logged := make(chan error, 1), make(chan string, 1)
+			lines := &log{}
+			account := &fake.Account{OnShow: func(context.Context) (*testapi.AccountResponse, error) { return nil, tt.err }}
+			r := start(t, bridged(t, account), server.WithLogger(slog.New(slog.NewTextHandler(lines, nil))),
+				server.WithRequestLogging(true), server.WithRequestLogErrors(true),
+				server.WithErrorMapper(server.ErrorMapperConfig{
+					Log: func(_ context.Context, _ string, err error, _ []string) { logged <- err.Error() },
+				}),
+				server.WithGRPCUnaryInterceptors(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+					resp, err := next(ctx, req)
+					seen <- err
+					return resp, err
+				}))
+			_, err := r.client.Show(t.Context(), &emptypb.Empty{})
+			got := status.Convert(err)
+			if answer := got.Code().String() + " " + got.Message(); answer != tt.want {
+				t.Errorf("the answer is %q, want %q", answer, tt.want)
+			}
+			if inner := <-seen; !errors.Is(inner, tt.err) {
+				t.Errorf("an interceptor got %v without the error of the method", inner)
+			}
+			close(logged)
+			if text := <-logged; text != tt.logged {
+				t.Errorf("the mapper logged %q, want %q", text, tt.logged)
+			}
+			line := lines.String()
+			if tt.logged != "" && !strings.Contains(line, strconv.Quote(tt.logged)) && !strings.Contains(line, "error="+tt.logged) {
+				t.Errorf("the request log misses %q:\n%s", tt.logged, line)
+			}
+			if name == "own" && (len(got.Details()) != 1 || fmt.Sprintf("%T", got.Details()[0]) != "*emptypb.Empty") {
+				t.Errorf("the details are %v", got.Details())
+			}
+		})
+	}
+}
+
+// A server without an error mapper sends the text of an error it does not know.
+func TestRemoteErrorsWithoutAMapper(t *testing.T) {
+	account := &fake.Account{OnShow: func(context.Context) (*testapi.AccountResponse, error) {
+		return nil, connect.NewError(connect.CodePermissionDenied, "secret of another service").WithRemote()
+	}}
+	srv := grpc.NewServer()
+	bridged(t, account)(srv)
+	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_, err = testapi.NewAccountClient(conn).Show(t.Context(), &emptypb.Empty{})
+	if got := status.Convert(err); got.Code() != codes.Unknown || got.Message() != "internal error" {
+		t.Errorf("the answer is %v", got)
+	}
+}
+
+// log is a buffer for the lines of a running server.
+type log struct {
+	mu   sync.Mutex
+	text strings.Builder
+}
+
+func (l *log) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.text.Write(p)
+}
+
+func (l *log) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.text.String()
 }

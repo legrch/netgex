@@ -346,3 +346,12 @@ func TestAdditionalOptionsLeaveReplaceSemantics(t *testing.T) {
 	NewServer(WithServices(shorter...), WithAdditionalServices(b))
 	assert.Same(t, c, backing[1])
 }
+
+func TestWithConfig_IsCopied(t *testing.T) {
+	shared := config.NewConfig()
+	first := NewServer(WithConfig(shared), WithGRPCAddress(":1"))
+	second := NewServer(WithConfig(shared), WithGRPCAddress(":2"))
+	assert.Equal(t, ":1", first.cfg.GRPCAddress)
+	assert.Equal(t, ":2", second.cfg.GRPCAddress)
+	assert.Equal(t, config.NewConfig(), shared)
+}

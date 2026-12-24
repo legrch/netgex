@@ -144,11 +144,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/legrch/netgex/server"
 	"github.com/legrch/netgex/service"
 	"github.com/rs/cors"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/runtime"
 )
 
 func main() {
@@ -294,7 +294,8 @@ includes those details in its default gRPC status JSON. Use
 keys. The callback receives the original error, which may contain private
 information. It is called for errors the mapper translates: classified errors,
 neutral-method errors, multi-cause errors, context errors and the Internal
-fallback. A valid outermost `GRPCStatus()` and a nil error bypass it. For a
+fallback. A valid outermost `GRPCStatus()` and a nil error bypass it, except a
+`*connect.Error` with a cause that came through `transports/grpc`. For a
 classified occurrence, the discarded keys are included; other errors have no
 discarded keys. A panic in the callback is caught and reported through the
 server logger, and does not change the mapped status.
@@ -473,7 +474,9 @@ func (b Billing) RegisterGRPC(s *grpc.Server) {
 
 - For gRPC nothing else changes. The interceptors of the gRPC server, the error
   mapper among them, run around the chain and get the typed request and the
-  original error. Install a policy there or on the `connect.Server`, not on both:
+  original error. A `*connect.Error` comes to them as a gRPC status around it, so
+  look for it with `errors.As`; one from a call to another service keeps its text
+  from the caller. Install a policy there or on the `connect.Server`, not on both:
   it would run twice.
 - `grpc.SetHeader` and `grpc.SetTrailer` work in a method as before, but fail when
   another transport calls it. A method on several transports sets the headers of
@@ -593,6 +596,10 @@ server.WithHTTPMiddleware(
 - `httpx.HeadAsGet` answers HEAD where there is a GET, instead of 501.
 
 The first middleware is outermost, and CORS is around all of them.
+
+The gateway itself answers `/health`, so a method with that path is never reached. It also
+redirects a path with `//` in it to the clean one: send a path parameter that has slashes
+of its own, such as an address, with `%2F` in their place.
 
 ### gRPC deadlines
 
@@ -1008,6 +1015,12 @@ each job a unique, nonzero `LockID` that is the same on every replica. The pool
 must connect directly to PostgreSQL or through a session-affine proxy. Transaction
 and statement pooling, including PgBouncer in those modes, is not supported. Prefer
 a dedicated pool because a running job holds one session until it finishes.
+
+The lock keeps two runs of a job from overlapping. It does not make the job run once for
+all replicas: one whose time comes after the run has ended runs the job again. With
+`Every` each replica counts from its own start, so the job runs up to once per interval on
+each of them; with `Cron` a clock that is late by more than the job takes is enough. Make
+a job harmless to repeat, or record in your store what is done.
 
 `scheduler.WithLockTimeout(d)` bounds the whole lock acquisition call, including
 pool checkout; its default is 10 seconds. A timeout skips the run and is logged

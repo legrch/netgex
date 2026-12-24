@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,20 +30,19 @@ const (
 	StartupDelay = 100 * time.Millisecond
 )
 
-// parseLogLevel converts a string log level to slog.Level
-func parseLogLevel(level string) slog.Level {
-	switch level {
-	case "debug":
-		return slog.LevelDebug
-	case "info":
-		return slog.LevelInfo
-	case "warn":
+// parseLogLevel converts the name of a level, in any case and with spaces around it, to
+// slog.Level. "warning" is the same as "warn", and what slog.Level reads, such as
+// "INFO+2", is a level too. Anything else is info.
+func parseLogLevel(name string) slog.Level {
+	name = strings.TrimSpace(name)
+	if strings.EqualFold(name, "warning") {
 		return slog.LevelWarn
-	case "error":
-		return slog.LevelError
-	default:
+	}
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(name)); err != nil {
 		return slog.LevelInfo
 	}
+	return level
 }
 
 // Process is an interface for components that can be started and stopped.

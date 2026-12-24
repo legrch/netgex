@@ -67,6 +67,10 @@ func (s *Service) setupTracing(ctx context.Context) error {
 		exporter = exp
 		s.logger.Info("initialized OTLP trace exporter for Jaeger", "endpoint", cfg.Endpoint)
 
+	case backendNone:
+		s.logger.Info("tracing has no backend")
+		return nil
+
 	default:
 		return fmt.Errorf("unsupported tracing backend: %s", cfg.Backend)
 	}

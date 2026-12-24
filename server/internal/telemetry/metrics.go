@@ -68,6 +68,10 @@ func (s *Service) setupMetrics(ctx context.Context) error {
 		s.afterPreRun(kindMeter, func() func() { return publishMeterProvider(mp) })
 		s.logger.Info("initialized OTLP metrics exporter", "endpoint", cfg.Endpoint)
 
+	case backendNone:
+		s.logger.Info("metrics have no backend")
+		return nil
+
 	default:
 		return fmt.Errorf("unsupported metrics backend: %s", cfg.Backend)
 	}

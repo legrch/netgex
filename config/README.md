@@ -67,11 +67,12 @@ srv := server.NewServer(server.WithConfig(cfg))
 ## Environment Variables
 
 These are the variables of `config.Config` itself. Where `<PREFIX>` is the prefix
-given to `config.LoadFromEnv`, each is read as `<PREFIX>_NAME`, then as `NAME`.
+given to `config.LoadFromEnv`, each is read as `<PREFIX>_NAME`, then as `NAME`, and so are those of
+telemetry.
 
 | Variable                   | Description                                          | Default       |
 |----------------------------|------------------------------------------------------|---------------|
-| `LOG_LEVEL`                | Log level: `debug`, `info`, `warn`, `error`          | `info`        |
+| `LOG_LEVEL`                | Log level: `debug`, `info`, `warn`, `error`, in any case | `info`        |
 | `CLOSE_TIMEOUT`            | Drain period of each server on shutdown              | `10s`         |
 | `GRPC_ADDRESS`             | gRPC server address                                  | `:9090`       |
 | `HTTP_ADDRESS`             | HTTP/REST gateway address                            | `:8080`       |

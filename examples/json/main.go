@@ -21,28 +21,7 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	// Example 1: Using environment variables for JSON configuration
-	// Set environment variables before running:
-	// export JSON_USE_PROTO_NAMES=true
-	// export JSON_EMIT_UNPOPULATED=true
-	// export JSON_USE_ENUM_NUMBERS=false
-	// export JSON_ALLOW_PARTIAL=true
-	// export JSON_MULTILINE=true
-	// export JSON_INDENT="    "
-	// app := server.NewServer(
-	// 	server.WithLogger(logger),
-	// )
-
-	// Example 2: Using direct configuration
-	// jsonConfig := runtime.ServeMuxOption{
-	// 	UseProtoNames:   true,
-	// 	EmitUnpopulated: true,
-	// 	UseEnumNumbers:  false,
-	// 	AllowPartial:    true,
-	// 	Multiline:       true,
-	// 	Indent:          "    ",
-	// }
-
+	// The JSON of the gateway has no environment variables: give the gateway a marshaler
 	app := server.NewServer(
 		server.WithLogger(logger),
 		server.WithGatewayMuxOptions(

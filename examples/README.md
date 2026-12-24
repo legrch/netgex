@@ -30,8 +30,7 @@ Features:
 Examples of JSON configuration options for the gateway.
 
 Features:
-- Configuring JSON options from environment variables
-- Setting JSON options programmatically
+- Setting the JSON options of the gateway
 
 ## Running the Examples
 

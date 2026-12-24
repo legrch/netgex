@@ -1,7 +1,6 @@
 package config
 
 import (
-	"os"
 	"testing"
 	"time"
 
@@ -55,11 +54,32 @@ func TestLoadFromEnv(t *testing.T) {
 				"TEST_GRPC_RECOVERY_DISABLED": "true",
 				"TEST_GRPC_REQUEST_LOGGING":   "true",
 				"TEST_SPLASH_DISABLED":        "true",
+
+				"TEST_TRACING_ENABLED":                "true",
+				"TRACING_BACKEND":                     "otlp",
+				"TEST_TRACING_BACKEND":                "jaeger",
+				"METRICS_BACKEND":                     "otlp",
+				"TEST_OTEL_BATCH_TIMEOUT":             "7s",
+				"TEST_LOGGING_BACKEND":                "global",
+				"TEST_PROFILING_TYPES":                "cpu",
+				"TEST_METRICS_PATH":                   "/short",
+				"TEST_TELEMETRY_METRICS_METRICS_PATH": "/long",
+				"TEST_TELEMETRY_METRICS_METRICS_PORT": "9999",
 			},
 			validate: func(t *testing.T, cfg *Config) {
 				assert.True(t, cfg.RecoveryDisabled)
 				assert.True(t, cfg.RequestLogging)
 				assert.True(t, cfg.SplashDisabled)
+				telemetry := NewConfig().Telemetry
+				telemetry.Tracing.Enabled = true
+				telemetry.Tracing.Backend = "jaeger"
+				telemetry.Metrics.Backend = "otlp"
+				telemetry.Metrics.Path = "/long"
+				telemetry.Metrics.Port = 9999
+				telemetry.OTEL.BatchTimeout = 7 * time.Second
+				telemetry.Logging.Backend = "global"
+				telemetry.Profiling.Types = "cpu"
+				assert.Equal(t, telemetry, cfg.Telemetry)
 				assert.Equal(t, "debug", cfg.LogLevel)
 				assert.Equal(t, 5*time.Second, cfg.CloseTimeout)
 				assert.Equal(t, ":50051", cfg.GRPCAddress)
@@ -87,9 +107,38 @@ func TestLoadFromEnv(t *testing.T) {
 	}
 }
 
+// Kubernetes sets METRICS_PORT=tcp://… for a Service with the name "metrics".
+func TestLoadFromEnv_IgnoresWhatAPrefixedNameReplaces(t *testing.T) {
+	t.Setenv("METRICS_PORT", "tcp://10.0.0.1:9091")
+	_, err := LoadFromEnv("test")
+	require.ErrorContains(t, err, "METRICS_PORT")
+	for _, name := range []string{"TEST_METRICS_PORT", "TEST_TELEMETRY_METRICS_METRICS_PORT"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, "9999")
+			cfg, err := LoadFromEnv("test")
+			require.NoError(t, err)
+			assert.Equal(t, 9999, cfg.Telemetry.Metrics.Port)
+		})
+	}
+}
+
+// Without variables the defaults in the tags are those of NewConfig.
+func TestLoadFromEnv_WithoutPrefix(t *testing.T) {
+	cfg, err := LoadFromEnv("")
+	require.NoError(t, err)
+	assert.Equal(t, NewConfig(), cfg)
+
+	t.Setenv("GRPC_ADDRESS", ":1")
+	t.Setenv("OTEL_ENABLED", "true")
+	cfg, err = LoadFromEnv("")
+	require.NoError(t, err)
+	assert.Equal(t, ":1", cfg.GRPCAddress)
+	assert.True(t, cfg.Telemetry.OTEL.Enabled)
+}
+
 func TestLoadFromEnv_InvalidFormat(t *testing.T) {
 	// Setup environment with invalid format
-	os.Setenv("TEST_CLOSE_TIMEOUT", "invalid")
+	t.Setenv("TEST_CLOSE_TIMEOUT", "invalid")
 
 	// Act
 	_, err := LoadFromEnv("TEST")

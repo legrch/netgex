@@ -1,6 +1,10 @@
 package config
 
 import (
+	"fmt"
+	"os"
+	"reflect"
+	"strings"
 	"time"
 
 	"github.com/kelseyhightower/envconfig"
@@ -225,9 +229,55 @@ func NewConfig() *Config {
 	}
 }
 
-// LoadFromEnv loads configuration from environment variables
+// LoadFromEnv loads configuration from environment variables. Each has the name in the tag
+// of its field: with a prefix, <PREFIX>_NAME is read, and NAME when that is not set. A
+// variable that is not chosen is not looked at, so it may have any value.
 func LoadFromEnv(prefix string) (*Config, error) {
 	cfg := NewConfig()
-	err := envconfig.Process(prefix, cfg)
-	return cfg, err
+	if prefix != "" {
+		prefix = strings.ToUpper(prefix) + "_"
+	}
+	var s settings
+	s.add(reflect.ValueOf(cfg).Elem(), "", prefix, prefix)
+
+	// envconfig reads the variable in the tag of a field: give it fields with the chosen ones
+	chosen := reflect.New(reflect.StructOf(s.fields))
+	if err := envconfig.Process("", chosen.Interface()); err != nil {
+		return cfg, err
+	}
+	for i, value := range s.values {
+		value.Set(chosen.Elem().Field(i))
+	}
+	return cfg, nil
+}
+
+// settings are all fields of a configuration, those of the structs in it too.
+type settings struct {
+	values []reflect.Value
+	fields []reflect.StructField
+}
+
+// add takes the fields of from. Its path is the names of the fields around it, and nested
+// the prefix of the names envconfig itself would give, such as TELEMETRY_METRICS_NAME.
+func (s *settings) add(from reflect.Value, path, nested, prefix string) {
+	for i := range from.NumField() {
+		field := from.Type().Field(i)
+		if field.Type.Kind() == reflect.Struct {
+			s.add(from.Field(i), path+field.Name, nested+strings.ToUpper(field.Name)+"_", prefix)
+			continue
+		}
+		name := field.Tag.Get("envconfig")
+		variable := name
+		for _, candidate := range []string{nested + name, prefix + name} {
+			if _, set := os.LookupEnv(candidate); set {
+				variable = candidate
+				break
+			}
+		}
+		s.values = append(s.values, from.Field(i))
+		s.fields = append(s.fields, reflect.StructField{
+			Name: path + field.Name, Type: field.Type,
+			Tag: reflect.StructTag(fmt.Sprintf("envconfig:%q default:%q", variable, field.Tag.Get("default"))),
+		})
+	}
 }

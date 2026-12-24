@@ -11,9 +11,12 @@ import (
 	"strings"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connectproto"
+	spb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -37,10 +40,12 @@ type Service struct {
 //
 // To gRPC the methods look as if they were registered there directly. The
 // interceptors of the gRPC server run around the chain of srv, once for each
-// call, and get the typed request. An error comes to them unchanged, so the
-// server needs what every gRPC server needs to keep private text off the wire,
-// such as the error mapper of server.Server. Do not install the same policy both
-// there and on srv: it would run twice.
+// call, and get the typed request. An error that is a *connect.Error itself comes to
+// them as a gRPC status around it, with its code, message and details, or as "internal
+// error" when it is from a call to another service. The logs of server.Server have its
+// cause. Any other error comes to them unchanged, so the server needs what every gRPC
+// server needs to keep private text off the wire, such as the error mapper of
+// server.Server. Do not install the same policy both there and on srv: it would run twice.
 //
 // A method can set response metadata the gRPC way, with grpc.SetHeader and
 // grpc.SetTrailer, which fail on the other transports. What it sets in the
@@ -126,7 +131,7 @@ func invoke(ctx context.Context, method rpc.Method, req any) (any, error) {
 	}
 	resp, err := method.CallWithHeaders(ctx, callInfo(ctx), func(to proto.Message) error { return clone(to, from) })
 	if err != nil {
-		return nil, err
+		return nil, withStatus(err)
 	}
 	// Both fail only after the method sent its headers itself. The method has
 	// succeeded, and an error now would say that it did not.
@@ -137,6 +142,47 @@ func invoke(ctx context.Context, method rpc.Method, req any) (any, error) {
 		_ = grpc.SetTrailer(ctx, md)
 	}
 	return resp.Message, nil
+}
+
+// statusError is a connect error as a gRPC status.
+type statusError struct {
+	from   *connect.Error
+	status *status.Status
+}
+
+func (e *statusError) GRPCStatus() *status.Status { return e.status }
+func (e *statusError) Error() string              { return e.from.Error() }
+func (e *statusError) Unwrap() error              { return e.from }
+
+// PrivateCause is for the logs of server.Server: Error leaves the cause out.
+func (e *statusError) PrivateCause() error { return e.from.Unwrap() }
+
+// remoteError is an error of a call to another service. Its text would go to the caller
+// of a server without an error mapper.
+type remoteError struct{ from *connect.Error }
+
+func (*remoteError) Error() string         { return "internal error" }
+func (e *remoteError) Unwrap() error       { return e.from }
+func (e *remoteError) PrivateCause() error { return e.from }
+
+// withStatus gives a connect error the status it stands for: gRPC knows only its own
+// errors. One that a client got from another service is not an answer to this caller.
+func withStatus(err error) error {
+	from, ok := err.(*connect.Error) // one inside another error is not the answer
+	if !ok || from == nil {
+		return err
+	}
+	if from.IsRemote() {
+		return &remoteError{from}
+	}
+	st := &spb.Status{
+		Code:    int32(from.Code()), //nolint:gosec // the codes of connect are those of gRPC
+		Message: strings.ToValidUTF8(from.Message(), "\uFFFD"),
+	}
+	for _, detail := range from.Details() {
+		st.Details = append(st.Details, connectproto.ErrorDetailToAny(detail))
+	}
+	return &statusError{from, status.FromProto(st)}
 }
 
 // clone gives the method a request of its own: an interceptor of the chain may
