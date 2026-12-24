@@ -1,7 +1,6 @@
 package config
 
 import (
-	"os"
 	"testing"
 	"time"
 
@@ -108,9 +107,38 @@ func TestLoadFromEnv(t *testing.T) {
 	}
 }
 
+// Kubernetes sets METRICS_PORT=tcp://… for a Service with the name "metrics".
+func TestLoadFromEnv_IgnoresWhatAPrefixedNameReplaces(t *testing.T) {
+	t.Setenv("METRICS_PORT", "tcp://10.0.0.1:9091")
+	_, err := LoadFromEnv("test")
+	require.ErrorContains(t, err, "METRICS_PORT")
+	for _, name := range []string{"TEST_METRICS_PORT", "TEST_TELEMETRY_METRICS_METRICS_PORT"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, "9999")
+			cfg, err := LoadFromEnv("test")
+			require.NoError(t, err)
+			assert.Equal(t, 9999, cfg.Telemetry.Metrics.Port)
+		})
+	}
+}
+
+// Without variables the defaults in the tags are those of NewConfig.
+func TestLoadFromEnv_WithoutPrefix(t *testing.T) {
+	cfg, err := LoadFromEnv("")
+	require.NoError(t, err)
+	assert.Equal(t, NewConfig(), cfg)
+
+	t.Setenv("GRPC_ADDRESS", ":1")
+	t.Setenv("OTEL_ENABLED", "true")
+	cfg, err = LoadFromEnv("")
+	require.NoError(t, err)
+	assert.Equal(t, ":1", cfg.GRPCAddress)
+	assert.True(t, cfg.Telemetry.OTEL.Enabled)
+}
+
 func TestLoadFromEnv_InvalidFormat(t *testing.T) {
 	// Setup environment with invalid format
-	os.Setenv("TEST_CLOSE_TIMEOUT", "invalid")
+	t.Setenv("TEST_CLOSE_TIMEOUT", "invalid")
 
 	// Act
 	_, err := LoadFromEnv("TEST")

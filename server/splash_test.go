@@ -3,6 +3,7 @@ package server
 import (
 	"io"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -54,9 +55,12 @@ func TestServer_SplashOmitsDisabledPprof(t *testing.T) {
 	assert.NotContains(t, NewServer(WithPprof(false)).splashScreen().String(), "Profiling:")
 }
 
-// Without the directory the gateway has no Swagger UI, and a link to it would be broken.
+// Without a document the Swagger UI has nothing to show, and a link to it would be broken.
 func TestSplashScreen_Swagger(t *testing.T) {
-	assert.Contains(t, NewServer(WithSwaggerDir(t.TempDir())).splashScreen().String(), "Swagger UI")
+	dir := t.TempDir()
+	assert.NotContains(t, NewServer(WithSwaggerDir(dir)).splashScreen().String(), "Swagger UI")
 	assert.NotContains(t, NewServer(WithSwaggerDir("absent")).splashScreen().String(), "Swagger UI")
-	assert.NotContains(t, NewServer(WithSwaggerDir(t.TempDir()), WithSwagger(false)).splashScreen().String(), "Swagger UI")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "api.swagger.json"), []byte("{}"), 0o600))
+	assert.Contains(t, NewServer(WithSwaggerDir(dir)).splashScreen().String(), "Swagger UI")
+	assert.NotContains(t, NewServer(WithSwaggerDir(dir), WithSwagger(false)).splashScreen().String(), "Swagger UI")
 }

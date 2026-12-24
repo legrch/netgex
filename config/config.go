@@ -1,7 +1,7 @@
 package config
 
 import (
-	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"strings"
@@ -229,36 +229,55 @@ func NewConfig() *Config {
 	}
 }
 
-// LoadFromEnv loads configuration from environment variables: NAME, or <prefix>_NAME,
-// which comes first, when prefix is not empty.
+// LoadFromEnv loads configuration from environment variables. Each has the name in the tag
+// of its field: with a prefix, <PREFIX>_NAME is read, and NAME when that is not set. A
+// variable that is not chosen is not looked at, so it may have any value.
 func LoadFromEnv(prefix string) (*Config, error) {
 	cfg := NewConfig()
-	if err := envconfig.Process(prefix, cfg); err != nil || prefix == "" {
+	if prefix != "" {
+		prefix = strings.ToUpper(prefix) + "_"
+	}
+	var s settings
+	s.add(reflect.ValueOf(cfg).Elem(), "", prefix, prefix)
+
+	// envconfig reads the variable in the tag of a field: give it fields with the chosen ones
+	chosen := reflect.New(reflect.StructOf(s.fields))
+	if err := envconfig.Process("", chosen.Interface()); err != nil {
 		return cfg, err
 	}
-	// envconfig puts the names of the outer fields before those of the telemetry settings
-	t := &cfg.Telemetry
-	return cfg, errors.Join(
-		loadPrefixed(prefix, "TRACING", &t.Tracing), loadPrefixed(prefix, "METRICS", &t.Metrics),
-		loadPrefixed(prefix, "LOGGING", &t.Logging), loadPrefixed(prefix, "PROFILING", &t.Profiling),
-		loadPrefixed(prefix, "OTEL", &t.OTEL))
+	for i, value := range s.values {
+		value.Set(chosen.Elem().Field(i))
+	}
+	return cfg, nil
 }
 
-// loadPrefixed sets the settings of group that have a variable <prefix>_NAME, except
-// those set by the name envconfig gives them, <prefix>_TELEMETRY_<name>_NAME.
-func loadPrefixed[T any](prefix, name string, group *T) error {
-	var loaded T
-	if err := envconfig.Process(prefix, &loaded); err != nil {
-		return err
-	}
-	to, from := reflect.ValueOf(group).Elem(), reflect.ValueOf(loaded)
-	for i := range to.NumField() {
-		variable := to.Type().Field(i).Tag.Get("envconfig")
-		_, short := os.LookupEnv(strings.ToUpper(prefix + "_" + variable))
-		_, long := os.LookupEnv(strings.ToUpper(prefix + "_TELEMETRY_" + name + "_" + variable))
-		if short && !long {
-			to.Field(i).Set(from.Field(i))
+// settings are all fields of a configuration, those of the structs in it too.
+type settings struct {
+	values []reflect.Value
+	fields []reflect.StructField
+}
+
+// add takes the fields of from. Its path is the names of the fields around it, and nested
+// the prefix of the names envconfig itself would give, such as TELEMETRY_METRICS_NAME.
+func (s *settings) add(from reflect.Value, path, nested, prefix string) {
+	for i := range from.NumField() {
+		field := from.Type().Field(i)
+		if field.Type.Kind() == reflect.Struct {
+			s.add(from.Field(i), path+field.Name, nested+strings.ToUpper(field.Name)+"_", prefix)
+			continue
 		}
+		name := field.Tag.Get("envconfig")
+		variable := name
+		for _, candidate := range []string{nested + name, prefix + name} {
+			if _, set := os.LookupEnv(candidate); set {
+				variable = candidate
+				break
+			}
+		}
+		s.values = append(s.values, from.Field(i))
+		s.fields = append(s.fields, reflect.StructField{
+			Name: path + field.Name, Type: field.Type,
+			Tag: reflect.StructTag(fmt.Sprintf("envconfig:%q default:%q", variable, field.Tag.Get("default"))),
+		})
 	}
-	return nil
 }

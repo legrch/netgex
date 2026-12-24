@@ -369,6 +369,18 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return err
 }
 
+// SwaggerFile returns the first *.swagger.json file of dir, which the Swagger UI shows, or
+// "" when there is none.
+func SwaggerFile(dir string) (string, error) {
+	entries, err := os.ReadDir(dir)
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".swagger.json") {
+			return filepath.Join(dir, entry.Name()), nil
+		}
+	}
+	return "", err
+}
+
 // registerSwaggerHandler registers the Swagger UI handler
 func (s *Server) registerSwaggerHandler(mux *http.ServeMux) {
 	// Check if swagger directory exists
@@ -377,22 +389,17 @@ func (s *Server) registerSwaggerHandler(mux *http.ServeMux) {
 		return
 	}
 
-	// Find first swagger file
-	entries, err := os.ReadDir(s.swaggerDir)
+	swaggerFile, err := SwaggerFile(s.swaggerDir)
 	if err != nil {
 		s.logger.Warn("failed to read swagger directory", "error", err)
 		return
 	}
-
-	// Find first swagger file and serve it as doc.json
-	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".swagger.json") {
-			swaggerFile := filepath.Join(s.swaggerDir, entry.Name())
-			mux.HandleFunc("/swagger/doc.json", func(w http.ResponseWriter, r *http.Request) {
-				http.ServeFile(w, r, swaggerFile)
-			})
-			break
-		}
+	if swaggerFile == "" {
+		s.logger.Warn("no *.swagger.json file for the Swagger UI", "dir", s.swaggerDir)
+	} else {
+		mux.HandleFunc("/swagger/doc.json", func(w http.ResponseWriter, r *http.Request) {
+			http.ServeFile(w, r, swaggerFile)
+		})
 	}
 
 	// Configure swagger options

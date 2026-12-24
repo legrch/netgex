@@ -80,6 +80,7 @@ func (m *Mapper) mapError(ctx context.Context, method string, err error) error {
 	var dropped []string
 	if _, neutral := m.neutral[method]; neutral {
 		if direct := outermostStatus(err); direct != nil {
+			m.logPrivate(ctx, method, err)
 			return &statusWrapper{status: direct, original: err, itself: true}
 		}
 		mapped = neutralStatus()
@@ -87,14 +88,24 @@ func (m *Mapper) mapError(ctx context.Context, method string, err error) error {
 		var direct bool
 		mapped, dropped, direct = Status(ctx, err, m.inspectJoined)
 		if direct {
+			m.logPrivate(ctx, method, err)
 			return &statusWrapper{status: mapped, original: err, itself: true}
 		}
 	}
 
 	if m.log != nil {
-		m.logSafely(ctx, method, err, dropped)
+		private, _ := Private(err)
+		m.logSafely(ctx, method, private, dropped)
 	}
 	return &statusWrapper{status: mapped, original: err}
+}
+
+// logPrivate tells about an error with a status itself only when it has a private cause:
+// nothing else would say what happened.
+func (m *Mapper) logPrivate(ctx context.Context, method string, err error) {
+	if private, found := Private(err); found && m.log != nil {
+		m.logSafely(ctx, method, private, nil)
+	}
 }
 
 func (m *Mapper) logSafely(ctx context.Context, method string, err error, dropped []string) {

@@ -15,14 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `transports/grpc` answers with the code, the message and the details of a `*connect.Error` that a method or
-  an interceptor returns. Before, gRPC clients got `Unknown`, or `Internal` with the error mapper. An error
-  that a connect client got from another service is still not passed on.
+  an interceptor returns. Before, gRPC clients got `Unknown`, or `Internal` with the error mapper. gRPC
+  interceptors find it with `errors.As`, and its cause goes to `ErrorMapperConfig.Log` and the request log.
+  The text of an error that a connect client got from another service no longer reaches callers of a server
+  without the mapper.
 - The gateway reaches the gRPC server of its own process past `HTTPS_PROXY`, and passes on responses above
   4 MiB, which it answered with 429 after the method had run. The options of the gRPC server bound them.
 - `TRACING_BACKEND=none`, the default, and `METRICS_BACKEND=none` no longer stop a server with telemetry
   from starting.
-- `config.LoadFromEnv` with a prefix reads the telemetry variables with it too, such as `APP_TRACING_ENABLED`.
-- The banner has a link to the Swagger UI only when there is one.
+- `config.LoadFromEnv` with a prefix reads the telemetry variables with it too, such as `APP_TRACING_ENABLED`,
+  and does not fail for a bad value of a variable that a prefixed one replaces.
+- The banner has a link to the Swagger UI only when there is a document to show.
 - The documentation says what a job lock does not do across replicas and which paths the gateway keeps, and
   its complete example compiles.
 - `LOG_LEVEL` takes a level in any case, with spaces around it, and `warning`. Before, such as `DEBUG` was

@@ -294,7 +294,8 @@ includes those details in its default gRPC status JSON. Use
 keys. The callback receives the original error, which may contain private
 information. It is called for errors the mapper translates: classified errors,
 neutral-method errors, multi-cause errors, context errors and the Internal
-fallback. A valid outermost `GRPCStatus()` and a nil error bypass it. For a
+fallback. A valid outermost `GRPCStatus()` and a nil error bypass it, except a
+`*connect.Error` with a cause that came through `transports/grpc`. For a
 classified occurrence, the discarded keys are included; other errors have no
 discarded keys. A panic in the callback is caught and reported through the
 server logger, and does not change the mapped status.
@@ -473,7 +474,9 @@ func (b Billing) RegisterGRPC(s *grpc.Server) {
 
 - For gRPC nothing else changes. The interceptors of the gRPC server, the error
   mapper among them, run around the chain and get the typed request and the
-  original error. Install a policy there or on the `connect.Server`, not on both:
+  original error. A `*connect.Error` comes to them as a gRPC status around it, so
+  look for it with `errors.As`; one from a call to another service keeps its text
+  from the caller. Install a policy there or on the `connect.Server`, not on both:
   it would run twice.
 - `grpc.SetHeader` and `grpc.SetTrailer` work in a method as before, but fail when
   another transport calls it. A method on several transports sets the headers of

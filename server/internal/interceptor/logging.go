@@ -90,9 +90,10 @@ func (e overrun) Unwrap() []error { return []error{e.replacement, e.late} }
 // refusal, for the text around it is not in the answer.
 func original(ctx context.Context, err error, rep rpc.Report, noRefusals bool) error {
 	refusal := errmap.HadStatus(err, rep.Itself)
-	err = errmap.Original(err)
+	err, _ = errmap.Private(errmap.Original(err))
 	if l, ok := ctx.Value(lateKey{}).(*late); ok && l.err != nil && (!noRefusals || !l.isRefusal()) {
-		return overrun{err, l.err}
+		private, _ := errmap.Private(l.err)
+		return overrun{err, private}
 	}
 	if noRefusals && refusal {
 		return nil
