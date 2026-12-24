@@ -45,8 +45,10 @@ type Scheduler struct {
 	metricsRegistered bool
 	started           bool
 	admissionClosed   atomic.Bool
-	stopping          chan struct{}
-	stopOnce          sync.Once // closes stopping and starts stop without mu
+	stopping          context.Context // ends when Shutdown begins
+	beginStop         context.CancelFunc
+	stopOnce          sync.Once      // ends stopping and starts stop without mu
+	runs              sync.WaitGroup // the runs in progress; mu guards Add, and none is added once stopping ended
 	shutdownDone      chan struct{}
 	shutdownErr       error
 }
@@ -57,6 +59,7 @@ func New(logger *slog.Logger, opts ...Option) (*Scheduler, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	stopping, beginStop := context.WithCancel(context.Background())
 	s := &Scheduler{
 		// A panicking handler must not end a run or the process.
 		logger:          safe.Logger(logger).With("component", "scheduler"),
@@ -65,7 +68,8 @@ func New(logger *slog.Logger, opts ...Option) (*Scheduler, error) {
 		lockTimeout:     defaultLockTimeout,
 		jobs:            make(map[string]struct{}),
 		lockIDs:         make(map[int64]string),
-		stopping:        make(chan struct{}),
+		stopping:        stopping,
+		beginStop:       beginStop,
 		shutdownDone:    make(chan struct{}),
 	}
 	for _, opt := range opts {

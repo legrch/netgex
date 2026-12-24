@@ -3,7 +3,6 @@ package scheduler
 import (
 	"context"
 	"errors"
-	"fmt"
 )
 
 // PreRun prepares the scheduler for the server lifecycle.
@@ -24,7 +23,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	}
 	select {
 	case <-ctx.Done():
-	case <-s.stopping:
+	case <-s.stopping.Done():
 	}
 	s.admissionClosed.Store(true)
 	return nil
@@ -58,50 +57,4 @@ func (s *Scheduler) prepare(ctx context.Context) error {
 	return s.prepareLocked()
 }
 
-func (s *Scheduler) isStopping() bool {
-	select {
-	case <-s.stopping:
-		return true
-	default:
-		return false
-	}
-}
-
-// Shutdown stops scheduling work, cancels running jobs and waits for them to finish.
-// It can be called before Run. Waiting is bounded by the caller's context; WithShutdownTimeout
-// bounds the wait for jobs, which begins after any preparation in progress.
-func (s *Scheduler) Shutdown(ctx context.Context) error {
-	s.admissionClosed.Store(true)
-	// mu is not taken: a slow preparation or start holds it, and ctx must bound this call.
-	s.stopOnce.Do(func() {
-		close(s.stopping)
-		// Shutdown outlives the caller's context on purpose; ctx bounds only the wait.
-		go s.stop()
-	})
-
-	select {
-	case <-s.shutdownDone:
-		return s.shutdownErr
-	case <-ctx.Done():
-		return fmt.Errorf("scheduler shutdown: %w", ctx.Err())
-	}
-}
-
-func (s *Scheduler) stop() {
-	// Waits for a preparation or start in progress. Later ones see stopping and do nothing.
-	s.mu.Lock()
-	inner := s.inner
-	s.mu.Unlock()
-	// Created after the wait for mu, so that wait does not eat the time given to the jobs.
-	ctx, cancel := context.WithTimeout(context.Background(), s.shutdownTimeout)
-	defer cancel()
-	if inner != nil {
-		if err := inner.ShutdownWithContext(ctx); err != nil {
-			s.shutdownErr = fmt.Errorf("scheduler shutdown: %w", err)
-		}
-	}
-	s.mu.Lock()
-	s.unregisterMetricsLocked()
-	s.mu.Unlock()
-	close(s.shutdownDone)
-}
+func (s *Scheduler) isStopping() bool { return s.stopping.Err() != nil }
