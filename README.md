@@ -28,6 +28,7 @@ This package offers a unified approach to create and manage various server compo
 - `scheduler/pglock/` - Optional PostgreSQL advisory locks for scheduled jobs
 - `config/` - Configuration utilities
 - `clientaddr/` - The network address a call came from, for limits on callers without an account
+- `command/` - The table of the commands of a program
 - `errx/` - Transport-neutral error definitions and occurrences
 - `httpx/` - Middlewares for the HTTP side of a server
 - `ratelimit/` - Limits how often something may happen for each key, in the memory of one process
@@ -448,6 +449,10 @@ os.Exit(commands.Run(ctx, os.Args[1:], os.Stdout, os.Stderr))
 - `Method.CallJSON` calls a method with a protobuf JSON request, for a program
   with its own message loop such as JSON-RPC over a pipe. `rpc.IsInvalidParams`
   tells that the JSON was not a request and the method did not run.
+- `Method.Call` takes a decoder of your own instead. Until it has returned nil the
+  method has not started, so a loop can tell a call that was refused or cancelled
+  before the method from one with an unknown outcome.
+  [This test](tests/integration/jsonrpc/jsonrpc_test.go) is such a loop.
 - The error of the method comes back unchanged, and `errx.Find` tells whether the
   application classified it. Nothing here repeats a call. Whether an action took
   effect is for the application to say: after an error it did not classify, such
@@ -460,6 +465,30 @@ os.Exit(commands.Run(ctx, os.Args[1:], os.Stdout, os.Stderr))
   is private.
 - `cli` exits with 0 for success, 1 for a failure and 64 for a wrong command line,
   when nothing ran. It does not use 2, the exit code of a Go program that panics.
+  When the reader of stdout may leave early, call `signal.Notify` for `SIGPIPE`:
+  otherwise the signal ends the process before it can say that the result was lost.
+
+A program with commands of its own puts them in a table, and one entry can hold the
+methods. For an unknown command `Dispatch` prints nothing and returns 0 and false, so
+the usage and its exit code are yours:
+
+```go
+table, err := command.New( // fails for a name that comes twice
+	command.Command{Name: "serve", Run: serve},
+	command.Command{Name: "plan", Run: func(args []string, _ io.ReadCloser, out io.WriteCloser, diagnostics io.Writer) int {
+		return commands().Run(ctx, append([]string{"plan"}, args...), out, diagnostics)
+	}},
+)
+if err != nil {
+	return err
+}
+code, found := table.Dispatch(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+if !found {
+	fmt.Fprintln(os.Stderr, "usage: app serve | plan")
+	code = cli.Usage
+}
+os.Exit(code)
+```
 
 `transports/grpc` serves whole services of the same server on gRPC, and through
 grpc-gateway on HTTP. Call it where you register a service with gRPC:

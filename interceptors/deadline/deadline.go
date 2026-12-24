@@ -23,7 +23,8 @@ type Policy struct {
 }
 
 // New returns an interceptor that ends the context of a unary call when its limit
-// is over. An earlier deadline of the caller still applies.
+// is over. An earlier deadline of the caller still applies. A method that has not asked
+// for its request by then, because an interceptor took too long, does not start.
 //
 // The limit is cooperative: a method that ignores its context keeps running and
 // keeps the caller waiting. A call whose limit is over when the method returns
@@ -52,7 +53,7 @@ func New(policy Policy) (connect.ServerInterceptor, error) {
 			}
 			limited, cancel := context.WithTimeoutCause(ctx, limit, errBudget)
 			defer cancel()
-			held := &heldStream{ServerStream: stream}
+			held := &heldStream{ServerStream: stream, over: limited.Err}
 			err := next(limited, spec, held)
 			if errors.Is(context.Cause(limited), errBudget) {
 				err = context.DeadlineExceeded
@@ -66,6 +67,7 @@ func New(policy Policy) (connect.ServerInterceptor, error) {
 // lock is for a method that an interceptor inside this one no longer waits for.
 type heldStream struct {
 	connect.ServerStream
+	over func() error // why the call has no time left
 
 	mu       sync.Mutex
 	finished bool
@@ -75,6 +77,14 @@ type heldStream struct {
 }
 
 var errFinished = errors.New("deadline: the call has ended")
+
+// Receive keeps a method from starting after the limit.
+func (s *heldStream) Receive(msg any) error {
+	if err := s.over(); err != nil {
+		return err
+	}
+	return s.ServerStream.Receive(msg)
+}
 
 func (s *heldStream) SendHeaders() error {
 	s.mu.Lock()

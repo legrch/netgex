@@ -75,7 +75,10 @@ func Bind(srv *connect.Server, name func(protoreflect.MethodDescriptor) string, 
 
 // Call runs the method once through the server's interceptors. decode fills the
 // typed request; it runs when the method asks for the request, so a call that an
-// interceptor refuses is never decoded. info describes the caller to interceptors
+// interceptor refuses is never decoded. A call whose ctx ended by then is not
+// decoded either and returns the error of ctx. So until decode has returned nil
+// the method has not started, and after that it may take effect whatever Call
+// returns. info describes the caller to interceptors
 // and handlers, may be nil, and is only read. What a method puts in the response
 // headers and trailers is dropped; see CallWithHeaders.
 //
@@ -107,7 +110,7 @@ func (m Method) CallWithHeaders(
 	if m.srv == nil {
 		return nil, errors.New("rpc: the method is not bound")
 	}
-	stream, own := &unary{decode: decode}, m.callInfo(info)
+	stream, own := &unary{over: ctx.Err, decode: decode}, m.callInfo(info)
 	err := m.srv.Call(ctx, m.spec.Procedure, own, stream)
 	message := stream.end()
 	if err != nil {
@@ -172,6 +175,7 @@ func (invalidParams) Error() string { return "rpc: invalid params" }
 // unary is the stream of one unary call in memory. The lock makes the end of the
 // call final for a method that still runs.
 type unary struct {
+	over   func() error // why the caller no longer waits
 	decode func(proto.Message) error
 
 	mu       sync.Mutex
@@ -197,6 +201,9 @@ func (s *unary) Receive(msg any) error {
 	}
 	if s.received {
 		return io.EOF
+	}
+	if err := s.over(); err != nil {
+		return err
 	}
 	s.received = true
 	req, ok := msg.(proto.Message)

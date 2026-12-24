@@ -177,6 +177,34 @@ func TestDeadline(t *testing.T) {
 	}
 }
 
+// An interceptor that used up the limit and lets the call pass all the same must not
+// start a method that has no time left.
+func TestDeadlineBeforeTheMethod(t *testing.T) {
+	for name, tc := range map[string]struct {
+		waits time.Duration
+		want  error
+		calls int64
+	}{
+		"in time": {time.Millisecond, nil, 1},
+		"over":    {time.Minute, context.DeadlineExceeded, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, workspace, method := chain(t, deadline.Policy{Default: time.Second}, func(context.Context) error {
+					time.Sleep(tc.waits)
+					return nil
+				})
+				if err := call(t.Context(), method); !errors.Is(err, tc.want) || workspace.Calls.Load() != tc.calls {
+					t.Errorf("err = %v, the method ran %d times", err, workspace.Calls.Load())
+				}
+				if len(r.calls) != 1 || !errors.Is(r.calls[0].Err, tc.want) {
+					t.Errorf("observed %+v", r.calls)
+				}
+			})
+		})
+	}
+}
+
 // Over HTTP a response that was sent cannot be taken back, so the client and
 // observe agree only if it is held until the call is decided.
 func TestDeadlineOverHTTP(t *testing.T) {
