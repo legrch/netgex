@@ -64,6 +64,8 @@ type Server struct {
 	swaggerDir            string
 	swaggerBasePath       string
 	jsonConfig            *JSONConfig
+	// readiness, when set, answers GET /readyz
+	readiness http.Handler
 	// drained is done once the HTTP drain is over. The backend gRPC connections
 	// end with it, not with the Run context, which is canceled when shutdown
 	// begins and would cut the requests still in flight.
@@ -126,6 +128,13 @@ func NewServer(
 func WithServing(serving <-chan struct{}) Option {
 	return func(s *Server) {
 		s.serving = serving
+	}
+}
+
+// WithReadiness sets what answers GET /readyz.
+func WithReadiness(handler http.Handler) Option {
+	return func(s *Server) {
+		s.readiness = handler
 	}
 }
 
@@ -269,6 +278,10 @@ func (s *Server) prepare(ctx context.Context) error {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("OK"))
 	})
+
+	if s.readiness != nil {
+		mux.Handle("GET /readyz", s.readiness)
+	}
 
 	// Add Swagger UI if configured
 	if s.swaggerEnabled {

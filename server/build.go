@@ -13,6 +13,7 @@ import (
 	"github.com/legrch/netgex/server/internal/interceptor"
 	"github.com/legrch/netgex/server/internal/metrics"
 	"github.com/legrch/netgex/server/internal/pprof"
+	"github.com/legrch/netgex/server/internal/readiness"
 	"github.com/legrch/netgex/server/internal/telemetry"
 )
 
@@ -21,9 +22,21 @@ type assembly struct {
 	processes []Process
 	// health is nil when health checks are disabled
 	health *health.Server
+	// readiness is nil without WithReadiness
+	readiness *readiness.Readiness
 	// publish, never nil, makes the telemetry providers the process-wide ones. It
 	// is to be called once the start has succeeded
 	publish func(context.Context)
+}
+
+// refuseWork tells whoever asks that the server takes no new work.
+func (a *assembly) refuseWork() {
+	if a.readiness != nil {
+		a.readiness.Stop()
+	}
+	if a.health != nil {
+		a.health.Shutdown()
+	}
 }
 
 // gatewayOptions assembles what the gateway server is built with.
@@ -58,6 +71,17 @@ func (s *Server) gatewayOptions() []gateway.Option {
 		s.cfg.HTTPIdleTimeout,
 	))
 	return opts
+}
+
+// newGateway returns the gateway and the readiness it answers with, which is nil
+// without WithReadiness.
+func (s *Server) newGateway(serving <-chan struct{}) (*gateway.Server, *readiness.Readiness) {
+	opts := append(s.gatewayOptions(), gateway.WithServing(serving))
+	ready := s.newReadiness()
+	if ready != nil {
+		opts = append(opts, gateway.WithReadiness(ready))
+	}
+	return gateway.NewServer(s.logger, s.cfg.CloseTimeout, s.cfg.GRPCAddress, s.cfg.HTTPAddress, opts...), ready
 }
 
 // appendMapperAndDeadlines adds the optional error mapper and, inside it, the
@@ -182,13 +206,7 @@ func (s *Server) buildProcesses() *assembly {
 		grpcserver.WithOptions(serverOptions...),
 	)
 
-	gatewayServer := gateway.NewServer(
-		s.logger,
-		s.cfg.CloseTimeout,
-		s.cfg.GRPCAddress,
-		s.cfg.HTTPAddress,
-		append(s.gatewayOptions(), gateway.WithServing(grpcServer.Serving()))...,
-	)
+	gatewayServer, ready := s.newGateway(grpcServer.Serving())
 
 	// Initialize metrics server
 	metricsServer := metrics.NewServer(s.logger, s.cfg.MetricsAddress, s.cfg.CloseTimeout, registry)
@@ -210,6 +228,7 @@ func (s *Server) buildProcesses() *assembly {
 	return &assembly{
 		processes: append(diagnostics, processes...),
 		health:    healthServer,
+		readiness: ready,
 		publish:   publish,
 	}
 }

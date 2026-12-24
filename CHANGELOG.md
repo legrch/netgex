@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `server.WithReadiness` serves `GET /readyz` on the gateway: whether the application's checks pass. They
+  are run once for all who ask at the moment, and the cause of a failure is logged and not answered.
+- `server.NewWorker` makes a process of one function, which the stop of the server cancels and waits for.
+
+### Changed
+- The documentation says that a log adapter of your own is replaced by the request log and not combined with
+  it, and what `InspectJoined` does with a classified error around several causes.
+
 ## [1.9.0] - 2026-12-23
 
 ### Added

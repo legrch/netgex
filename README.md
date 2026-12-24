@@ -235,6 +235,7 @@ The server package provides the following configuration options:
 - `WithReflection(enabled bool)` - Enables or disables gRPC reflection
 - `WithHealthCheck(enabled bool)` - Enables or disables health checks
 - `WithHealthServer(healthServer *health.Server)` - Serves health checks from a server the application can set statuses on
+- `WithReadiness(checks ...ReadinessCheck)` - Serves `GET /readyz` on the gateway, see [Readiness](#readiness)
 - `WithRecovery(enabled bool)` - Enables or disables panic recovery (on by default)
 - `WithCallSpans(enabled bool)` - Enables or disables the span recorded for every gRPC call when tracing is on (on by default; turn it off when otelgrpc records the calls)
 - `WithPanicHandler(handler func(ctx context.Context, method string, p any))` - Calls handler with every panic the recovery catches, to report it
@@ -296,7 +297,9 @@ server logger, and does not change the mapped status.
 An error with several causes, such as one made by `errors.Join`, answers
 `Unavailable` whatever its causes are. With `ErrorMapperConfig.InspectJoined` it is
 answered like an unclassified error with one cause: `Unavailable` when one of them
-is a context error, `Internal` otherwise.
+is a context error, `Internal` otherwise. This is about classified errors inside its
+branches. One that wraps the several causes answers for all of them, with or without
+the setting: `errBusy.Cause(errors.Join(a, b))` is `errBusy`.
 
 A definition can do more than `Define` alone:
 
@@ -772,6 +775,31 @@ options to change it.
 The metrics server serves the default Prometheus registry, where applications
 register their collectors, together with netgex's own per-server metrics.
 
+### Readiness
+
+`GET /health` says that the process is up and checks nothing. `WithReadiness` adds
+`GET /readyz`, which says whether it can take traffic:
+
+```go
+server.WithReadiness(server.ReadinessCheck{Name: "database", Check: pool.Ping})
+```
+
+It answers 200 `{"status":"ready"}` when every check passes, and 503
+`{"status":"unavailable"}` otherwise and once the server begins to stop. The caller
+never learns the cause: it is logged, with the name of the check, as `not ready`. The
+checks run at the same time and get two seconds together. All who ask at the moment
+share one run, and its answer is given again for a second and a half, so a public path
+costs the database at most one check in that time. A check that ignores its context
+is not started again until it returns. Route traffic by `/readyz`, and restart the
+process by `/health`: a restart does not bring a database back.
+
+### Request log
+
+`WithRequestLogging`, with `WithRequestLogErrors` and `WithRequestLogRefusals(false)`,
+replaces a logging interceptor of your own: remove that one when you turn them on. With
+both, a failure is logged twice, and the interceptor still writes the message of a
+refusal that the setting leaves out.
+
 ### Security defaults
 
 The defaults favor a service that is easy to start, not one that is closed. Check
@@ -847,6 +875,21 @@ Then add your process to the server:
 ```go
 server.WithProcesses(yourCustomProcess)
 ```
+
+### Workers
+
+`server.NewWorker` makes a process of one function:
+
+```go
+server.WithProcesses(server.NewWorker("outbox", func(ctx context.Context) error {
+	return scheduler.Poll(ctx, 5*time.Second, sendNext, logFailure)
+}))
+```
+
+The context ends when the server begins to stop, and the stop waits for the function
+before it goes on to the processes given before the worker. An error returned before
+that stops the server, so a failure that must not do so is handled in the function. One
+that returns nil has done its work, and the server goes on.
 
 ### Scheduled jobs
 
