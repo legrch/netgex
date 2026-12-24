@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"maps"
+	"net/http"
 	"slices"
 	"time"
 
@@ -198,6 +199,19 @@ func WithAdditionalGatewayMuxOptions(options ...runtime.ServeMuxOption) Option {
 	return func(s *Server) {
 		// Clip, so that appending never writes into a slice the caller owns
 		s.gwServerMuxOptions = append(slices.Clip(s.gwServerMuxOptions), options...)
+	}
+}
+
+// WithHTTPMiddleware adds middlewares around everything the gateway serves: the methods,
+// GET /health, GET /readyz, the Swagger UI and what registrars mount. The first is outermost, and
+// those of a later call are inside. CORS is around all of them, so a browser can read an
+// answer that a middleware gives itself, and never sends them a preflight request.
+//
+// Package httpx has some. A middleware that wraps the http.ResponseWriter must give it an
+// Unwrap method, Flush for methods that stream, and Hijack for a mounted WebSocket.
+func WithHTTPMiddleware(middleware ...func(http.Handler) http.Handler) Option {
+	return func(s *Server) {
+		s.httpMiddleware = append(s.httpMiddleware, middleware...)
 	}
 }
 

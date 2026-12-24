@@ -76,6 +76,7 @@ type Server struct {
 	requestLogNoRefusals         bool
 	deadlinePolicy               DeadlinePolicy
 	gwServerMuxOptions           []runtime.ServeMuxOption
+	httpMiddleware               []func(http.Handler) http.Handler
 	gwCORSEnabled                bool
 	gwCORSOptions                cors.Options
 	clientAddress                clientaddr.Source

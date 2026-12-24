@@ -52,6 +52,7 @@ func (s *Server) gatewayOptions() []gateway.Option {
 	opts := []gateway.Option{
 		gateway.WithServices(s.services...),
 		gateway.WithMuxOptions(s.gwServerMuxOptions...),
+		gateway.WithMiddleware(s.httpMiddleware...),
 	}
 
 	// Only on request: a zero cors.Options does not mean "no CORS", it means

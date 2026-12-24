@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -57,6 +58,7 @@ type Server struct {
 	muxOptions            []runtime.ServeMuxOption
 	incomingHeaderMatcher HeaderMatcherFunc
 	outgoingHeaderMatcher HeaderMatcherFunc
+	middleware            []func(http.Handler) http.Handler
 	corsEnabled           bool
 	corsOptions           cors.Options
 	pprofEnabled          bool
@@ -163,6 +165,14 @@ func WithIncomingHeaderMatcher(matcher HeaderMatcherFunc) Option {
 func WithOutgoingHeaderMatcher(matcher HeaderMatcherFunc) Option {
 	return func(s *Server) {
 		s.outgoingHeaderMatcher = matcher
+	}
+}
+
+// WithMiddleware adds what goes around every handler of the server, the first outermost.
+// CORS is around it, so that a page can read an answer the middleware gives itself.
+func WithMiddleware(middleware ...func(http.Handler) http.Handler) Option {
+	return func(s *Server) {
+		s.middleware = append(s.middleware, middleware...)
 	}
 }
 
@@ -288,10 +298,14 @@ func (s *Server) prepare(ctx context.Context) error {
 		s.registerSwaggerHandler(mux)
 	}
 
-	// Apply CORS if enabled
 	var handler http.Handler = mux
+	for _, wrap := range slices.Backward(s.middleware) {
+		handler = wrap(handler)
+	}
+
+	// Apply CORS if enabled
 	if s.corsEnabled {
-		handler = cors.New(s.corsOptions).Handler(mux)
+		handler = cors.New(s.corsOptions).Handler(handler)
 	}
 
 	// Set the handler

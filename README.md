@@ -29,6 +29,7 @@ This package offers a unified approach to create and manage various server compo
 - `config/` - Configuration utilities
 - `clientaddr/` - The network address a call came from, for limits on callers without an account
 - `errx/` - Transport-neutral error definitions and occurrences
+- `httpx/` - Middlewares for the HTTP side of a server
 - `ratelimit/` - Limits how often something may happen for each key, in the memory of one process
 - `rpc/` - Calls to the methods of a `connect.Server` from transports that are not HTTP
 - `transports/` - The methods of a `connect.Server` on other transports:
@@ -254,10 +255,11 @@ The server package provides the following configuration options:
 - `WithGRPCStreamInterceptors(interceptors ...grpc.StreamServerInterceptor)` - Sets the stream interceptors for the gRPC server
 - `WithDeadlines(policy DeadlinePolicy)` - Sets server-owned gRPC deadlines for unary calls
 - `WithGatewayMuxOptions(options ...runtime.ServeMuxOption)` - Sets the ServeMux options for the gateway server
+- `WithHTTPMiddleware(middleware ...func(http.Handler) http.Handler)` - Adds middlewares around everything the gateway serves, see [HTTP middlewares](#http-middlewares)
 - `WithGatewayCORS(options cors.Options)` - Enables CORS with the specified options for the gateway; without it no CORS headers are sent, and a zero `cors.Options{}` allows every origin
 
-The list options above, and `WithServices`, replace whatever an earlier call set.
-`WithAdditionalServices`, `WithAdditionalGRPCServerOptions`,
+The other list options above, and `WithServices`, replace whatever an earlier call set.
+`WithHTTPMiddleware`, `WithAdditionalServices`, `WithAdditionalGRPCServerOptions`,
 `WithAdditionalGRPCUnaryInterceptors`, `WithAdditionalGRPCStreamInterceptors`
 and `WithAdditionalGatewayMuxOptions` append instead.
 
@@ -569,6 +571,28 @@ are, which breaks the response. The same holds for a binary trailer of your own:
 do not send one to HTTP clients, or choose the trailers with
 `runtime.WithOutgoingTrailerMatcher` in `WithGatewayMuxOptions`, which replaces
 this rule.
+
+### HTTP middlewares
+
+```go
+server.WithHTTPMiddleware(
+	httpx.Recover(func(r *http.Request, value any, stack []byte) {
+		logger.ErrorContext(r.Context(), "http handler panicked", "value", value, "stack", string(stack))
+	}),
+	httpx.LimitBody(1<<20),
+	httpx.HeadAsGet,
+)
+```
+
+- `httpx.Recover` answers 500 when a handler that runs in the gateway itself panics, and
+  reports it. The recovery of gRPC calls does not see such a panic. When a part of the
+  response was sent it closes the connection, so that nobody takes the part for the whole.
+- `httpx.LimitBody` bounds the body of a request, and `httpx.LimitBodyFunc` has a bound
+  for each path. It is there before grpc-gateway, which reads a form of up to 10 MiB
+  before its own middlewares run. `WithHTTPTimeouts` bounds the time.
+- `httpx.HeadAsGet` answers HEAD where there is a GET, instead of 501.
+
+The first middleware is outermost, and CORS is around all of them.
 
 ### gRPC deadlines
 
