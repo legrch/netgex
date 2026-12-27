@@ -381,3 +381,47 @@ func TestALostAnswerKeepsItsCause(t *testing.T) {
 		t.Errorf("Run() = %d", code)
 	}
 }
+
+// A contract can tell a refusal in its response: the response is written, and the
+// application chooses the code.
+func TestAnswerCode(t *testing.T) {
+	always := func(code int) func(proto.Message) int { return func(proto.Message) int { return code } }
+	never := func(proto.Message) int { t.Error("AnswerCode was asked"); return 75 }
+	for name, tc := range map[string]struct {
+		fail       error
+		args       string
+		stdout     io.Writer
+		answerCode func(proto.Message) int
+		want       int
+	}{
+		"the default":               {nil, "do", io.Discard, nil, cli.OK},
+		"a success":                 {nil, "do", io.Discard, always(0), cli.OK},
+		"a refusal in the answer":   {nil, "do", io.Discard, always(75), 75},
+		"not 0 for the system":      {nil, "do", io.Discard, always(256), cli.Failed},
+		"not asked about a failure": {errors.New("broken"), "do", io.Discard, never, cli.Failed},
+		"not about a lost answer":   {nil, "do", closedPipe{}, never, cli.Failed},
+		"not about help":            {nil, "do --help", io.Discard, never, cli.OK},
+	} {
+		t.Run(name, func(t *testing.T) {
+			do := method(t, "proto3", everyKind)
+			do.fail = tc.fail
+			c := newMethods(t, do)
+			c.AnswerCode = tc.answerCode
+			if code := c.Run(t.Context(), strings.Fields(tc.args), tc.stdout, io.Discard); code != tc.want {
+				t.Errorf("Run() = %d, want %d", code, tc.want)
+			}
+		})
+	}
+	do := method(t, "proto3", "")
+	c := newMethods(t, do)
+	var out strings.Builder
+	c.AnswerCode = func(resp proto.Message) int {
+		if resp == nil || out.Len() == 0 {
+			t.Errorf("AnswerCode(%v) with %q written", resp, out.String())
+		}
+		return 75
+	}
+	if code := c.Run(t.Context(), []string{"do"}, &out, io.Discard); code != 75 {
+		t.Errorf("Run() = %d", code)
+	}
+}

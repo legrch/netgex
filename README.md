@@ -502,6 +502,9 @@ commands.ExitCode = func(err error, started bool) int {
 }
 ```
 
+A contract may tell a refusal in a field of its response instead of an error. `AnswerCode`
+chooses the exit code after such a response is written; without it that is 0.
+
 A program with commands of its own puts them in a table, and one entry can hold the
 methods. For an unknown command `Dispatch` prints nothing and returns 0 and false, so
 the usage and its exit code are yours:

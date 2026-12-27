@@ -37,7 +37,7 @@ import (
 
 // Exit codes of Run.
 const (
-	OK     = 0  // the method succeeded and its response is on stdout
+	OK     = 0  // the method succeeded and its response is on stdout; AnswerCode can choose another code
 	Failed = 1  // the method was refused or failed, or its response was not written
 	Usage  = 64 // the command line or the request is wrong and no method ran; not 2, which a Go program that panics exits with
 )
@@ -69,6 +69,12 @@ type Commands struct {
 	// which is always Usage. A code that a system would report as success, 0 or a
 	// multiple of 256, becomes Failed. Set it before the first Run.
 	ExitCode func(err error, started bool) int
+
+	// AnswerCode, when set, chooses the exit code after a response was written, for a
+	// contract that tells a refusal or an unknown outcome in a field of its response and
+	// not as an error. OK is the code of a response that is a success; a multiple of 256,
+	// which a system would report as 0, becomes Failed. Set it before the first Run.
+	AnswerCode func(resp proto.Message) int
 
 	methods map[string]command
 	names   []string
@@ -206,7 +212,14 @@ func (c *Commands) RunWithInput(ctx context.Context, args []string, stdin io.Rea
 		say(stderr, "error: the command succeeded, but its result was not written")
 		return c.exitCode(fmt.Errorf("%w: %w", ErrNotWritten, err), true)
 	}
-	return OK
+	if c.AnswerCode == nil {
+		return OK
+	}
+	code := c.AnswerCode(resp)
+	if code != OK && code&reported == 0 {
+		return Failed
+	}
+	return code
 }
 
 func (c *Commands) failed(stderr io.Writer, err error, started bool) int {
@@ -218,8 +231,9 @@ func (c *Commands) failed(stderr io.Writer, err error, started bool) int {
 	return c.exitCode(err, started)
 }
 
+const reported = 0xff // the part of an exit code that Unix keeps
+
 func (c *Commands) exitCode(err error, started bool) int {
-	const reported = 0xff // the part of an exit code that Unix keeps
 	if c.ExitCode == nil {
 		return Failed
 	}

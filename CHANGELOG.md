@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cli.Commands.RunWithInput` is `Run` with a stdin.
 - `cli.Commands.ExitCode` chooses the exit code of a failure from the error and from whether the method had started. The
   error matches `cli.ErrNotWritten` when the method succeeded and its response was not written.
+- `cli.Commands.AnswerCode` chooses the exit code after a response is written, for a contract that tells a refusal in it.
 - `cli.NewMethods` takes methods behind the interface `cli.Method`, such as those of another process.
 
 ## [1.12.0] - 2026-12-24
