@@ -18,16 +18,31 @@ func (e *Error) Unwrap() error { return e.Err }
 
 // Next returns the error that err wraps, or nil. several reports that err has several
 // causes instead, none of which speaks for it. A joined error whose only cause is an
-// *Error does not count as such. A caller that walks a chain uses it for errors.Unwrap.
+// *Error does not count as such, also when wrappers of one error are around it, as those
+// of a client interceptor. A caller that walks a chain uses it for errors.Unwrap.
 func Next(err error) (next error, several bool) {
 	joined, ok := err.(interface{ Unwrap() []error })
 	if !ok {
 		return errors.Unwrap(err), false
 	}
-	if causes := joined.Unwrap(); len(causes) == 1 {
-		if only, ok := causes[0].(*Error); ok {
-			return only, false
-		}
+	if causes := joined.Unwrap(); len(causes) == 1 && marked(causes[0]) {
+		return causes[0], false
 	}
 	return nil, true
+}
+
+// maxWrappers bounds the walk: an error of the application may wrap itself.
+const maxWrappers = 100
+
+// marked reports whether err leads to an *Error and nowhere else.
+func marked(err error) bool {
+	for range maxWrappers {
+		if _, ok := err.(*Error); ok {
+			return true
+		}
+		if err = errors.Unwrap(err); err == nil { // the end, or several causes
+			return false
+		}
+	}
+	return false
 }
