@@ -13,6 +13,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/legrch/netgex/internal/passed"
 )
 
 // poisoned is an error of the application whose methods panic when the receiver
@@ -119,6 +121,7 @@ func TestOnlyAStop(t *testing.T) {
 		"wrapped other":                     {fmt.Errorf("a: %w", boom), false},
 		"net.ErrClosed":                     {net.ErrClosed, false},
 		"join":                              {errors.Join(context.Canceled), false},
+		"from a method in the process":      {errors.Join(&passed.Error{Err: context.Canceled}), true},
 		"join with a failure":               {errors.Join(context.Canceled, boom), false},
 		"failure joined first":              {errors.Join(boom, context.Canceled), false},
 		"wrapped join":                      {fmt.Errorf("a: %w", errors.Join(context.Canceled, boom)), false},

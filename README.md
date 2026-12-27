@@ -36,8 +36,10 @@ This package offers a unified approach to create and manage various server compo
 - `transports/` - The methods of a `connect.Server` on other transports:
   - `cli/` - as commands of a program
   - `grpc/` - on a gRPC server and, through grpc-gateway, on HTTP
+  - `inproc/` - for the other modules of the process
   - `mcp/` - as tools of an assistant
   - `schedule/` - as scheduled jobs
+- `proto/` - The option with which a contract says where its methods open
 - `interceptors/` - Optional interceptors for a `connect.Server`
 - `splash/` - Terminal startup display
 - `internal/` - What several packages share and nobody else can import: `safe/`, which calls code of the
@@ -464,10 +466,88 @@ os.Exit(commands.Run(ctx, os.Args[1:], os.Stdout, os.Stderr))
   them: without `recovery` a panic ends the process. They keep no log and no
   metric of their own. The functions you pass get the original error, whose text
   is private.
-- `cli` exits with 0 for success, 1 for a failure and 64 for a wrong command line,
-  when nothing ran. It does not use 2, the exit code of a Go program that panics.
+- The name of a command is the key of the map given to `cli.New`. For a contract with
+  dotted names, let the function given to `rpc.Bind` return
+  `strings.ReplaceAll(name, ".", " ")`: `chat.read` becomes the command `chat read`.
+- In `cli` a field of the request is a flag, and the flag of a repeated field is given
+  once for each element. A `Timestamp` is in RFC 3339 and a `Duration` like `1h30m`.
+  Messages, maps, bytes and members of a oneof come with the whole request in protobuf
+  JSON, at most 4 MiB, as `--request-file FILE`; the help of the command lists such
+  fields. It does not mix with other flags.
+- Other processes can see a command line, and a shell keeps it. Give a password or a
+  token with `--request-file -`, which reads stdin, and call
+  `commands.RunWithInput(ctx, args, os.Stdin, os.Stdout, os.Stderr)`: `Run` has no
+  stdin. What `cli` says about wrong JSON has its line and none
+  of its text.
+- `cli.NewMethods` takes methods of your own beside those of `rpc.Bind`, such as a
+  client of a program that already runs and owns the state. `cli.Method` is the
+  descriptor and `Call`.
+- `cli` exits with 0 for success, 1 for a failure and 64 for a wrong command line or
+  request, when no method ran. It does not use 2, the exit code of a Go program that
+  panics. `ExitCode` gives failures codes of your own, see below.
   When the reader of stdout may leave early, call `signal.Notify` for `SIGPIPE`:
   otherwise the signal ends the process before it can say that the result was lost.
+
+A script has to tell a refusal from an outcome that is unknown, after which it must not
+repeat the command:
+
+```go
+commands.ExitCode = func(err error, started bool) int {
+	_, classified := errx.Find(err)
+	switch {
+	case errors.Is(err, cli.ErrNotWritten):
+		return 70 // it succeeded, and the answer was lost
+	case started && !classified:
+		return 75 // it may have taken effect
+	}
+	return cli.Failed
+}
+```
+
+A contract may tell a refusal in a field of its response instead of an error. `AnswerCode`
+chooses the exit code of such a response, and without it that is 0. It is asked before
+the response is written, so the code of a refusal stands when the response is lost. A lost
+response never exits with 0: one that was a success goes to `ExitCode` as `cli.ErrNotWritten`.
+
+The contract can say where a method opens with an option of netgex:
+
+```proto
+import "netgex/rpc/v1/options.proto";
+
+rpc GetPlan(GetPlanRequest) returns (GetPlanResponse) {
+  option (netgex.rpc.v1.method) = {
+    transports: [TRANSPORT_INPROC, TRANSPORT_GRPC, TRANSPORT_CLI]
+    name: "plan show"
+  };
+}
+rpc Charge(ChargeRequest) returns (ChargeResponse) {
+  option (netgex.rpc.v1.method) = {
+    transports: [TRANSPORT_INPROC]
+    joins_transaction: true
+  };
+}
+```
+
+```go
+if err := rpc.CheckOptions(srv); err != nil { // once, when the services are registered
+	return err // names the method whose option contradicts itself
+}
+methods, err := rpc.Bind(srv, rpc.Name(rpcv1.Transport_TRANSPORT_CLI), billingv1connect.BillingGetPlanProcedure)
+```
+
+- The file is in `proto/` of this module: add `$(go list -m -f '{{.Dir}}' github.com/legrch/netgex)/proto`
+  to the paths of the compiler, or copy the file with its directories.
+- The application still lists the methods. The path on HTTP stays with `google.api.http`,
+  and `rpc.CheckOptions` refuses a method that has one and does not list `TRANSPORT_HTTP`.
+- A method that lists `TRANSPORT_HTTP` has to list `TRANSPORT_GRPC` too: grpc-gateway serves HTTP by calls to the
+  gRPC server, and whoever reaches that server can call the method there.
+- Every transport here refuses a method whose option does not list it, whatever name the function given to `rpc.Bind`
+  returns. `rpc.Bind` cannot: it does not know the transport. For a transport of your own, such as a JSON-RPC loop
+  over `Method.CallJSON`, bind with `rpc.Name`. Neither can netgex see an implementation that `RegisterHTTP` gives to
+  grpc-gateway directly, as the generated `Register...HandlerServer` does.
+- There is one name, in the style of any transport. Give another transport its own by wrapping the function:
+  `func(m protoreflect.MethodDescriptor) string { return strings.ReplaceAll(rpc.Name(mcpTransport)(m), " ", "_") }`.
+- A method without the option is not touched by any of this.
 
 A program with commands of its own puts them in a table, and one entry can hold the
 methods. For an unknown command `Dispatch` prints nothing and returns 0 and false, so
@@ -476,8 +556,8 @@ the usage and its exit code are yours:
 ```go
 table, err := command.New( // fails for a name that comes twice
 	command.Command{Name: "serve", Run: serve},
-	command.Command{Name: "plan", Run: func(args []string, _ io.ReadCloser, out io.WriteCloser, diagnostics io.Writer) int {
-		return commands().Run(ctx, append([]string{"plan"}, args...), out, diagnostics)
+	command.Command{Name: "plan", Run: func(args []string, in io.ReadCloser, out io.WriteCloser, diagnostics io.Writer) int {
+		return commands().RunWithInput(ctx, append([]string{"plan"}, args...), in, out, diagnostics)
 	}},
 )
 if err != nil {
@@ -513,6 +593,10 @@ func (b Billing) RegisterGRPC(s *grpc.Server) {
   `connect.CallInfoForServerContext(ctx)` instead; gRPC sends them on success, and
   a transport without headers drops them.
 - A service with a streaming method is refused. Register it with gRPC directly.
+- A method whose option does not list `TRANSPORT_GRPC` is not served, and a call of it is one of an unknown method.
+  `server.Server` does not start when the generated registration put such a method on its gRPC server.
+- This does not cover a `connect.Server` that you serve with `connecthttp`: that opens every method registered on it.
+  Give the network and the modules a `connect.Server` each, and register on the first only what the network may call.
 - Change `RegisterGRPC` on the type you register today, or embed that concrete type
   and replace the method. Do not wrap it as `struct{ service.Registrar }`: Go gives
   the wrapper only the methods of that interface, and whatever else your
@@ -594,6 +678,53 @@ err = jobs.AddJob(scheduler.Job{Name: "reconcile", Schedule: scheduler.Every(tim
   call in a service of their own, and do not register it there.
 - A loop that claims items from a queue is not a call with a request: use
   `scheduler.Poll` for it.
+
+`transports/inproc` lets one module call another through its contract, in the transaction of the caller:
+
+```go
+transport := &inproc.Transport{} // the clients come first, and it opens last
+client := connect.NewClient(transport)
+billing := billing.New(ordersv1connect.NewOrdersClient(client)) // the two call each other
+orders := orders.New(billingv1connect.NewBillingClient(client))
+
+modules := connect.NewServer(recovery.New(logPanic), observe.New(logCall)) // a chain of its own
+billingv1connect.RegisterBillingHandler(modules, billing)                 // the instances the network has
+ordersv1connect.RegisterOrdersHandler(modules, orders)
+
+methods, err := rpc.Bind(modules, rpc.Name(rpcv1.Transport_TRANSPORT_INPROC),
+	billingv1connect.BillingChargeProcedure, ordersv1connect.OrdersDescribeProcedure)
+if err != nil {
+	return err
+}
+err = transport.Open(methods, func(ctx context.Context) error { // your check for a transaction
+	if !db.InTx(ctx) {
+		return errors.New("no open transaction")
+	}
+	return nil
+})
+if err != nil {
+	return err
+}
+```
+
+- The method runs on the goroutine of the caller and with its context, so it finds the transaction there, and the call
+  has ended when it returns. An interceptor that gives up on a method and returns first breaks that, as does a
+  goroutine that the method starts: use neither here. `interceptors/deadline` waits.
+- A method with `joins_transaction` is refused before it runs when the check says that no transaction is open. The
+  check may be nil when no method you open has it.
+- `errors.Is`, `errors.As` and `errx.Find` see the error of the method through the generated client. Compare with
+  `errors.Is` and not with `==`: `connect.Client` puts every error into `errors.Join`.
+- `inproc.NotStarted(err)` says that the method did not start: the context had ended, an interceptor or the check
+  refused, or the method or the transport is not open. After any other error it may have taken effect, also when the error is
+  `context.Canceled`. In a transaction, roll back either way.
+  Ask right where the call was made: a function that makes two calls and returns the error of the second one hides that
+  the first took effect.
+- The request and the response are copied, so neither module can change what the other holds. A call costs about
+  a microsecond.
+- Authentication belongs to the transports of the network, and the rules about who owns what to the application, so
+  neither is here. When you share one `connect.Server` with the network instead, an interceptor finds
+  `inproc.Protocol` in `connect.CallInfo`.
+- `Open` works once, and a call before it fails at once. Open the transport before the program serves anything.
 
 ### Trailers over HTTP
 
@@ -1125,7 +1256,7 @@ with the fix.
 Its parts, while you work:
 - `task check` - Everything that runs no tests: `build`, `lint` and `generated`
 - `task fix` - Tidy `go.mod`, format the code and fix what the linter can
-- `task proto` - Generate the code of the test service
+- `task proto` - Generate the code of the option for contracts and of the test services
 - `task test` - Run the tests; `task test:unit` runs only those next to the code
 - `task test:coverage` - Run all the tests, with PostgreSQL, and write `coverage.html`
 - `task test:newer` - Run the tests with newer versions of gRPC and its gateway

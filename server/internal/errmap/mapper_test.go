@@ -212,7 +212,7 @@ func TestInspectJoined(t *testing.T) {
 		})
 	}
 	for _, tc := range statusCases() {
-		var multi multiCause
+		var multi interface{ Unwrap() []error }
 		if errors.As(tc.err, &multi) {
 			continue
 		}

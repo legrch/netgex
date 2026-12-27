@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/legrch/netgex/errx"
+	"github.com/legrch/netgex/internal/passed"
 )
 
 // asError converts itself, like an error of a library that knows errx.
@@ -47,25 +48,27 @@ func TestFind(t *testing.T) {
 		err  error
 		want *errx.Def // nil: not classified
 	}{
-		"nil":                      {nil, nil},
-		"plain":                    {errors.New("x"), nil},
-		"context":                  {context.DeadlineExceeded, nil},
-		"definition":               {busy, busy},
-		"occurrence":               {occurrence, busy},
-		"wrapped definition":       {fmt.Errorf("load: %w", denied), denied},
-		"wrapped occurrence":       {fmt.Errorf("a: %w", fmt.Errorf("b: %w", occurrence)), busy},
-		"outermost wins":           {busy.Cause(denied), busy},
-		"join of one":              {errors.Join(busy), nil},
-		"join":                     {errors.Join(errors.New("x"), busy), nil},
-		"two causes":               {fmt.Errorf("%w and %w", busy, denied), nil},
-		"classified above a join":  {busy.Cause(errors.Join(denied)), busy},
-		"classified below a join":  {fmt.Errorf("a: %w", errors.Join(busy)), nil},
-		"converts to occurrence":   {asError{occurrence}, busy},
-		"converts to a definition": {asError{denied}, denied},
-		"converts to nothing":      {asError{errors.New("x")}, nil},
-		"converts to nil":          {asError{noError}, nil},
-		"joined and converts":      {joinedAs{asError{busy}}, nil},
-		"nil occurrence":           {asError{noDef}, nil},
+		"nil":                          {nil, nil},
+		"plain":                        {errors.New("x"), nil},
+		"context":                      {context.DeadlineExceeded, nil},
+		"definition":                   {busy, busy},
+		"occurrence":                   {occurrence, busy},
+		"wrapped definition":           {fmt.Errorf("load: %w", denied), denied},
+		"wrapped occurrence":           {fmt.Errorf("a: %w", fmt.Errorf("b: %w", occurrence)), busy},
+		"outermost wins":               {busy.Cause(denied), busy},
+		"join of one":                  {errors.Join(busy), nil},
+		"join":                         {errors.Join(errors.New("x"), busy), nil},
+		"two causes":                   {fmt.Errorf("%w and %w", busy, denied), nil},
+		"classified above a join":      {busy.Cause(errors.Join(denied)), busy},
+		"classified below a join":      {fmt.Errorf("a: %w", errors.Join(busy)), nil},
+		"converts to occurrence":       {asError{occurrence}, busy},
+		"converts to a definition":     {asError{denied}, denied},
+		"converts to nothing":          {asError{errors.New("x")}, nil},
+		"converts to nil":              {asError{noError}, nil},
+		"joined and converts":          {joinedAs{asError{busy}}, nil},
+		"from a method in the process": {fmt.Errorf("a: %w", errors.Join(&passed.Error{Err: occurrence})), busy},
+		"and joined with another":      {errors.Join(&passed.Error{Err: busy}, errors.New("x")), nil},
+		"nil occurrence":               {asError{noDef}, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, ok := errx.Find(tc.err)

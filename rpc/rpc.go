@@ -41,6 +41,11 @@ func (m Method) Descriptor() protoreflect.MethodDescriptor { return m.desc }
 // method the contract keeps off the transport. A method opens only when both
 // agree: the contract names it and the application lists it.
 //
+// Bind does not know the transport, so it cannot check that the option
+// netgex.rpc.v1.method of a method lists it. The transports of netgex do that themselves,
+// whatever name returned. A transport of your own, such as a JSON-RPC loop over CallJSON,
+// has only name for it: use the function of Name, or one around it.
+//
 // Bind fails, naming the method, when a procedure is not registered on srv, is
 // not a unary protobuf method, has no name, or shares its name with another. Call
 // it after the services are registered, and treat an error as fatal.

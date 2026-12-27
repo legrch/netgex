@@ -167,3 +167,28 @@ func (a audit) LogFinish(_ context.Context, _ int64, status scheduler.RunStatus,
 	a <- outcome{status, message, details}
 	return nil
 }
+
+// bound binds the methods of the ledger with a name function that does not look at the
+// option of the contract.
+func bound(t *testing.T, ledger *fake.Ledger, name, procedure string) map[string]rpc.Method {
+	t.Helper()
+	srv := connect.NewServer()
+	testapiconnect.RegisterLedgerHandler(srv, ledger)
+	methods, err := rpc.Bind(srv, func(protoreflect.MethodDescriptor) string { return name }, procedure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return methods
+}
+
+func TestTheContractClosesAJob(t *testing.T) {
+	ledger := &fake.Ledger{}
+	method := bound(t, ledger, "post", testapiconnect.LedgerPostProcedure)["post"]
+	fn, err := schedule.Func(method, &testapi.PostRequest{})
+	if fn != nil || err == nil || !strings.Contains(err.Error(), "Ledger/Post does not list TRANSPORT_SCHEDULE") {
+		t.Errorf("Func() = %v", err)
+	}
+	if ledger.Posts.Load() != 0 {
+		t.Error("the method ran")
+	}
+}

@@ -1,0 +1,71 @@
+syntax = "proto3";
+
+package netgex.testapi.v1;
+
+import "netgex/rpc/v1/options.proto";
+
+option go_package = "github.com/legrch/netgex/internal/testkit/testapi;testapi";
+
+// Ledger says with the option of netgex where its methods open.
+service Ledger {
+  // Balance opens on several transports.
+  rpc Balance(BalanceRequest) returns (BalanceResponse) {
+    option (netgex.rpc.v1.method) = {
+      transports: [TRANSPORT_INPROC, TRANSPORT_GRPC, TRANSPORT_CLI]
+      name: "balance show"
+    };
+  }
+  // Audit is for the other modules of the process.
+  rpc Audit(BalanceRequest) returns (BalanceResponse) {
+    option (netgex.rpc.v1.method) = {
+      transports: [TRANSPORT_INPROC]
+    };
+  }
+  // Post works in the transaction of its caller.
+  rpc Post(PostRequest) returns (BalanceResponse) {
+    option (netgex.rpc.v1.method) = {
+      transports: [TRANSPORT_INPROC]
+      joins_transaction: true
+    };
+  }
+}
+
+message BalanceRequest {
+  string account = 1;
+}
+
+message PostRequest {
+  string account = 1;
+  int64 amount = 2;
+  bytes note = 3;
+}
+
+message BalanceResponse {
+  int64 amount = 1;
+  bytes note = 2;
+}
+
+// Orders calls the ledger, and the ledger calls it.
+service Orders {
+  // Place posts the price of an order to the ledger in one transaction.
+  rpc Place(OrderRequest) returns (OrderResponse) {
+    option (netgex.rpc.v1.method) = {
+      transports: [TRANSPORT_INPROC]
+      joins_transaction: true
+    };
+  }
+  // Describe says what an order is.
+  rpc Describe(OrderRequest) returns (OrderResponse) {
+    option (netgex.rpc.v1.method) = {
+      transports: [TRANSPORT_INPROC]
+    };
+  }
+}
+
+message OrderRequest {
+  string id = 1;
+}
+
+message OrderResponse {
+  string title = 1;
+}

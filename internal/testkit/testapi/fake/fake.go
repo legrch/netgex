@@ -75,3 +75,15 @@ func (a *Account) Rename(ctx context.Context, req *testapi.RenameRequest) (*test
 	}
 	return &testapi.AccountResponse{Name: req.GetName(), Plan: "free"}, nil
 }
+
+// Ledger implements the method that joins the transaction of its caller, and no other.
+type Ledger struct {
+	testapiconnect.UnimplementedLedgerHandler
+	Posts atomic.Int64
+}
+
+// Post implements the service.
+func (l *Ledger) Post(_ context.Context, req *testapi.PostRequest) (*testapi.BalanceResponse, error) {
+	l.Posts.Add(1)
+	return &testapi.BalanceResponse{Amount: req.GetAmount()}, nil
+}

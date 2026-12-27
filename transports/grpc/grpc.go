@@ -21,6 +21,8 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 
+	options "github.com/legrch/netgex/internal/contract"
+	rpcv1 "github.com/legrch/netgex/proto/netgex/rpc/v1"
 	"github.com/legrch/netgex/rpc"
 )
 
@@ -37,6 +39,11 @@ type Service struct {
 // Register serves services of srv on registrar. It fails, naming the method, when
 // a method of a service is missing on srv or streams, and registers nothing then.
 // Call it before the server runs.
+//
+// A method whose option netgex.rpc.v1.method does not list GRPC is left out: a call of it
+// is answered as one of a method that does not exist, and srv does not have to have it.
+// Register fails when that leaves nothing of a service, and when an option contradicts
+// itself, see rpc.CheckOptions. A service without the option is served whole.
 //
 // To gRPC the methods look as if they were registered there directly. The
 // interceptors of the gRPC server run around the chain of srv, once for each
@@ -87,8 +94,14 @@ func describe(srv *connect.Server, name string) (*grpc.ServiceDesc, error) {
 	}
 	for i := range service.Methods().Len() {
 		contract := service.Methods().Get(i)
+		if err := options.Check(contract); err != nil {
+			return nil, err
+		}
+		if options.CheckTransport(contract, rpcv1.Transport_TRANSPORT_GRPC) != nil {
+			continue // closed here, as the option itself is in order
+		}
 		public := string(contract.Name())
-		procedure := "/" + name + "/" + public
+		procedure := options.Procedure(contract)
 		if contract.IsStreamingClient() || contract.IsStreamingServer() {
 			return nil, fmt.Errorf("%s streams", procedure)
 		}
@@ -106,6 +119,9 @@ func describe(srv *connect.Server, name string) (*grpc.ServiceDesc, error) {
 		description.Methods = append(description.Methods, grpc.MethodDesc{
 			MethodName: public, Handler: handler(bound[public], request),
 		})
+	}
+	if len(description.Methods) == 0 && service.Methods().Len() > 0 {
+		return nil, fmt.Errorf("the contract of %s opens no method here", name)
 	}
 	return description, nil
 }

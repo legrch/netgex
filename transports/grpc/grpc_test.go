@@ -24,12 +24,17 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/legrch/netgex/errx"
 	"github.com/legrch/netgex/internal/testkit/testapi"
 	"github.com/legrch/netgex/internal/testkit/testapi/fake"
 	"github.com/legrch/netgex/internal/testkit/testapi/testapiconnect"
+	rpcv1 "github.com/legrch/netgex/proto/netgex/rpc/v1"
 	"github.com/legrch/netgex/server"
 	bridge "github.com/legrch/netgex/transports/grpc"
 )
@@ -604,4 +609,72 @@ func (l *log) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.text.String()
+}
+
+// A service whose contract uses the option of netgex is served without the methods it
+// keeps in the process, and they need not be on the server at all.
+func TestOnlyTheMethodsOfTheContract(t *testing.T) {
+	srv := connect.NewServer()
+	testapiconnect.RegisterLedgerHandler(srv, testapiconnect.UnimplementedLedgerHandler{})
+	s := grpc.NewServer()
+	service := bridge.Service{Name: testapiconnect.LedgerName, Implementation: struct{}{}}
+	if err := bridge.Register(s, srv, service); err != nil {
+		t.Fatal(err)
+	}
+	want := []grpc.MethodInfo{{Name: "Balance"}}
+	if got := s.GetServiceInfo()[service.Name].Methods; !slices.Equal(got, want) {
+		t.Errorf("methods %v, want %v", got, want)
+	}
+
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = s.Serve(l) }()
+	defer s.Stop()
+	conn, err := grpc.NewClient("passthrough:///"+l.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	client := testapi.NewLedgerClient(conn)
+	_, balance := client.Balance(t.Context(), &testapi.BalanceRequest{})
+	_, post := client.Post(t.Context(), &testapi.PostRequest{})
+	if balance == nil || !strings.Contains(balance.Error(), "Balance is not implemented") { // by the implementation
+		t.Errorf("Balance: %v", balance)
+	}
+	if status.Code(post) != codes.Unimplemented || !strings.Contains(post.Error(), "unknown method Post") { // by gRPC
+		t.Errorf("Post: %v", post)
+	}
+}
+
+// A contract that opens a method on HTTP alone promises what cannot be kept: whoever
+// reaches the gRPC server could call it there.
+func TestHTTPAloneIsNotServed(t *testing.T) {
+	options := &descriptorpb.MethodOptions{}
+	proto.SetExtension(options, rpcv1.E_Method, &rpcv1.MethodOptions{Transports: []rpcv1.Transport{rpcv1.Transport_TRANSPORT_HTTP}})
+	empty := proto.String(".google.protobuf.Empty")
+	file, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+		Name: proto.String("web.proto"), Package: proto.String("netgex.testweb.v1"), Syntax: proto.String("proto3"),
+		Dependency: []string{"google/protobuf/empty.proto"},
+		Service: []*descriptorpb.ServiceDescriptorProto{{Name: proto.String("Web"), Method: []*descriptorpb.MethodDescriptorProto{
+			{Name: proto.String("Get"), InputType: empty, OutputType: empty, Options: options},
+		}}},
+	}, protoregistry.GlobalFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "netgex.testweb.v1.Web"
+	if _, err := protoregistry.GlobalFiles.FindDescriptorByName(name); err != nil { // with -count it is there
+		if err := protoregistry.GlobalFiles.RegisterFile(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := connect.NewServer()
+	srv.Register(connect.Method{Spec: connect.Spec{Procedure: "/" + name + "/Get", Schema: file.Services().Get(0).Methods().Get(0)}})
+	s := grpc.NewServer()
+	err = bridge.Register(s, srv, bridge.Service{Name: name, Implementation: struct{}{}})
+	if err == nil || !strings.Contains(err.Error(), "TRANSPORT_HTTP and not TRANSPORT_GRPC") || len(s.GetServiceInfo()) != 0 {
+		t.Errorf("Register() = %v, services %v", err, s.GetServiceInfo())
+	}
 }

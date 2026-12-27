@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/legrch/netgex/errx"
+	"github.com/legrch/netgex/internal/passed"
 )
 
 type nilStatus struct{ cause error }
@@ -251,4 +252,19 @@ func TestDefinitionWithoutMetadata(t *testing.T) {
 	assert.Equal(t, def.Reason(), info.GetReason())
 	assert.Equal(t, def.Domain(), info.GetDomain())
 	assert.Empty(t, info.GetMetadata())
+}
+
+// An error that a method called within the process returned has one cause, although the
+// client of connect joined it.
+func TestStatusOfAnErrorFromTheProcess(t *testing.T) {
+	joined := func(err error) error { return fmt.Errorf("order: %w", errors.Join(&passed.Error{Err: err})) }
+	for want, err := range map[codes.Code]error{
+		codes.PermissionDenied: joined(errx.New(errx.Forbidden, "refused")),
+		codes.Internal:         joined(errors.New("private")),
+		codes.Unavailable:      errors.Join(errors.New("private")), // as before
+	} {
+		if st, _, _ := Status(context.Background(), err, false); st.Code() != want {
+			t.Errorf("%v: %v, want %v", err, st.Code(), want)
+		}
+	}
 }

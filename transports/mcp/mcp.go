@@ -20,7 +20,9 @@ import (
 
 	"github.com/legrch/netgex/errx"
 	"github.com/legrch/netgex/interceptors/recovery"
+	"github.com/legrch/netgex/internal/contract"
 	"github.com/legrch/netgex/internal/safe"
+	rpcv1 "github.com/legrch/netgex/proto/netgex/rpc/v1"
 	"github.com/legrch/netgex/rpc"
 )
 
@@ -53,7 +55,8 @@ type Tool struct {
 // Add offers methods, bound by rpc.Bind to the names of tools, on server. methods
 // and tools must have the same names. Add checks everything before it adds the
 // first tool, and fails for a method whose request has a field other than a
-// string, a bool, an integer, an enum or a list of them.
+// string, a bool, an integer, an enum or a list of them, and for one whose option
+// netgex.rpc.v1.method does not list MCP.
 //
 // A tool that server already has under the same name is replaced, as by its AddTool,
 // which does not tell. To offer the tools of several modules, collect them first,
@@ -106,11 +109,14 @@ type offer struct {
 }
 
 func newOffer(name string, method rpc.Method, tool Tool, onPanic recovery.Report) (*offer, error) {
+	closed := contract.CheckTransport(method.Descriptor(), rpcv1.Transport_TRANSPORT_MCP)
 	switch {
 	case !toolName.MatchString(name):
 		return nil, errors.New("not a name of a tool")
 	case method.Descriptor() == nil:
 		return nil, errors.New("the method is not bound")
+	case closed != nil:
+		return nil, closed
 	case tool.Description == "" || len(tool.Output) == 0 || tool.Session == nil:
 		return nil, errors.New("a tool needs a description, output fields and a session")
 	case specialJSON(method.Descriptor().Input()) || specialJSON(method.Descriptor().Output()):

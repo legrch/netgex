@@ -4,15 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/types/descriptorpb"
 
 	"github.com/legrch/netgex/errx"
 	"github.com/legrch/netgex/internal/testkit/testapi"
@@ -57,7 +56,6 @@ func commands(t *testing.T, names map[string]string) (workspace *fake.Workspace,
 
 func TestNewRefuses(t *testing.T) {
 	for name, tc := range map[string]struct{ method, command, want string }{
-		"a list":             {"Search", "search", "netgex.testapi.v1.SearchRequest.words cannot be a flag"},
 		"a blank name":       {"Read", " ", "not a command name"},
 		"uneven spaces":      {"Read", "plan  show", "not a command name"},
 		"a name like a flag": {"Read", "-read", "not a command name"},
@@ -70,44 +68,12 @@ func TestNewRefuses(t *testing.T) {
 			}
 		})
 	}
-	optional, required := descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL, descriptorpb.FieldDescriptorProto_LABEL_REQUIRED
-	for field, label := range map[string]descriptorpb.FieldDescriptorProto_Label{
-		"_id": optional, "h": optional, "help": optional, "id": required,
-	} {
-		if _, err := cli.New(methodWithField(t, field, label)); err == nil || !strings.Contains(err.Error(), "test.Request."+field) {
-			t.Errorf("New() took the field %s: %v", field, err)
-		}
-	}
-	if _, err := cli.New(methodWithField(t, "id", optional)); err != nil {
-		t.Error(err)
-	}
 	if _, err := cli.New(map[string]rpc.Method{"read": {}}); err == nil {
 		t.Error("New() took a method that is not bound")
 	}
-}
-
-// methodWithField binds a method whose request has one bool field, in proto2.
-func methodWithField(t *testing.T, field string, label descriptorpb.FieldDescriptorProto_Label) map[string]rpc.Method {
-	t.Helper()
-	file, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
-		Name: new("test.proto"), Package: new("test"), Syntax: new("proto2"),
-		MessageType: []*descriptorpb.DescriptorProto{{Name: new("Request"), Field: []*descriptorpb.FieldDescriptorProto{{
-			Name: new(field), Number: new(int32(1)), Label: new(label), Type: new(descriptorpb.FieldDescriptorProto_TYPE_BOOL),
-		}}}},
-		Service: []*descriptorpb.ServiceDescriptorProto{{Name: new("Service"), Method: []*descriptorpb.MethodDescriptorProto{{
-			Name: new("Do"), InputType: new(".test.Request"), OutputType: new(".test.Request"),
-		}}}},
-	}, nil)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := cli.NewMethods(map[string]cli.Method{"read": nil}); err == nil {
+		t.Error("NewMethods() took no method")
 	}
-	srv := connect.NewServer()
-	srv.Register(connect.Method{Spec: connect.Spec{Procedure: "/test.Service/Do", Schema: file.Services().Get(0).Methods().Get(0)}})
-	methods, err := rpc.Bind(srv, func(protoreflect.MethodDescriptor) string { return "do" }, "/test.Service/Do")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return methods
 }
 
 func TestRun(t *testing.T) {
@@ -232,6 +198,7 @@ func FuzzRun(f *testing.F) {
 		"read\n--workspace-id\nw1\n--offset=0\n--length\n1\n--since\n-1\n--depth\n-1\n--hidden\n--mode\nMODE_FAST",
 		"read", "", "raed", "read\n--help", "read\n--", "read\n--length\n-1", "read\n--length\n4294967296", "read\nextra",
 		"read\n--mode\nFAST", "read\n--hidden=maybe", "read\n--workspace-id", "read\n--workspace-id\n\xff", "read\n--workspace-id\n--hidden",
+		"read\n--request-file\n-", "read\n--request-file\n-\n--hidden",
 	} {
 		f.Add(args)
 	}
@@ -256,4 +223,41 @@ func FuzzRun(f *testing.F) {
 			t.Errorf("Run(%q) = %d, the method ran %d times, stdout %q, stderr %q", line, code, calls, &stdout, &stderr)
 		}
 	})
+}
+
+// bound binds the methods of the ledger with a name function that does not look at the
+// option of the contract.
+func bound(t *testing.T, ledger *fake.Ledger, name, procedure string) map[string]rpc.Method {
+	t.Helper()
+	srv := connect.NewServer()
+	testapiconnect.RegisterLedgerHandler(srv, ledger)
+	methods, err := rpc.Bind(srv, func(protoreflect.MethodDescriptor) string { return name }, procedure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return methods
+}
+
+func TestTheContractClosesACommand(t *testing.T) {
+	const want = "the contract of /netgex.testapi.v1.Ledger/Post does not list TRANSPORT_CLI"
+	ledger := &fake.Ledger{}
+	methods := bound(t, ledger, "post", testapiconnect.LedgerPostProcedure)
+	if c, err := cli.New(methods); c != nil || err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("New() = %v, %v", c, err)
+	}
+	external := &remote{desc: methods["post"].Descriptor()} // of another process
+	if c, err := cli.NewMethods(map[string]cli.Method{"post": external}); c != nil || err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("NewMethods() = %v, %v", c, err)
+	}
+	if ledger.Posts.Load() != 0 || external.calls != 0 {
+		t.Error("the method ran")
+	}
+	// The name is still the one of the application
+	c, err := cli.New(bound(t, ledger, "sum", testapiconnect.LedgerBalanceProcedure))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := c.Run(t.Context(), []string{"sum"}, io.Discard, io.Discard); code != cli.Failed { // it is not implemented
+		t.Errorf("Run() = %d", code)
+	}
 }

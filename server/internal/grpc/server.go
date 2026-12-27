@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"google.golang.org/grpc/reflection"
 	"google.golang.org/grpc/status"
 
+	"github.com/legrch/netgex/internal/contract"
 	"github.com/legrch/netgex/internal/safe"
 	"github.com/legrch/netgex/service"
 )
@@ -230,6 +232,10 @@ func (s *Server) PreRun(_ context.Context) error {
 		registrar.RegisterGRPC(srv)
 	}
 
+	if err := checkContracts(srv.GetServiceInfo()); err != nil {
+		return err
+	}
+
 	// Enable reflection if requested
 	if s.reflectionEnabled {
 		reflection.Register(srv)
@@ -243,6 +249,25 @@ func (s *Server) PreRun(_ context.Context) error {
 	s.server = srv
 	prepared = true
 
+	return nil
+}
+
+// checkContracts fails, naming the first method, when a service was registered with a
+// method that its option netgex.rpc.v1.method keeps off gRPC, as when the generated
+// registration of the whole service was used.
+func checkContracts(services map[string]grpc.ServiceInfo) error {
+	for _, name := range slices.Sorted(maps.Keys(services)) {
+		var methods []string // gRPC gives them in no order
+		for _, method := range services[name].Methods {
+			methods = append(methods, method.Name)
+		}
+		slices.Sort(methods)
+		for _, method := range methods {
+			if err := contract.CheckGRPC(name, method); err != nil {
+				return fmt.Errorf("netgex/grpc: %w", err)
+			}
+		}
+	}
 	return nil
 }
 
@@ -274,6 +299,10 @@ func (s *Server) Run(_ context.Context) error {
 	lis := s.listener
 	if lis == nil || s.server == nil {
 		return ErrRunBeforePreRun
+	}
+
+	if err := checkContracts(s.server.GetServiceInfo()); err != nil {
+		return err
 	}
 
 	// Whoever registered a service on the server after PreRun is counted in as
