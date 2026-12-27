@@ -605,3 +605,40 @@ func (l *log) String() string {
 	defer l.mu.Unlock()
 	return l.text.String()
 }
+
+// A service whose contract uses the option of netgex is served without the methods it
+// keeps in the process, and they need not be on the server at all.
+func TestOnlyTheMethodsOfTheContract(t *testing.T) {
+	srv := connect.NewServer()
+	testapiconnect.RegisterLedgerHandler(srv, testapiconnect.UnimplementedLedgerHandler{})
+	s := grpc.NewServer()
+	service := bridge.Service{Name: testapiconnect.LedgerName, Implementation: struct{}{}}
+	if err := bridge.Register(s, srv, service); err != nil {
+		t.Fatal(err)
+	}
+	want := []grpc.MethodInfo{{Name: "Balance"}}
+	if got := s.GetServiceInfo()[service.Name].Methods; !slices.Equal(got, want) {
+		t.Errorf("methods %v, want %v", got, want)
+	}
+
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = s.Serve(l) }()
+	defer s.Stop()
+	conn, err := grpc.NewClient("passthrough:///"+l.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	client := testapi.NewLedgerClient(conn)
+	_, balance := client.Balance(t.Context(), &testapi.BalanceRequest{})
+	_, post := client.Post(t.Context(), &testapi.PostRequest{})
+	if balance == nil || !strings.Contains(balance.Error(), "Balance is not implemented") { // by the implementation
+		t.Errorf("Balance: %v", balance)
+	}
+	if status.Code(post) != codes.Unimplemented || !strings.Contains(post.Error(), "unknown method Post") { // by gRPC
+		t.Errorf("Post: %v", post)
+	}
+}

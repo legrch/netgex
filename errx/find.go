@@ -1,6 +1,6 @@
 package errx
 
-import "errors"
+import "github.com/legrch/netgex/internal/passed"
 
 // Find returns the classified error that decides how err is reported. It is the
 // rule by which the gRPC error mapper classifies; the mapper applies it after it
@@ -13,14 +13,19 @@ import "errors"
 // even when a branch is classified, because no branch speaks for the others.
 // errors.As does look into the branches, so it can disagree with what a client
 // is told.
+//
+// An error that the client of a method called through transports/inproc returned has
+// one cause, the error of the method, although connect.Client joins it.
 func Find(err error) (*Error, bool) {
-	for ; err != nil; err = errors.Unwrap(err) {
-		if _, multi := err.(interface{ Unwrap() []error }); multi {
+	for err != nil {
+		next, several := passed.Next(err)
+		if several {
 			return nil, false
 		}
 		if failure := classified(err); failure != nil {
 			return failure, true
 		}
+		err = next
 	}
 	return nil, false
 }

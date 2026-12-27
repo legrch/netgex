@@ -7,6 +7,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/legrch/netgex/internal/passed"
 )
 
 // endedByStop reports whether a Run that returned err did so because the server
@@ -71,7 +73,8 @@ func stopChain(err, also error) (stop bool) {
 		if err == nil {
 			return last
 		}
-		if _, joined := err.(interface{ Unwrap() []error }); joined {
+		next, several := passed.Next(err)
+		if several {
 			return false // it carries more than a stop
 		}
 		var explicit bool
@@ -79,11 +82,10 @@ func stopChain(err, also error) (stop bool) {
 		if explicit && !last {
 			return false // it says it is something other than a cancellation
 		}
-		wrapper, ok := err.(interface{ Unwrap() error })
-		if !ok {
+		if next == nil {
 			return last // a leaf
 		}
-		err = wrapper.Unwrap()
+		err = next
 	}
 	return false
 }

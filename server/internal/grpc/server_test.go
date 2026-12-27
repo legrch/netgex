@@ -16,6 +16,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
+
+	"github.com/legrch/netgex/internal/testkit/testapi"
 )
 
 func TestNewServer(t *testing.T) {
@@ -285,4 +287,35 @@ func TestServer_RunReportsLateRegisteredServices(t *testing.T) {
 		defer mu.Unlock()
 		return seen["netgex.test.Counted"]
 	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// late registers a service of the test kit the generated way.
+type late func(*grpc.Server)
+
+func (l late) RegisterGRPC(s *grpc.Server) { l(s) }
+
+func (late) RegisterHTTP(context.Context, *runtime.ServeMux, string, []grpc.DialOption) error {
+	return nil
+}
+
+// The generated registration serves a whole service, whatever the contract says about
+// its methods. The server does not start then.
+func TestServer_RefusesMethodsTheContractCloses(t *testing.T) {
+	const closed = "/netgex.testapi.v1.Ledger/Audit is registered on the gRPC server"
+	ledger := func(s *grpc.Server) { testapi.RegisterLedgerServer(s, nil) }
+	account := func(s *grpc.Server) { testapi.RegisterAccountServer(s, nil) } // without the option
+	start := func(register late) (*Server, error) {
+		s := NewServer(slog.New(slog.DiscardHandler), time.Second, "127.0.0.1:0", WithServices(register))
+		t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+		err := s.PreRun(t.Context())
+		return s, err
+	}
+
+	_, err := start(ledger)
+	require.ErrorContains(t, err, closed)
+
+	s, err := start(account)
+	require.NoError(t, err)
+	ledger(s.server) // after PreRun
+	require.ErrorContains(t, s.Run(t.Context()), closed)
 }

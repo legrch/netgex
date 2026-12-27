@@ -1,0 +1,199 @@
+// Package inproc calls the methods of a connect.Server from another module of the same
+// process, through the generated client of the contract and inside the database
+// transaction of the caller.
+package inproc
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+
+	"connectrpc.com/connect/v2"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/legrch/netgex/internal/contract"
+	"github.com/legrch/netgex/internal/passed"
+	rpcv1 "github.com/legrch/netgex/proto/netgex/rpc/v1"
+	"github.com/legrch/netgex/rpc"
+)
+
+// Protocol is what connect.CallInfo.Protocol has on both sides of a call.
+const Protocol = "inproc"
+
+// New returns a transport for connect.NewClient that calls methods, bound by rpc.Bind.
+// Their names do not matter: a client calls by the procedure. A call of any other
+// method fails and names it.
+//
+// The method runs on the goroutine of the caller, through the interceptors of its
+// server, and with the context of the caller, so it finds the transaction there. The
+// request and the response are copied. The call is over when it returns; only an
+// interceptor that gives up on a method and returns first can leave it running, see
+// rpc.Method.Call. Do not use such an interceptor here: the transaction may end
+// before the method does.
+//
+// The error of the method comes back unchanged inside the wrappers of this package and
+// of connect.Client: errors.Is, errors.As and errx.Find see it, and == does not. See
+// NotStarted for the outcome of a failed call. A panic goes on to the caller, unless an
+// interceptor recovers it.
+//
+// inTransaction returns an error when ctx has no open transaction. A method whose
+// option netgex.rpc.v1.method says joins_transaction is refused then, before its
+// interceptors run. It may be nil when no method says so. Other methods run either way,
+// and in the transaction of the caller when they look for one in the context.
+//
+// Nothing here authenticates. That belongs to the transports of the network, and the
+// rules about who owns what belong to the application. Give the calls between modules a
+// connect.Server with an interceptor chain of its own, and register the same
+// implementations there.
+//
+// New fails, naming the method, when one is not bound, when its option contradicts
+// itself or does not list INPROC, and when it joins a transaction and inTransaction is
+// nil. Treat that as fatal.
+func New(methods map[string]rpc.Method, inTransaction func(context.Context) error) (connect.Transport, error) {
+	open := make(map[string]target, len(methods))
+	for name, method := range methods {
+		desc := method.Descriptor()
+		if desc == nil {
+			return nil, fmt.Errorf("inproc: the method of %q is not bound", name)
+		}
+		if err := contract.Check(desc); err != nil {
+			return nil, fmt.Errorf("inproc: %w", err)
+		}
+		procedure, options := method.Spec().Procedure, contract.Options(desc)
+		if options != nil && !contract.Has(desc, rpcv1.Transport_TRANSPORT_INPROC) {
+			return nil, fmt.Errorf("inproc: the contract of %s does not open it here", procedure)
+		}
+		to := target{method: method}
+		if options.GetJoinsTransaction() {
+			if inTransaction == nil {
+				return nil, fmt.Errorf("inproc: %s joins the transaction of its caller, and there is no check for one", procedure)
+			}
+			to.inTransaction = inTransaction
+		}
+		open[procedure] = to
+	}
+	return transport(open), nil
+}
+
+// NotStarted reports whether err, as a client over this transport returned it, means
+// that the method did not receive its request, and so had no effect: the context ended
+// before, an interceptor refused the call, there was no transaction or the method is
+// not open. It is the rule of rpc.Method.Call. After any other error the method may
+// have taken effect, also when the error is that of a context.
+//
+// It speaks of the call that returned err, and not of a call that the method made
+// itself. It looks through the wrappers of one error, but not into several joined ones.
+func NotStarted(err error) bool {
+	for several := false; err != nil && !several; err, several = passed.Next(err) {
+		if from, ok := err.(*passed.Error); ok {
+			return !from.Started
+		}
+	}
+	return false
+}
+
+type target struct {
+	method        rpc.Method
+	inTransaction func(context.Context) error // nil when the method does not join one
+}
+
+type transport map[string]target // by procedure
+
+// NewClientStream implements connect.Transport.
+func (t transport) NewClientStream(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
+	to, ok := t[spec.Procedure]
+	if !ok {
+		return nil, &passed.Error{Err: fmt.Errorf("inproc: %s is not open", spec.Procedure)}
+	}
+	if to.inTransaction != nil {
+		if err := to.inTransaction(ctx); err != nil {
+			return nil, &passed.Error{Err: fmt.Errorf("inproc: %s joins the transaction of its caller: %w", spec.Procedure, err)}
+		}
+	}
+	return &stream{ctx: ctx, method: to.method}, nil
+}
+
+// stream is one call. The method runs in Receive, where the message for its response is
+// known. connect.Client waits there, so nobody changes the request in the meantime.
+type stream struct {
+	ctx     context.Context //nolint:containedctx // of the call that the stream is
+	method  rpc.Method
+	request proto.Message
+	done    bool
+}
+
+func (*stream) SendHeaders() error { return nil }
+func (*stream) CloseSend() error   { return nil }
+func (*stream) Close() error       { return nil }
+
+func (s *stream) Send(msg any) error {
+	request, ok := msg.(proto.Message)
+	if !ok {
+		return s.failed(fmt.Errorf("the request %T is not a protobuf message", msg))
+	}
+	if s.request != nil {
+		return s.failed(errors.New("a unary method takes one request"))
+	}
+	s.request = request
+	return nil
+}
+
+func (s *stream) Receive(msg any) error {
+	if s.done {
+		return io.EOF
+	}
+	s.done = true
+	response, ok := msg.(proto.Message)
+	if !ok {
+		return s.failed(fmt.Errorf("the response %T is not a protobuf message", msg))
+	}
+	if s.request == nil {
+		return s.failed(errors.New("there is no request"))
+	}
+	info := &connect.CallInfo{Protocol: Protocol}
+	client, _ := connect.CallInfoForClientContext(s.ctx)
+	if client != nil {
+		client.Spec, client.Protocol = s.method.Spec(), Protocol
+		copyHeader(info.RequestHeader(), client.RequestHeader())
+	}
+	started := false // written by the decoder, which ends before the call returns
+	answer, err := s.method.CallWithHeaders(s.ctx, info, func(request proto.Message) error {
+		err := copyMessage(request, s.request)
+		started = err == nil
+		return err
+	})
+	if err != nil {
+		return &passed.Error{Err: err, Started: started}
+	}
+	if client != nil {
+		copyHeader(client.ResponseHeader(), answer.Header)
+		copyHeader(client.ResponseTrailer(), answer.Trailer)
+	}
+	if err := copyMessage(response, answer.Message); err != nil {
+		return &passed.Error{Err: err, Started: started}
+	}
+	return nil
+}
+
+// failed is for a client that does not fit the method.
+func (s *stream) failed(err error) error {
+	return &passed.Error{Err: fmt.Errorf("inproc: %s: %w", s.method.Spec().Procedure, err)}
+}
+
+func copyMessage(to, from proto.Message) error {
+	want, got := to.ProtoReflect().Descriptor(), from.ProtoReflect().Descriptor()
+	if want != got {
+		return fmt.Errorf("inproc: the message is a %s, want a %s", got.FullName(), want.FullName())
+	}
+	proto.Reset(to)
+	proto.Merge(to, from)
+	return nil
+}
+
+func copyHeader(to, from *connect.Header) {
+	for key, values := range from.All() {
+		to.SetValues(key, slices.Clone(values))
+	}
+}

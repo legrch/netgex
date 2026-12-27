@@ -13,10 +13,10 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/legrch/netgex/errx"
+	"github.com/legrch/netgex/internal/passed"
 )
 
 type statusError interface{ GRPCStatus() *status.Status }
-type multiCause interface{ Unwrap() []error }
 
 type statusWrapper struct {
 	status   *status.Status
@@ -116,8 +116,8 @@ func classify(ctx context.Context, err error, inspectJoined bool) (dropped []str
 	if inspectJoined {
 		return nil, mapContextOrUnknown(ctx, err)
 	}
-	for node := err; node != nil; node = errors.Unwrap(node) {
-		if _, multi := node.(multiCause); multi {
+	for node, several := err, false; node != nil; {
+		if node, several = passed.Next(node); several {
 			return nil, neutralStatus()
 		}
 	}

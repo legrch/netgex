@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `proto/netgex/rpc/v1/options.proto`: the option `netgex.rpc.v1.method`, with which a contract says on which
+  transports a method opens, what its name is there and whether it joins the transaction of its caller.
+  `rpc.CheckOptions` checks it at the start of a program, `rpc.Name` gives it to `rpc.Bind`, and `rpc.Options`
+  reads it. An option of your own works as before.
+- `transports/inproc`: calls between the modules of one process through the generated clients, on the goroutine and
+  in the transaction of the caller. The messages are copied, and the error of the method comes back unchanged.
+  `inproc.NotStarted` tells a call that ended before the method started from one that may have taken effect.
+
+### Changed
+- For methods that have the option, and only for them: `transports/grpc` leaves out one that lists neither GRPC nor
+  HTTP, and `server.Server` does not start when such a method was registered on its gRPC server another way.
+
 ## [1.12.0] - 2026-12-24
 
 ### Added

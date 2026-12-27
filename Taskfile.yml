@@ -45,6 +45,7 @@ tasks:
     desc: Check that go.mod and the generated code are up to date
     cmds:
       - go mod tidy -diff
+      - ./scripts/check-generated.sh proto {{.BUF}} generate
       - ./scripts/check-generated.sh internal/testkit/testapi {{.BUF}} generate
 
   fix:
@@ -54,10 +55,10 @@ tasks:
       - '{{.GOLANGCI_LINT}} run --allow-parallel-runners --config=.golangci-lint.yml --fix ./...'
 
   proto:
-    desc: Generate the code of the test service
-    dir: internal/testkit/testapi
+    desc: Generate the code of the option for contracts and of the test services
     cmds:
-      - '{{.BUF}} generate'
+      - cd proto && {{.BUF}} generate
+      - cd internal/testkit/testapi && {{.BUF}} generate
 
   test:
     desc: Run the tests, those that need PostgreSQL only with NETGEX_TEST_DATABASE_URL set
