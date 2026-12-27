@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connectinprocess"
@@ -474,18 +475,159 @@ func TestAClientThatDoesNotFit(t *testing.T) {
 		}
 		return stream
 	}
-	if err := open().Receive(resp); err == nil {
-		t.Error("a call without a request succeeded")
-	}
 	stream := open()
-	if err := errors.Join(stream.SendHeaders(), stream.Send(req), stream.CloseSend(), stream.Receive(resp)); err != nil {
+	if err := errors.Join(stream.CloseSend(), stream.CloseSend()); err != nil {
 		t.Error(err)
 	}
 	if err := stream.Send(req); err == nil {
-		t.Error("a second request was taken")
+		t.Error("a request was taken after the end of sending")
+	}
+	if err := stream.Receive(resp); err == nil || !inproc.NotStarted(err) {
+		t.Errorf("a call without a request: %v", err)
+	}
+	stream = open()
+	if err := stream.Send(req); err != nil {
+		t.Error(err)
+	}
+	if err := stream.Send(req); err == nil || errors.Is(err, io.EOF) {
+		t.Errorf("a second request: %v", err)
+	}
+	stream = open()
+	if err := errors.Join(stream.SendHeaders(), stream.Send(req), stream.CloseSend(), stream.Receive(resp)); err != nil {
+		t.Error(err)
+	}
+	if err := stream.Send(req); !errors.Is(err, io.EOF) { // as connect asks of a call that ended
+		t.Errorf("Send() after the call = %v", err)
 	}
 	if err := stream.Receive(resp); !errors.Is(err, io.EOF) {
 		t.Errorf("a second Receive() = %v", err)
+	}
+}
+
+// counter answers with the length of what it got, and tells on which goroutine it ran.
+func counter(t *testing.T) (transport *inproc.Transport, ran *string) {
+	ran = new(string)
+	return opened(t, bind(t, &ledger{onAudit: func(_ context.Context, req *testapi.BalanceRequest) (*testapi.BalanceResponse, error) {
+		*ran = goroutine()
+		return &testapi.BalanceResponse{Amount: int64(len(req.GetAccount()))}, nil
+	}}, []string{audit}), nil), ran
+}
+
+// connect lets one goroutine send while another receives, and any close.
+func TestReceiveWaitsForTheRequest(t *testing.T) {
+	transport, ran := counter(t)
+	for name, tc := range map[string]struct {
+		act  func(stream connect.ClientStream, end context.CancelFunc) error
+		want error
+	}{
+		"sent": {func(s connect.ClientStream, _ context.CancelFunc) error {
+			return s.Send(&testapi.BalanceRequest{Account: "abc"})
+		}, nil},
+		"closed": {func(s connect.ClientStream, _ context.CancelFunc) error {
+			return errors.Join(s.Close(), s.Close())
+		}, context.Canceled},
+		"the context ends": {func(_ connect.ClientStream, end context.CancelFunc) error { end(); return nil }, context.Canceled},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				*ran = ""
+				ctx, end := context.WithCancel(t.Context())
+				defer end()
+				stream, err := transport.NewClientStream(ctx, connect.Spec{Procedure: audit})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var resp testapi.BalanceResponse
+				receiver, done := "", make(chan error, 1)
+				go func() { receiver = goroutine(); done <- stream.Receive(&resp) }()
+				synctest.Wait() // it waits for the request
+				if err := tc.act(stream, end); err != nil {
+					t.Error(err)
+				}
+				err = <-done
+				if !errors.Is(err, tc.want) || inproc.NotStarted(err) != (tc.want != nil) {
+					t.Errorf("Receive() = %v, want %v", err, tc.want)
+				}
+				if tc.want != nil {
+					receiver = "" // nothing ran
+				} else if resp.GetAmount() != 3 {
+					t.Errorf("response %v", &resp)
+				}
+				if *ran != receiver {
+					t.Errorf("the method ran on goroutine %q, want %q", *ran, receiver)
+				}
+			})
+		})
+	}
+}
+
+// For the race detector.
+func TestSendBesideReceive(t *testing.T) {
+	transport, _ := counter(t)
+	for range 200 {
+		stream, err := transport.NewClientStream(t.Context(), connect.Spec{Procedure: audit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var group sync.WaitGroup
+		group.Go(func() {
+			if err := errors.Join(stream.Send(&testapi.BalanceRequest{Account: "abc"}), stream.CloseSend()); err != nil {
+				t.Error(err)
+			}
+		})
+		var resp testapi.BalanceResponse
+		if err := stream.Receive(&resp); err != nil || resp.GetAmount() != 3 {
+			t.Errorf("Receive() = %v, %v", &resp, err)
+		}
+		group.Wait()
+	}
+}
+
+func TestStreamsAreRefused(t *testing.T) {
+	transport, _ := counter(t)
+	for _, kind := range []connect.StreamType{connect.StreamTypeClient, connect.StreamTypeServer, connect.StreamTypeBidi} {
+		_, err := transport.NewClientStream(t.Context(), connect.Spec{Procedure: audit, StreamType: kind})
+		if err == nil || !strings.Contains(err.Error(), audit+" streams") || !inproc.NotStarted(err) {
+			t.Errorf("a call that streams: %v", err)
+		}
+	}
+}
+
+type wrapping struct{ connect.ClientStream }
+
+func (w wrapping) Receive(msg any) error {
+	if err := w.ClientStream.Receive(msg); err != nil {
+		return fmt.Errorf("ledger: %w", err)
+	}
+	return nil
+}
+
+// An interceptor of the client may put the error into another one.
+func TestAWrappedError(t *testing.T) {
+	refused := errx.New(errx.Forbidden, "refused")
+	deny := true
+	transport := opened(t, bind(t, &ledger{onAudit: func(context.Context, *testapi.BalanceRequest) (*testapi.BalanceResponse, error) {
+		return nil, refused
+	}}, []string{audit}, before(func(context.Context) error {
+		if deny {
+			return refused
+		}
+		return nil
+	})), nil)
+	client := testapiconnect.NewLedgerClient(connect.NewClient(transport, func(next connect.ClientFunc) connect.ClientFunc {
+		return func(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
+			stream, err := next(ctx, spec)
+			return wrapping{stream}, err
+		}
+	}))
+	for _, deny = range []bool{true, false} {
+		_, err := client.Audit(t.Context(), &testapi.BalanceRequest{})
+		if got, ok := errx.Find(err); !ok || !errors.Is(got, refused) || err.Error() != "ledger: "+refused.Error() {
+			t.Errorf("Audit() = %v", err)
+		}
+		if inproc.NotStarted(err) != deny {
+			t.Errorf("NotStarted() = %t for a call that was refused before: %t", !deny, deny)
+		}
 	}
 }
 

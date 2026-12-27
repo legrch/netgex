@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"sync"
 	"sync/atomic"
 
 	"connectrpc.com/connect/v2"
@@ -68,15 +69,11 @@ func (t *Transport) Open(methods map[string]rpc.Method, inTransaction func(conte
 		if desc == nil {
 			return fmt.Errorf("inproc: the method of %q is not bound", name)
 		}
-		if err := contract.Check(desc); err != nil {
+		if err := contract.CheckTransport(desc, rpcv1.Transport_TRANSPORT_INPROC); err != nil {
 			return fmt.Errorf("inproc: %w", err)
 		}
-		procedure, options := method.Spec().Procedure, contract.Options(desc)
-		if options != nil && !contract.Has(desc, rpcv1.Transport_TRANSPORT_INPROC) {
-			return fmt.Errorf("inproc: the contract of %s does not open it here", procedure)
-		}
-		to := target{method: method}
-		if options.GetJoinsTransaction() {
+		to, procedure := target{method: method}, method.Spec().Procedure
+		if contract.Options(desc).GetJoinsTransaction() {
 			if inTransaction == nil {
 				return fmt.Errorf("inproc: %s joins the transaction of its caller, and there is no check for one", procedure)
 			}
@@ -133,6 +130,9 @@ func (t *Transport) NewClientStream(ctx context.Context, spec connect.Spec) (con
 	if open == nil {
 		return nil, &passed.Error{Err: fmt.Errorf("inproc: %s was called before Open", spec.Procedure)}
 	}
+	if spec.StreamType != connect.StreamTypeUnary {
+		return nil, &passed.Error{Err: fmt.Errorf("inproc: %s streams, and only unary methods open", spec.Procedure)}
+	}
 	to, ok := (*open)[spec.Procedure]
 	if !ok {
 		return nil, &passed.Error{Err: fmt.Errorf("inproc: %s is not open", spec.Procedure)}
@@ -145,43 +145,126 @@ func (t *Transport) NewClientStream(ctx context.Context, spec connect.Spec) (con
 	return &stream{ctx: ctx, method: to.method}, nil
 }
 
-// stream is one call. The method runs in Receive, where the message for its response is
-// known. connect.Client waits there, so nobody changes the request in the meantime.
+// stream is one call. The method runs in Receive, on its goroutine, where the message for
+// the response is known. The request is copied there too, so whoever drives a stream by
+// hand leaves the request as it is until Receive has returned.
+//
+// One goroutine may send while another receives, as connect allows, and any may close.
+// Close ends a Receive that waits for the request. It does not stop a method that runs:
+// the method has the context of the caller itself, which outlives the call, as a method
+// may leave work there for the end of the transaction. End that context to stop it.
 type stream struct {
-	ctx     context.Context //nolint:containedctx // of the call that the stream is
-	method  rpc.Method
-	request proto.Message
-	done    bool
+	ctx    context.Context //nolint:containedctx // of the call that the stream is
+	method rpc.Method
+
+	mu       sync.Mutex
+	request  proto.Message
+	noMore   bool          // the client sends nothing more
+	closed   bool          // by the client
+	received bool          // Receive took the call
+	over     bool          // the call has ended
+	changed  chan struct{} // for a Receive that waits, or nil
 }
 
 func (*stream) SendHeaders() error { return nil }
-func (*stream) CloseSend() error   { return nil }
-func (*stream) Close() error       { return nil }
 
 func (s *stream) Send(msg any) error {
 	request, ok := msg.(proto.Message)
 	if !ok {
 		return s.failed(fmt.Errorf("the request %T is not a protobuf message", msg))
 	}
-	if s.request != nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.over:
+		return io.EOF
+	case s.closed || s.noMore:
+		return s.failed(errors.New("a request after the end of sending"))
+	case s.request != nil:
 		return s.failed(errors.New("a unary method takes one request"))
 	}
 	s.request = request
+	s.wake()
 	return nil
 }
 
+func (s *stream) CloseSend() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.noMore = true
+	s.wake()
+	return nil
+}
+
+func (s *stream) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	s.wake()
+	return nil
+}
+
+// wake needs the lock.
+func (s *stream) wake() {
+	if s.changed != nil {
+		close(s.changed)
+		s.changed = nil
+	}
+}
+
+// take waits for the request. The usual client has sent it before.
+func (s *stream) take() (proto.Message, error) {
+	for {
+		s.mu.Lock()
+		request, noMore, closed := s.request, s.noMore, s.closed
+		var changed chan struct{}
+		if request == nil && !noMore && !closed {
+			changed = make(chan struct{})
+			s.changed = changed
+		}
+		s.mu.Unlock()
+		switch {
+		case closed:
+			return nil, s.failed(fmt.Errorf("the client closed the call: %w", context.Canceled))
+		case request != nil:
+			return request, nil
+		case noMore:
+			return nil, s.failed(errors.New("there is no request"))
+		}
+		select {
+		case <-changed:
+		case <-s.ctx.Done():
+			return nil, &passed.Error{Err: s.ctx.Err()}
+		}
+	}
+}
+
 func (s *stream) Receive(msg any) error {
-	if s.done {
+	s.mu.Lock()
+	again := s.received
+	s.received = true
+	s.mu.Unlock()
+	if again {
 		return io.EOF
 	}
-	s.done = true
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.over = true
+	}()
 	response, ok := msg.(proto.Message)
 	if !ok {
 		return s.failed(fmt.Errorf("the response %T is not a protobuf message", msg))
 	}
-	if s.request == nil {
-		return s.failed(errors.New("there is no request"))
+	sent, err := s.take()
+	if err != nil {
+		return err
 	}
+	return s.call(sent, response)
+}
+
+// call runs the method.
+func (s *stream) call(sent, response proto.Message) error {
 	info := &connect.CallInfo{Protocol: Protocol}
 	client, _ := connect.CallInfoForClientContext(s.ctx)
 	if client != nil {
@@ -190,7 +273,7 @@ func (s *stream) Receive(msg any) error {
 	}
 	started := false // written by the decoder, which ends before the call returns
 	answer, err := s.method.CallWithHeaders(s.ctx, info, func(request proto.Message) error {
-		err := copyMessage(request, s.request)
+		err := copyMessage(request, sent)
 		started = err == nil
 		return err
 	})
