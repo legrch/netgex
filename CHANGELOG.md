@@ -15,6 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `transports/inproc`: calls between the modules of one process through the generated clients, on the goroutine and
   in the transaction of the caller. The messages are copied, and the error of the method comes back unchanged.
   `inproc.NotStarted` tells a call that ended before the method started from one that may have taken effect.
+- `transports/cli` runs any unary method. A repeated field is a flag given once for each element, and floating-point
+  numbers, `google.protobuf.Timestamp` and `Duration` are flags too. `--request-file` gives the whole request in protobuf
+  JSON from a file, or from stdin for `-`, for messages, maps, bytes and members of a oneof, and for secrets, which a
+  command line shows to other processes. The help of a command names the fields that only it can give.
+  **Compatibility**: `cli.New` takes requests it refused before, and the help of every command has one flag more. A
+  field `request_file` keeps its flag.
+- `cli.Commands.RunWithInput` is `Run` with a stdin.
+- `cli.Commands.ExitCode` chooses the exit code of a failure from the error and from whether the method had started. The
+  error matches `cli.ErrNotWritten` when the method succeeded and its response was not written.
+- `cli.Commands.AnswerCode` chooses the exit code after a response is written, for a contract that tells a refusal in it.
+- `cli.NewMethods` takes methods behind the interface `cli.Method`, such as those of another process.
 
 ### Changed
 - For methods that have the option, and only for them: `transports/grpc` leaves out one that lists neither GRPC nor

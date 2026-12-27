@@ -257,8 +257,13 @@ func (s *Server) PreRun(_ context.Context) error {
 // registration of the whole service was used.
 func checkContracts(services map[string]grpc.ServiceInfo) error {
 	for _, name := range slices.Sorted(maps.Keys(services)) {
+		var methods []string // gRPC gives them in no order
 		for _, method := range services[name].Methods {
-			if err := contract.CheckGRPC(name, method.Name); err != nil {
+			methods = append(methods, method.Name)
+		}
+		slices.Sort(methods)
+		for _, method := range methods {
+			if err := contract.CheckGRPC(name, method); err != nil {
 				return fmt.Errorf("netgex/grpc: %w", err)
 			}
 		}
