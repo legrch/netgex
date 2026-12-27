@@ -281,6 +281,48 @@ func TestMessagesAreCopied(t *testing.T) {
 	}
 }
 
+// The method is a server: a call it makes is not a part of the one it answers, so it
+// neither sends the headers of that one on nor changes what its client reads.
+func TestACallInsideACall(t *testing.T) {
+	var client testapiconnect.LedgerClient
+	client = dial(t, &ledger{
+		onPost: func(ctx context.Context, _ *testapi.PostRequest) (*testapi.BalanceResponse, error) {
+			if _, ok := connect.CallInfoForClientContext(ctx); ok {
+				t.Error("the method sees the CallInfo of its client")
+			}
+			if ctx.Value(txKey{}) == nil {
+				t.Error("the method lost the values of its caller")
+			}
+			var both sync.WaitGroup // under -race, two calls share nothing
+			for range 2 {
+				both.Go(func() {
+					if _, err := client.Audit(ctx, &testapi.BalanceRequest{}); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			both.Wait()
+			return &testapi.BalanceResponse{}, nil
+		},
+		onAudit: func(ctx context.Context, _ *testapi.BalanceRequest) (*testapi.BalanceResponse, error) {
+			info, _ := connect.CallInfoForServerContext(ctx)
+			if got := info.RequestHeader().Get("Authorization"); got != "" {
+				t.Errorf("the inner call got the header %q of the outer one", got)
+			}
+			info.ResponseHeader().Set("From", "audit")
+			return &testapi.BalanceResponse{}, nil
+		},
+	})
+	ctx, info := connect.NewClientContext(withTx(t.Context()))
+	info.RequestHeader().Set("Authorization", "outer")
+	if _, err := client.Post(ctx, &testapi.PostRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := info.ResponseHeader().Get("From"); info.Spec.Procedure != post || got != "" {
+		t.Errorf("the outer client reads %s and the header %q", info.Spec.Procedure, got)
+	}
+}
+
 func TestOnlyListedMethodsOpen(t *testing.T) {
 	client := dial(t, &ledger{})
 	_, err := client.Balance(t.Context(), &testapi.BalanceRequest{}) // the contract opens it, the application does not
