@@ -19,8 +19,9 @@ func Options(method protoreflect.MethodDescriptor) *rpcv1.MethodOptions {
 // CheckOptions checks the option netgex.rpc.v1.method of every method registered on
 // srv. It fails, naming the method, when a transport is unspecified, unknown or listed
 // twice, when CLI or MCP is listed and the method has no name, when a method that joins
-// the transaction of its caller is open on anything but INPROC, and when a method has a
-// path of google.api.http and does not list HTTP, where grpc-gateway would serve it. A
+// the transaction of its caller is open on anything but INPROC, when HTTP is listed
+// without GRPC, because grpc-gateway serves HTTP by calls to the gRPC server, and when a
+// method has a path of google.api.http and does not list HTTP. A
 // path in a separate file for grpc-gateway is not seen. Methods without the option pass.
 // Call it when the services are registered, and treat an error as fatal.
 func CheckOptions(srv *connect.Server) error {

@@ -71,7 +71,7 @@ func TestCheckOptionsOfAPath(t *testing.T) {
 		passes bool
 	}{
 		"no option":    {nil, true},
-		"listed":       {on("", false, http), true},
+		"listed":       {on("", false, http, grpc), true},
 		"not listed":   {on("", false, inproc, grpc), false},
 		"no transport": {on("", false), false},
 	} {
@@ -99,6 +99,8 @@ func TestCheckOptions(t *testing.T) {
 		"every transport":            {on("plan show", false, 1, 2, 3, 4, 5, 6, 7), ""},
 		"style of another transport": {on("plan.show", false, cli, mcp), ""},
 		"no name needed":             {on("", false, inproc, grpc, rpcv1.Transport_TRANSPORT_HTTP, jsonrpc, schedule), ""},
+		"HTTP and gRPC":              {on("", false, rpcv1.Transport_TRANSPORT_HTTP, grpc), ""},
+		"HTTP alone":                 {on("", false, inproc, rpcv1.Transport_TRANSPORT_HTTP), "and not TRANSPORT_GRPC"},
 		"joins":                      {on("", true, inproc), ""},
 		"joins and closed":           {on("", true), ""},
 		"joins on the network":       {on("", true, inproc, grpc), "joins the transaction of its caller"},

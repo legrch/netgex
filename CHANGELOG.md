@@ -24,12 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cli.Commands.RunWithInput` is `Run` with a stdin.
 - `cli.Commands.ExitCode` chooses the exit code of a failure from the error and from whether the method had started. The
   error matches `cli.ErrNotWritten` when the method succeeded and its response was not written.
-- `cli.Commands.AnswerCode` chooses the exit code after a response is written, for a contract that tells a refusal in it.
+- `cli.Commands.AnswerCode` chooses the exit code of a response, for a contract that tells a refusal in it. The code
+  stands when the response is then not written.
 - `cli.NewMethods` takes methods behind the interface `cli.Method`, such as those of another process.
 
 ### Changed
-- For methods that have the option, and only for them: `transports/grpc` leaves out one that lists neither GRPC nor
-  HTTP, and `server.Server` does not start when such a method was registered on its gRPC server another way.
+- For methods that have the option, and only for them: every transport refuses one that does not list it, whatever its
+  name comes from. `transports/grpc` leaves it out of its service, and `server.Server` does not start when it was
+  registered on its gRPC server another way.
 
 ## [1.12.0] - 2026-12-24
 

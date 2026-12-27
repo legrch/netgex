@@ -301,7 +301,7 @@ func (late) RegisterHTTP(context.Context, *runtime.ServeMux, string, []grpc.Dial
 // The generated registration serves a whole service, whatever the contract says about
 // its methods. The server does not start then.
 func TestServer_RefusesMethodsTheContractCloses(t *testing.T) {
-	const closed = "/netgex.testapi.v1.Ledger/Audit is registered on the gRPC server"
+	const closed = "the contract of /netgex.testapi.v1.Ledger/Audit does not list TRANSPORT_GRPC"
 	ledger := func(s *grpc.Server) { testapi.RegisterLedgerServer(s, nil) }
 	account := func(s *grpc.Server) { testapi.RegisterAccountServer(s, nil) } // without the option
 	start := func(register late) (*Server, error) {

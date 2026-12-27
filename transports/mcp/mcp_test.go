@@ -576,3 +576,38 @@ func (b bearer) RoundTrip(r *http.Request) (*http.Response, error) {
 	r.Header.Set("Authorization", "Bearer "+string(b))
 	return http.DefaultTransport.RoundTrip(r)
 }
+
+// bound binds the methods of the ledger with a name function that does not look at the
+// option of the contract.
+func bound(t *testing.T, ledger *fake.Ledger, name, procedure string) map[string]rpc.Method {
+	t.Helper()
+	srv := connect.NewServer()
+	testapiconnect.RegisterLedgerHandler(srv, ledger)
+	methods, err := rpc.Bind(srv, func(protoreflect.MethodDescriptor) string { return name }, procedure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return methods
+}
+
+func TestTheContractClosesATool(t *testing.T) {
+	ledger := &fake.Ledger{}
+	methods := bound(t, ledger, "z_post", testapiconnect.LedgerPostProcedure)
+	_, open := bind(t, byName, read) // it has no option, and comes first
+	methods["read"] = open["read"]
+	server := sdk.NewServer(impl, &sdk.ServerOptions{Capabilities: &sdk.ServerCapabilities{Tools: &sdk.ToolCapabilities{}}})
+	err := mcp.Add(server, methods, map[string]mcp.Tool{
+		"z_post": {Description: "Posts", Output: []string{"amount"}, Session: asOne},
+		"read":   {Description: "Reads", Output: []string{"size"}, Session: asOne},
+	}, noPanic(t))
+	if err == nil || !strings.Contains(err.Error(), "the contract of /netgex.testapi.v1.Ledger/Post does not list TRANSPORT_MCP") {
+		t.Errorf("Add() = %v", err)
+	}
+	session := connected(t, server)
+	if list, err := session.ListTools(t.Context(), nil); err != nil || len(list.Tools) != 0 {
+		t.Errorf("a refused Add left %d tools, %v", len(list.Tools), err)
+	}
+	if _, ok := call(t, session, "z_post", map[string]any{}); ok || ledger.Posts.Load() != 0 {
+		t.Error("the method ran")
+	}
+}

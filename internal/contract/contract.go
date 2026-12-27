@@ -39,6 +39,10 @@ func Check(method protoreflect.MethodDescriptor) error {
 			return fmt.Errorf("%s has the transport %s and no name", Procedure(method), transport)
 		}
 	}
+	if Has(method, rpcv1.Transport_TRANSPORT_HTTP) && !Has(method, rpcv1.Transport_TRANSPORT_GRPC) {
+		return fmt.Errorf("%s has the transport TRANSPORT_HTTP and not TRANSPORT_GRPC: grpc-gateway serves HTTP by calls to "+
+			"the gRPC server, where anybody else can call the method too", Procedure(method))
+	}
 	if options != nil && !Has(method, rpcv1.Transport_TRANSPORT_HTTP) && proto.HasExtension(method.Options(), annotations.E_Http) {
 		return fmt.Errorf("%s has a path of google.api.http and not the transport TRANSPORT_HTTP", Procedure(method))
 	}
@@ -57,10 +61,21 @@ func Has(method protoreflect.MethodDescriptor, transports ...rpcv1.Transport) bo
 	})
 }
 
-// OnGRPC reports whether a method may be served on a gRPC server: unless its option
-// says otherwise. grpc-gateway calls that server, so a method on HTTP is there too.
-func OnGRPC(method protoreflect.MethodDescriptor) bool {
-	return Options(method) == nil || Has(method, rpcv1.Transport_TRANSPORT_GRPC, rpcv1.Transport_TRANSPORT_HTTP)
+// CheckTransport fails, naming the method, when its option contradicts itself or does
+// not list transport. A method without the option passes. Every transport asks it before
+// it makes a method callable: the name of a method comes from a function of the
+// application, which may not look at the option.
+func CheckTransport(method protoreflect.MethodDescriptor, transport rpcv1.Transport) error {
+	if Options(method) == nil {
+		return nil
+	}
+	if err := Check(method); err != nil {
+		return err
+	}
+	if !Has(method, transport) {
+		return fmt.Errorf("the contract of %s does not list %s", Procedure(method), transport)
+	}
+	return nil
 }
 
 // CheckGRPC fails, naming the method, when a gRPC server serves a method that its
@@ -78,13 +93,7 @@ func CheckGRPC(service, method string) error {
 	if contract == nil {
 		return nil
 	}
-	if err := Check(contract); err != nil {
-		return err
-	}
-	if !OnGRPC(contract) {
-		return fmt.Errorf("%s is registered on the gRPC server, and its contract does not open it there", Procedure(contract))
-	}
-	return nil
+	return CheckTransport(contract, rpcv1.Transport_TRANSPORT_GRPC)
 }
 
 // Procedure returns the name of a method as calls have it.

@@ -18,18 +18,25 @@ func method(service, name protoreflect.Name) protoreflect.MethodDescriptor {
 	return file.Services().ByName(service).Methods().ByName(name)
 }
 
-func TestOnGRPC(t *testing.T) {
-	for m, want := range map[protoreflect.MethodDescriptor]bool{
-		method("Ledger", "Balance"): true,
-		method("Ledger", "Audit"):   false,
-		method("Ledger", "Post"):    false,
-		method("Account", "Show"):   true, // no option
+func TestCheckTransport(t *testing.T) {
+	const cli, grpc = rpcv1.Transport_TRANSPORT_CLI, rpcv1.Transport_TRANSPORT_GRPC
+	for _, tc := range []struct {
+		method    protoreflect.MethodDescriptor
+		transport rpcv1.Transport
+		passes    bool
+	}{
+		{method("Ledger", "Balance"), cli, true},
+		{method("Ledger", "Balance"), rpcv1.Transport_TRANSPORT_SCHEDULE, false},
+		{method("Ledger", "Audit"), grpc, false},
+		{method("Ledger", "Post"), cli, false},
+		{method("Ledger", "Post"), rpcv1.Transport_TRANSPORT_INPROC, true},
+		{method("Account", "Show"), cli, true}, // no option
 	} {
-		if got := contract.OnGRPC(m); got != want {
-			t.Errorf("OnGRPC(%s) = %t", m.FullName(), got)
+		if err := contract.CheckTransport(tc.method, tc.transport); (err == nil) != tc.passes {
+			t.Errorf("CheckTransport(%s, %s) = %v", tc.method.FullName(), tc.transport, err)
 		}
 	}
-	if contract.Has(method("Account", "Show"), rpcv1.Transport_TRANSPORT_GRPC) || contract.Options(nil) != nil {
+	if contract.Has(method("Account", "Show"), grpc) || contract.Options(nil) != nil {
 		t.Error("a method without the option has one")
 	}
 }

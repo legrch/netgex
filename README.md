@@ -505,7 +505,9 @@ commands.ExitCode = func(err error, started bool) int {
 ```
 
 A contract may tell a refusal in a field of its response instead of an error. `AnswerCode`
-chooses the exit code after such a response is written; without it that is 0.
+chooses the exit code of such a response, and without it that is 0. It is asked before
+the response is written, so the code of a refusal stands when the response is lost. A lost
+response never exits with 0: one that was a success goes to `ExitCode` as `cli.ErrNotWritten`.
 
 The contract can say where a method opens with an option of netgex:
 
@@ -537,6 +539,12 @@ methods, err := rpc.Bind(srv, rpc.Name(rpcv1.Transport_TRANSPORT_CLI), billingv1
   to the paths of the compiler, or copy the file with its directories.
 - The application still lists the methods. The path on HTTP stays with `google.api.http`,
   and `rpc.CheckOptions` refuses a method that has one and does not list `TRANSPORT_HTTP`.
+- A method that lists `TRANSPORT_HTTP` has to list `TRANSPORT_GRPC` too: grpc-gateway serves HTTP by calls to the
+  gRPC server, and whoever reaches that server can call the method there.
+- Every transport here refuses a method whose option does not list it, whatever name the function given to `rpc.Bind`
+  returns. `rpc.Bind` cannot: it does not know the transport. For a transport of your own, such as a JSON-RPC loop
+  over `Method.CallJSON`, bind with `rpc.Name`. Neither can netgex see an implementation that `RegisterHTTP` gives to
+  grpc-gateway directly, as the generated `Register...HandlerServer` does.
 - There is one name, in the style of any transport. Give another transport its own by wrapping the function:
   `func(m protoreflect.MethodDescriptor) string { return strings.ReplaceAll(rpc.Name(mcpTransport)(m), " ", "_") }`.
 - A method without the option is not touched by any of this.
@@ -585,9 +593,8 @@ func (b Billing) RegisterGRPC(s *grpc.Server) {
   `connect.CallInfoForServerContext(ctx)` instead; gRPC sends them on success, and
   a transport without headers drops them.
 - A service with a streaming method is refused. Register it with gRPC directly.
-- A method whose option lists neither `TRANSPORT_GRPC` nor `TRANSPORT_HTTP` is not served, and a call of it is one of
-  an unknown method. `server.Server` does not start when the generated registration put such a method on its gRPC
-  server. With HTTP a method is on the gRPC server too, because grpc-gateway calls it there.
+- A method whose option does not list `TRANSPORT_GRPC` is not served, and a call of it is one of an unknown method.
+  `server.Server` does not start when the generated registration put such a method on its gRPC server.
 - This does not cover a `connect.Server` that you serve with `connecthttp`: that opens every method registered on it.
   Give the network and the modules a `connect.Server` each, and register on the first only what the network may call.
 - Change `RegisterGRPC` on the type you register today, or embed that concrete type
