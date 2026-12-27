@@ -1,4 +1,17 @@
-// Package cli runs the methods of a connect.Server as commands of a program.
+// Package cli runs unary methods, such as those of a connect.Server, as commands
+// of a program.
+//
+// The name of a command is the key of the map the application gives, not a name
+// this package reads in the contract. A contract that names a method "chat.read"
+// gets the command "chat read" from the function given to rpc.Bind.
+//
+// The fields of a request are flags, and FILE in --request-file FILE is the whole
+// request in protobuf JSON, for what a flag cannot express. Other processes can see
+// a command line, and a shell keeps it: give a password or a token with
+// --request-file -, which reads stdin, and not with a flag.
+//
+// Streaming methods, a handshake over stdin and inherited file descriptors are out
+// of scope: write such a command yourself, for example with package command.
 package cli
 
 import (
@@ -11,9 +24,7 @@ import (
 	"io"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"connectrpc.com/connect/v2"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -28,37 +39,105 @@ import (
 const (
 	OK     = 0  // the method succeeded and its response is on stdout
 	Failed = 1  // the method was refused or failed, or its response was not written
-	Usage  = 64 // the command line is wrong and nothing ran; not 2, which a Go program that panics exits with
+	Usage  = 64 // the command line or the request is wrong and no method ran; not 2, which a Go program that panics exits with
 )
+
+// ErrNotWritten is in the error ExitCode gets when the method succeeded, but its
+// response was not written: the effect happened and the answer was lost.
+var ErrNotWritten = errors.New("cli: the command succeeded, but its result was not written")
+
+// Method is what a command needs of a unary method. rpc.Method is one, and an
+// application can put a client of another process behind it.
+type Method interface {
+	Descriptor() protoreflect.MethodDescriptor
+	// Call calls the method once. It makes the request and passes it to decode,
+	// which fills it, at most once and never after Call returned. When decode fails,
+	// Call returns without calling the method. Whatever can fail before the method
+	// may start, such as connecting, belongs before decode: ExitCode is told that
+	// the method started once decode returned nil. The error decides what the user
+	// sees, as for Run, so a client keeps the classified errors of errx.
+	Call(ctx context.Context, info *connect.CallInfo, decode func(proto.Message) error) (proto.Message, error)
+}
 
 // Commands are the methods a program offers on its command line.
 type Commands struct {
-	methods map[string]rpc.Method
+	// ExitCode, when set, chooses the exit code after an error in place of Failed.
+	// It gets the original error and whether the method had started. One that had not
+	// has no effect; one that had may have taken effect, unless the error says that it
+	// did not. The error matches ErrNotWritten when the method succeeded and only its
+	// response was lost. ExitCode is not asked about a wrong command line or request,
+	// which is always Usage. A code that a system would report as success, 0 or a
+	// multiple of 256, becomes Failed. Set it before the first Run.
+	ExitCode func(err error, started bool) int
+
+	methods map[string]command
 	names   []string
+}
+
+// command is a method with the ways its request can be given.
+type command struct {
+	Method
+	flags    []protoreflect.FieldDescriptor
+	jsonOnly []protoreflect.FieldDescriptor // the fields that cannot be flags
+	json     bool                           // whether the command has the flag requestFile
 }
 
 // New checks the methods bound to command names, such as "plan show". The fields
 // of a request become flags: workspace_id is --workspace-id. A field may be a
-// string, a bool, an integer or an enum, which takes the name of its value. New
-// fails for a request with any other field, so that no field is silently out of
-// reach, and for a field named like the flags that show help.
+// string, a bool, a number, an enum, which takes the name of its value, a
+// google.protobuf.Timestamp in RFC 3339 or a google.protobuf.Duration such as
+// 1h30m. The flag of a repeated field adds one element each time. A field with
+// presence is set when its flag is given, even to an empty value.
+//
+// Every command also has --request-file, whose file, or stdin for "-", holds the
+// whole request in protobuf JSON, at most 4 MiB. It does not mix with other flags.
+// It is the only way to give any other field: a message, a map, bytes, a member of a
+// oneof, or one named like the flags that show help. The help of the command lists
+// those.
+//
+// A field request_file of the contract keeps its flag, and the command then has no
+// other --request-file. New fails when such a request also has a field that is no
+// flag, so that no field is silently out of reach.
 func New(methods map[string]rpc.Method) (*Commands, error) {
+	open := make(map[string]Method, len(methods))
+	for name, method := range methods {
+		open[name] = method
+	}
+	return NewMethods(open)
+}
+
+// NewMethods is New for methods that are not all on a connect.Server of this
+// process, such as one that a running program owns the state of.
+func NewMethods(methods map[string]Method) (*Commands, error) {
+	c := &Commands{methods: make(map[string]command, len(methods)), names: slices.Sorted(maps.Keys(methods))}
 	for name, method := range methods {
 		words := strings.Fields(name)
 		if len(words) == 0 || strings.Join(words, " ") != name || strings.HasPrefix(name, "-") || strings.Contains(name, " -") {
 			return nil, fmt.Errorf("cli: %q is not a command name", name)
 		}
-		if method.Descriptor() == nil {
+		if method == nil || method.Descriptor() == nil {
 			return nil, fmt.Errorf("cli: the method of %q is not bound", name)
 		}
+		cmd := command{Method: method, json: true}
 		fields := method.Descriptor().Input().Fields()
 		for i := range fields.Len() {
-			if field := fields.Get(i); !supported(field) {
-				return nil, fmt.Errorf("cli: %q: the field %s cannot be a flag", name, field.FullName())
+			field := fields.Get(i)
+			if !supported(field) {
+				cmd.jsonOnly = append(cmd.jsonOnly, field)
+				continue
+			}
+			cmd.flags = append(cmd.flags, field)
+			if flagName(field) == requestFile {
+				cmd.json = false
 			}
 		}
+		if !cmd.json && len(cmd.jsonOnly) > 0 {
+			return nil, fmt.Errorf("cli: %q: the field %s cannot be a flag, and another field takes --%s",
+				name, cmd.jsonOnly[0].FullName(), requestFile)
+		}
+		c.methods[name] = cmd
 	}
-	return &Commands{methods: maps.Clone(methods), names: slices.Sorted(maps.Keys(methods))}, nil
+	return c, nil
 }
 
 // Run runs the command named by args, without the program's name, and returns the
@@ -67,10 +146,20 @@ func New(methods map[string]rpc.Method) (*Commands, error) {
 // its public message and any other shows "internal error", so log the original in
 // an interceptor.
 //
-// A response that was not written gives Failed after the method took effect. When
-// stdout is the one of the process and its reader left, SIGPIPE ends the process
-// before Run can say so, unless the program notifies that signal.
+// A response that was not written gives Failed, or the code of ExitCode, after the
+// method took effect. When stdout is the one of the process and its reader left,
+// SIGPIPE ends the process before Run can say so, unless the program notifies that
+// signal.
+//
+// Run has no stdin, so it refuses --request-file -. See RunWithInput.
 func (c *Commands) Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	return c.RunWithInput(ctx, args, nil, stdout, stderr)
+}
+
+// RunWithInput is Run for a program that lets a request come from stdin. It reads
+// stdin only for --request-file -, to its end and before it calls the method. When
+// ctx ends first it returns and leaves that read behind, as nothing can stop it.
+func (c *Commands) RunWithInput(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	name, ok := c.match(args)
 	if !ok {
 		say(stderr, "unknown command, expected one of:")
@@ -79,31 +168,65 @@ func (c *Commands) Run(ctx context.Context, args []string, stdout, stderr io.Wri
 		}
 		return Usage
 	}
-	method := c.methods[name]
-	fill, err := parse(name, method.Descriptor().Input().Fields(), args[len(strings.Fields(name)):], stderr)
+	cmd := c.methods[name]
+	given, err := parse(name, cmd, args[len(strings.Fields(name)):], stderr)
 	switch {
 	case errors.Is(err, flag.ErrHelp):
 		return OK
 	case err != nil:
 		return Usage
 	}
-	resp, err := method.Call(ctx, &connect.CallInfo{Protocol: "cli"}, func(req proto.Message) error {
-		fill(req.ProtoReflect())
-		return nil
-	})
-	if err != nil {
-		message := "internal error"
-		if failure, ok := errx.Find(err); ok {
-			message = failure.Message()
+	fill := given.fill
+	if given.file != nil {
+		body, unread := read(ctx, *given.file, stdin)
+		switch {
+		case unread != nil && ctx.Err() != nil:
+			return c.failed(stderr, ctx.Err(), false)
+		case unread != nil:
+			say(stderr, "the request was not read: "+unread.Error())
+			return Usage
 		}
-		say(stderr, "error: "+message)
-		return Failed
+		fill = func(req proto.Message) error { return unmarshal(body, req) }
+	}
+	var wrong error // both are written by the decoder, which ends before Call returns
+	started := false
+	resp, err := cmd.Call(ctx, &connect.CallInfo{Protocol: "cli"}, func(req proto.Message) error {
+		wrong = fill(req)
+		started = wrong == nil
+		return wrong
+	})
+	switch {
+	case wrong != nil:
+		say(stderr, wrong.Error())
+		return Usage
+	case err != nil:
+		return c.failed(stderr, err, started)
 	}
 	if err := write(stdout, resp); err != nil {
 		say(stderr, "error: the command succeeded, but its result was not written")
-		return Failed
+		return c.exitCode(fmt.Errorf("%w: %w", ErrNotWritten, err), true)
 	}
 	return OK
+}
+
+func (c *Commands) failed(stderr io.Writer, err error, started bool) int {
+	message := "internal error"
+	if failure, ok := errx.Find(err); ok {
+		message = failure.Message()
+	}
+	say(stderr, "error: "+message)
+	return c.exitCode(err, started)
+}
+
+func (c *Commands) exitCode(err error, started bool) int {
+	const reported = 0xff // the part of an exit code that Unix keeps
+	if c.ExitCode == nil {
+		return Failed
+	}
+	if code := c.ExitCode(err, started); code&reported != 0 {
+		return code
+	}
+	return Failed
 }
 
 // match finds the longest command name args begin with, so that "plan show" is
@@ -116,97 +239,6 @@ func (c *Commands) match(args []string) (string, bool) {
 		}
 	}
 	return best, words > 0
-}
-
-// parse reads flags into a function that sets the fields given. It reports a
-// mistake to stderr itself.
-func parse(name string, fields protoreflect.FieldDescriptors, args []string, stderr io.Writer) (func(protoreflect.Message), error) {
-	given := map[protoreflect.FieldDescriptor]protoreflect.Value{}
-	flags := flag.NewFlagSet(name, flag.ContinueOnError)
-	flags.SetOutput(stderr)
-	for i := range fields.Len() {
-		field := fields.Get(i)
-		define := flags.Func
-		if field.Kind() == protoreflect.BoolKind {
-			define = flags.BoolFunc
-		}
-		define(flagName(field), field.Kind().String(), func(text string) error {
-			value, err := parseValue(field, text)
-			given[field] = value
-			return err
-		})
-	}
-	if err := flags.Parse(args); err != nil {
-		return nil, err
-	}
-	if flags.NArg() > 0 {
-		err := fmt.Errorf("unexpected argument %q", flags.Arg(0))
-		say(stderr, err.Error())
-		return nil, err
-	}
-	return func(req protoreflect.Message) {
-		for field, value := range given {
-			req.Set(field, value)
-		}
-	}, nil
-}
-
-func flagName(field protoreflect.FieldDescriptor) string {
-	return strings.ReplaceAll(string(field.Name()), "_", "-")
-}
-
-func supported(field protoreflect.FieldDescriptor) bool {
-	// A required field, which proto3 does not have, would need a check of its own.
-	if field.Cardinality() != protoreflect.Optional {
-		return false
-	}
-	if name := flagName(field); name == "h" || name == "help" || strings.HasPrefix(name, "-") {
-		return false
-	}
-	// The members of a oneof exclude each other, and flags cannot say so.
-	if oneof := field.ContainingOneof(); oneof != nil && !oneof.IsSynthetic() {
-		return false
-	}
-	switch field.Kind() {
-	case protoreflect.FloatKind, protoreflect.DoubleKind, protoreflect.BytesKind, protoreflect.MessageKind, protoreflect.GroupKind:
-		return false
-	default:
-		return true
-	}
-}
-
-func parseValue(field protoreflect.FieldDescriptor, text string) (protoreflect.Value, error) {
-	const decimal, short, long = 10, 32, 64
-	switch field.Kind() {
-	case protoreflect.StringKind:
-		if !utf8.ValidString(text) {
-			return protoreflect.Value{}, errors.New("not valid UTF-8")
-		}
-		return protoreflect.ValueOfString(text), nil
-	case protoreflect.BoolKind:
-		v, err := strconv.ParseBool(text)
-		return protoreflect.ValueOfBool(v), err
-	case protoreflect.EnumKind:
-		value := field.Enum().Values().ByName(protoreflect.Name(text))
-		if value == nil {
-			return protoreflect.Value{}, fmt.Errorf("not a value of %s", field.Enum().Name())
-		}
-		return protoreflect.ValueOfEnum(value.Number()), nil
-	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
-		v, err := strconv.ParseInt(text, decimal, short)
-		return protoreflect.ValueOfInt32(int32(v)), err
-	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
-		v, err := strconv.ParseInt(text, decimal, long)
-		return protoreflect.ValueOfInt64(v), err
-	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
-		v, err := strconv.ParseUint(text, decimal, short)
-		return protoreflect.ValueOfUint32(uint32(v)), err
-	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
-		v, err := strconv.ParseUint(text, decimal, long)
-		return protoreflect.ValueOfUint64(v), err
-	default:
-		return protoreflect.Value{}, errors.New("not supported as a flag")
-	}
 }
 
 func write(stdout io.Writer, resp proto.Message) error {

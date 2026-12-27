@@ -464,10 +464,43 @@ os.Exit(commands.Run(ctx, os.Args[1:], os.Stdout, os.Stderr))
   them: without `recovery` a panic ends the process. They keep no log and no
   metric of their own. The functions you pass get the original error, whose text
   is private.
-- `cli` exits with 0 for success, 1 for a failure and 64 for a wrong command line,
-  when nothing ran. It does not use 2, the exit code of a Go program that panics.
+- The name of a command is the key of the map given to `cli.New`. For a contract with
+  dotted names, let the function given to `rpc.Bind` return
+  `strings.ReplaceAll(name, ".", " ")`: `chat.read` becomes the command `chat read`.
+- In `cli` a field of the request is a flag, and the flag of a repeated field is given
+  once for each element. A `Timestamp` is in RFC 3339 and a `Duration` like `1h30m`.
+  Messages, maps, bytes and members of a oneof come with the whole request in protobuf
+  JSON, at most 4 MiB, as `--request-file FILE`; the help of the command lists such
+  fields. It does not mix with other flags.
+- Other processes can see a command line, and a shell keeps it. Give a password or a
+  token with `--request-file -`, which reads stdin, and call
+  `commands.RunWithInput(ctx, args, os.Stdin, os.Stdout, os.Stderr)`: `Run` has no
+  stdin. What `cli` says about wrong JSON has its line and none
+  of its text.
+- `cli.NewMethods` takes methods of your own beside those of `rpc.Bind`, such as a
+  client of a program that already runs and owns the state. `cli.Method` is the
+  descriptor and `Call`.
+- `cli` exits with 0 for success, 1 for a failure and 64 for a wrong command line or
+  request, when no method ran. It does not use 2, the exit code of a Go program that
+  panics. `ExitCode` gives failures codes of your own, see below.
   When the reader of stdout may leave early, call `signal.Notify` for `SIGPIPE`:
   otherwise the signal ends the process before it can say that the result was lost.
+
+A script has to tell a refusal from an outcome that is unknown, after which it must not
+repeat the command:
+
+```go
+commands.ExitCode = func(err error, started bool) int {
+	_, classified := errx.Find(err)
+	switch {
+	case errors.Is(err, cli.ErrNotWritten):
+		return 70 // it succeeded, and the answer was lost
+	case started && !classified:
+		return 75 // it may have taken effect
+	}
+	return cli.Failed
+}
+```
 
 A program with commands of its own puts them in a table, and one entry can hold the
 methods. For an unknown command `Dispatch` prints nothing and returns 0 and false, so
@@ -476,8 +509,8 @@ the usage and its exit code are yours:
 ```go
 table, err := command.New( // fails for a name that comes twice
 	command.Command{Name: "serve", Run: serve},
-	command.Command{Name: "plan", Run: func(args []string, _ io.ReadCloser, out io.WriteCloser, diagnostics io.Writer) int {
-		return commands().Run(ctx, append([]string{"plan"}, args...), out, diagnostics)
+	command.Command{Name: "plan", Run: func(args []string, in io.ReadCloser, out io.WriteCloser, diagnostics io.Writer) int {
+		return commands().RunWithInput(ctx, append([]string{"plan"}, args...), in, out, diagnostics)
 	}},
 )
 if err != nil {

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `transports/cli` runs any unary method. A repeated field is a flag given once for each element, and floating-point
+  numbers, `google.protobuf.Timestamp` and `Duration` are flags too. `--request-file` gives the whole request in protobuf
+  JSON from a file, or from stdin for `-`, for messages, maps, bytes and members of a oneof, and for secrets, which a
+  command line shows to other processes. The help of a command names the fields that only it can give.
+  **Compatibility**: `cli.New` takes requests it refused before, and the help of every command has one flag more. A
+  field `request_file` keeps its flag.
+- `cli.Commands.RunWithInput` is `Run` with a stdin.
+- `cli.Commands.ExitCode` chooses the exit code of a failure from the error and from whether the method had started. The
+  error matches `cli.ErrNotWritten` when the method succeeded and its response was not written.
+- `cli.NewMethods` takes methods behind the interface `cli.Method`, such as those of another process.
+
 ## [1.12.0] - 2026-12-24
 
 ### Added
