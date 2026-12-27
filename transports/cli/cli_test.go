@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 
@@ -222,4 +223,41 @@ func FuzzRun(f *testing.F) {
 			t.Errorf("Run(%q) = %d, the method ran %d times, stdout %q, stderr %q", line, code, calls, &stdout, &stderr)
 		}
 	})
+}
+
+// bound binds the methods of the ledger with a name function that does not look at the
+// option of the contract.
+func bound(t *testing.T, ledger *fake.Ledger, name, procedure string) map[string]rpc.Method {
+	t.Helper()
+	srv := connect.NewServer()
+	testapiconnect.RegisterLedgerHandler(srv, ledger)
+	methods, err := rpc.Bind(srv, func(protoreflect.MethodDescriptor) string { return name }, procedure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return methods
+}
+
+func TestTheContractClosesACommand(t *testing.T) {
+	const want = "the contract of /netgex.testapi.v1.Ledger/Post does not list TRANSPORT_CLI"
+	ledger := &fake.Ledger{}
+	methods := bound(t, ledger, "post", testapiconnect.LedgerPostProcedure)
+	if c, err := cli.New(methods); c != nil || err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("New() = %v, %v", c, err)
+	}
+	external := &remote{desc: methods["post"].Descriptor()} // of another process
+	if c, err := cli.NewMethods(map[string]cli.Method{"post": external}); c != nil || err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("NewMethods() = %v, %v", c, err)
+	}
+	if ledger.Posts.Load() != 0 || external.calls != 0 {
+		t.Error("the method ran")
+	}
+	// The name is still the one of the application
+	c, err := cli.New(bound(t, ledger, "sum", testapiconnect.LedgerBalanceProcedure))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := c.Run(t.Context(), []string{"sum"}, io.Discard, io.Discard); code != cli.Failed { // it is not implemented
+		t.Errorf("Run() = %d", code)
+	}
 }

@@ -32,6 +32,8 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/legrch/netgex/errx"
+	"github.com/legrch/netgex/internal/contract"
+	rpcv1 "github.com/legrch/netgex/proto/netgex/rpc/v1"
 	"github.com/legrch/netgex/rpc"
 )
 
@@ -43,7 +45,8 @@ const (
 )
 
 // ErrNotWritten is in the error ExitCode gets when the method succeeded, but its
-// response was not written: the effect happened and the answer was lost.
+// response was not written: the effect happened and the answer was lost. A response that
+// AnswerCode takes for something else than a success does not come with it.
 var ErrNotWritten = errors.New("cli: the command succeeded, but its result was not written")
 
 // Method is what a command needs of a unary method. rpc.Method is one, and an
@@ -55,7 +58,8 @@ type Method interface {
 	// Call returns without calling the method. Whatever can fail before the method
 	// may start, such as connecting, belongs before decode: ExitCode is told that
 	// the method started once decode returned nil. The error decides what the user
-	// sees, as for Run, so a client keeps the classified errors of errx.
+	// sees, as for Run, so a client keeps the classified errors of errx. Without an
+	// error there is a response; nil is a failure of Call, and no empty response.
 	Call(ctx context.Context, info *connect.CallInfo, decode func(proto.Message) error) (proto.Message, error)
 }
 
@@ -64,16 +68,19 @@ type Commands struct {
 	// ExitCode, when set, chooses the exit code after an error in place of Failed.
 	// It gets the original error and whether the method had started. One that had not
 	// has no effect; one that had may have taken effect, unless the error says that it
-	// did not. The error matches ErrNotWritten when the method succeeded and only its
-	// response was lost. ExitCode is not asked about a wrong command line or request,
+	// did not. The error matches ErrNotWritten when the method succeeded, also by
+	// AnswerCode, and only its response was lost. ExitCode is not asked about a wrong command line or request,
 	// which is always Usage. A code that a system would report as success, 0 or a
 	// multiple of 256, becomes Failed. Set it before the first Run.
 	ExitCode func(err error, started bool) int
 
-	// AnswerCode, when set, chooses the exit code after a response was written, for a
-	// contract that tells a refusal or an unknown outcome in a field of its response and
-	// not as an error. OK is the code of a response that is a success; a multiple of 256,
-	// which a system would report as 0, becomes Failed. Set it before the first Run.
+	// AnswerCode, when set, chooses the exit code of a response, for a contract that
+	// tells a refusal or an unknown outcome in a field of its response and not as an
+	// error. OK is the code of a response that is a success; a multiple of 256, which a
+	// system would report as 0, becomes Failed. It is asked before the response is
+	// written and must not change it. Its code stands when the response is then not
+	// written, except OK: ExitCode is asked about ErrNotWritten in that case. Set it
+	// before the first Run.
 	AnswerCode func(resp proto.Message) int
 
 	methods map[string]command
@@ -113,7 +120,8 @@ func New(methods map[string]rpc.Method) (*Commands, error) {
 }
 
 // NewMethods is New for methods that are not all on a connect.Server of this
-// process, such as one that a running program owns the state of.
+// process, such as one that a running program owns the state of. Both fail for a method
+// whose option netgex.rpc.v1.method does not list CLI, whatever its name comes from.
 func NewMethods(methods map[string]Method) (*Commands, error) {
 	c := &Commands{methods: make(map[string]command, len(methods)), names: slices.Sorted(maps.Keys(methods))}
 	for name, method := range methods {
@@ -123,6 +131,9 @@ func NewMethods(methods map[string]Method) (*Commands, error) {
 		}
 		if method == nil || method.Descriptor() == nil {
 			return nil, fmt.Errorf("cli: the method of %q is not bound", name)
+		}
+		if err := contract.CheckTransport(method.Descriptor(), rpcv1.Transport_TRANSPORT_CLI); err != nil {
+			return nil, fmt.Errorf("cli: %w", err)
 		}
 		cmd := command{Method: method, json: true}
 		fields := method.Descriptor().Input().Fields()
@@ -152,8 +163,8 @@ func NewMethods(methods map[string]Method) (*Commands, error) {
 // its public message and any other shows "internal error", so log the original in
 // an interceptor.
 //
-// A response that was not written gives Failed, or the code of ExitCode, after the
-// method took effect. When stdout is the one of the process and its reader left,
+// A response that was not written gives Failed, or the code of ExitCode or AnswerCode,
+// after the method took effect, and never OK. When stdout is the one of the process and its reader left,
 // SIGPIPE ends the process before Run can say so, unless the program notifies that
 // signal.
 //
@@ -207,19 +218,31 @@ func (c *Commands) RunWithInput(ctx context.Context, args []string, stdin io.Rea
 		return Usage
 	case err != nil:
 		return c.failed(stderr, err, started)
+	case resp == nil || !resp.ProtoReflect().IsValid(): // protobuf JSON writes it as {}
+		return c.failed(stderr, fmt.Errorf("cli: %s returned neither a response nor an error", cmd.Descriptor().FullName()), started)
 	}
-	if err := write(stdout, resp); err != nil {
-		say(stderr, "error: the command succeeded, but its result was not written")
-		return c.exitCode(fmt.Errorf("%w: %w", ErrNotWritten, err), true)
+	return c.answered(stdout, stderr, resp)
+}
+
+// answered writes a response and returns its exit code. What the response says of the
+// outcome is read first, so that it is not lost with the response.
+func (c *Commands) answered(stdout, stderr io.Writer, resp proto.Message) int {
+	code := OK
+	if c.AnswerCode != nil {
+		if code = c.AnswerCode(resp); code != OK && code&reported == 0 {
+			code = Failed
+		}
 	}
-	if c.AnswerCode == nil {
-		return OK
+	err := write(stdout, resp)
+	switch {
+	case err == nil:
+		return code
+	case code != OK:
+		say(stderr, "error: the result was not written")
+		return code
 	}
-	code := c.AnswerCode(resp)
-	if code != OK && code&reported == 0 {
-		return Failed
-	}
-	return code
+	say(stderr, "error: the command succeeded, but its result was not written")
+	return c.exitCode(fmt.Errorf("%w: %w", ErrNotWritten, err), true)
 }
 
 func (c *Commands) failed(stderr io.Writer, err error, started bool) int {

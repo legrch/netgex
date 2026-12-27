@@ -20,6 +20,7 @@ import (
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/dynamicpb"
 	_ "google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/emptypb"
 	_ "google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/legrch/netgex/errx"
@@ -31,8 +32,10 @@ import (
 // no connect.Server.
 type remote struct {
 	desc    protoreflect.MethodDescriptor
-	refuse  error // before the request is decoded
-	fail    error // after it was sent
+	refuse  error         // before the request is decoded
+	fail    error         // after it was sent
+	answer  proto.Message // instead of an empty response
+	silent  bool          // answer is what it returns, also when that is nil
 	calls   int
 	request proto.Message
 }
@@ -54,6 +57,9 @@ func (r *remote) Call(_ context.Context, info *connect.CallInfo, decode func(pro
 	r.request = req
 	if r.fail != nil {
 		return nil, r.fail
+	}
+	if r.answer != nil || r.silent {
+		return r.answer, nil
 	}
 	return dynamicpb.NewMessage(r.desc.Output()), nil
 }
@@ -399,7 +405,9 @@ func TestAnswerCode(t *testing.T) {
 		"a refusal in the answer":   {nil, "do", io.Discard, always(75), 75},
 		"not 0 for the system":      {nil, "do", io.Discard, always(256), cli.Failed},
 		"not asked about a failure": {errors.New("broken"), "do", io.Discard, never, cli.Failed},
-		"not about a lost answer":   {nil, "do", closedPipe{}, never, cli.Failed},
+		"a lost success":            {nil, "do", closedPipe{}, always(0), cli.Failed},
+		"a lost refusal":            {nil, "do", closedPipe{}, always(75), 75},
+		"lost, and 0 for a system":  {nil, "do", &shortWriter{}, always(256), cli.Failed},
 		"not about help":            {nil, "do --help", io.Discard, never, cli.OK},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -416,12 +424,77 @@ func TestAnswerCode(t *testing.T) {
 	c := newMethods(t, do)
 	var out strings.Builder
 	c.AnswerCode = func(resp proto.Message) int {
-		if resp == nil || out.Len() == 0 {
+		if resp == nil || out.Len() != 0 {
 			t.Errorf("AnswerCode(%v) with %q written", resp, out.String())
 		}
 		return 75
 	}
-	if code := c.Run(t.Context(), []string{"do"}, &out, io.Discard); code != 75 {
-		t.Errorf("Run() = %d", code)
+	if code := c.Run(t.Context(), []string{"do"}, &out, io.Discard); code != 75 || out.String() != "{}\n" {
+		t.Errorf("Run() = %d with %q", code, out.String())
+	}
+}
+
+// What a response says of the outcome is not lost with the response, whether it could
+// not be written or not even be put into JSON.
+func TestALostAnswerKeepsItsCode(t *testing.T) {
+	const refused, lost = 77, 70
+	invalid := &testapi.BalanceRequest{Account: "\xff"} // no JSON has this
+	for name, tc := range map[string]struct {
+		answer proto.Message
+		stdout io.Writer
+		code   int // of AnswerCode
+		want   int
+		says   string
+	}{
+		"a refusal and a closed pipe": {nil, closedPipe{}, refused, refused, "error: the result was not written\n"},
+		"a refusal and a short write": {nil, &shortWriter{}, refused, refused, "error: the result was not written\n"},
+		"a refusal that is not JSON":  {invalid, io.Discard, refused, refused, "error: the result was not written\n"},
+		"a success and a closed pipe": {nil, closedPipe{}, cli.OK, lost, "error: the command succeeded, but its result was not written\n"},
+		"a success that is not JSON":  {invalid, io.Discard, cli.OK, lost, "error: the command succeeded, but its result was not written\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			do := method(t, "proto3", "")
+			if do.answer = dynamicpb.NewMessage(do.desc.Output()); tc.answer != nil {
+				do.answer = tc.answer
+			}
+			c := newMethods(t, do)
+			c.AnswerCode = func(proto.Message) int { return tc.code }
+			c.ExitCode = func(err error, started bool) int {
+				if tc.code != cli.OK || !errors.Is(err, cli.ErrNotWritten) || !started {
+					t.Errorf("ExitCode(%v, %t)", err, started)
+				}
+				return lost
+			}
+			var says strings.Builder
+			if code := c.Run(t.Context(), []string{"do"}, tc.stdout, &says); code != tc.want || says.String() != tc.says {
+				t.Errorf("Run() = %d and %q, want %d and %q", code, says.String(), tc.want, tc.says)
+			}
+		})
+	}
+}
+
+// A method that returns neither a response nor an error has failed.
+func TestNoAnswer(t *testing.T) {
+	for name, answer := range map[string]proto.Message{"nil": nil, "typed nil": (*testapi.BalanceResponse)(nil)} {
+		do := method(t, "proto3", "")
+		do.answer, do.silent = answer, true
+		c := newMethods(t, do)
+		c.AnswerCode = func(proto.Message) int { t.Error("AnswerCode was asked"); return cli.OK }
+		c.ExitCode = func(err error, started bool) int {
+			if !strings.Contains(err.Error(), "neither a response nor an error") || !started {
+				t.Errorf("ExitCode(%v, %t)", err, started)
+			}
+			return 75
+		}
+		var out strings.Builder
+		if code := c.Run(t.Context(), []string{"do"}, &out, io.Discard); code != 75 || out.Len() != 0 {
+			t.Errorf("%s: Run() = %d with %q", name, code, out.String())
+		}
+	}
+	do := method(t, "proto3", "")
+	do.answer = &emptypb.Empty{}
+	var out strings.Builder
+	if code := newMethods(t, do).Run(t.Context(), []string{"do"}, &out, io.Discard); code != cli.OK || out.String() != "{}\n" {
+		t.Errorf("an empty response: Run() = %d with %q", code, out.String())
 	}
 }
