@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 
+	"google.golang.org/genproto/googleapis/api/annotations"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -37,6 +38,9 @@ func Check(method protoreflect.MethodDescriptor) error {
 		case options.GetName() == "" && needsName(transport):
 			return fmt.Errorf("%s has the transport %s and no name", Procedure(method), transport)
 		}
+	}
+	if options != nil && !Has(method, rpcv1.Transport_TRANSPORT_HTTP) && proto.HasExtension(method.Options(), annotations.E_Http) {
+		return fmt.Errorf("%s has a path of google.api.http and not the transport TRANSPORT_HTTP", Procedure(method))
 	}
 	return nil
 }

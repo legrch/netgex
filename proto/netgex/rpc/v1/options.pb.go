@@ -34,7 +34,9 @@ const (
 	// A command of a program.
 	Transport_TRANSPORT_CLI  Transport = 2
 	Transport_TRANSPORT_GRPC Transport = 3
-	// The path is the one of google.api.http.
+	// The path is the one of google.api.http, and a method that has one lists HTTP. Such
+	// a method can be called over gRPC as well, whether or not it lists GRPC, because
+	// grpc-gateway calls the gRPC server.
 	Transport_TRANSPORT_HTTP Transport = 4
 	// A tool of an assistant.
 	Transport_TRANSPORT_MCP     Transport = 5

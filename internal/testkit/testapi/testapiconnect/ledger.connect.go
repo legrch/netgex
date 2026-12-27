@@ -14,6 +14,8 @@ import (
 const (
 	// LedgerName is the fully-qualified name of the Ledger service.
 	LedgerName = "netgex.testapi.v1.Ledger"
+	// OrdersName is the fully-qualified name of the Orders service.
+	OrdersName = "netgex.testapi.v1.Orders"
 )
 
 // These constants are the procedure names of the RPCs defined in this package. They're exposed at
@@ -30,6 +32,10 @@ const (
 	LedgerAuditProcedure = "/netgex.testapi.v1.Ledger/Audit"
 	// LedgerPostProcedure is the procedure name of the Ledger's Post RPC.
 	LedgerPostProcedure = "/netgex.testapi.v1.Ledger/Post"
+	// OrdersPlaceProcedure is the procedure name of the Orders's Place RPC.
+	OrdersPlaceProcedure = "/netgex.testapi.v1.Orders/Place"
+	// OrdersDescribeProcedure is the procedure name of the Orders's Describe RPC.
+	OrdersDescribeProcedure = "/netgex.testapi.v1.Orders/Describe"
 )
 
 var (
@@ -167,6 +173,111 @@ func (h ledgerHandler) post(ctx context.Context, _ connect.Spec, stream connect.
 		return err
 	}
 	res, err := h.svc.Post(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+var (
+	ordersPlaceSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     testapi.File_ledger_proto.Services().ByName("Orders").Methods().ByName("Place"),
+			Procedure:  OrdersPlaceProcedure,
+		}
+	})
+	ordersDescribeSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     testapi.File_ledger_proto.Services().ByName("Orders").Methods().ByName("Describe"),
+			Procedure:  OrdersDescribeProcedure,
+		}
+	})
+)
+
+// OrdersClient is a client for the netgex.testapi.v1.Orders service.
+type OrdersClient interface {
+	// Place posts the price of an order to the ledger in one transaction.
+	Place(context.Context, *testapi.OrderRequest) (*testapi.OrderResponse, error)
+	// Describe says what an order is.
+	Describe(context.Context, *testapi.OrderRequest) (*testapi.OrderResponse, error)
+}
+
+// NewOrdersClient constructs a client for the netgex.testapi.v1.Orders service. Multiple service
+// clients may share a single connect.Client.
+func NewOrdersClient(client *connect.Client) OrdersClient {
+	return &ordersClient{client: client}
+}
+
+// OrdersHandler is an implementation of the netgex.testapi.v1.Orders service.
+type OrdersHandler interface {
+	// Place posts the price of an order to the ledger in one transaction.
+	Place(context.Context, *testapi.OrderRequest) (*testapi.OrderResponse, error)
+	// Describe says what an order is.
+	Describe(context.Context, *testapi.OrderRequest) (*testapi.OrderResponse, error)
+}
+
+// RegisterOrdersHandler registers svc as the netgex.testapi.v1.Orders implementation on server.
+func RegisterOrdersHandler(server *connect.Server, svc OrdersHandler) {
+	adapter := ordersHandler{svc: svc}
+	server.Register(
+		connect.Method{Spec: ordersPlaceSpec(), Handler: adapter.place},
+		connect.Method{Spec: ordersDescribeSpec(), Handler: adapter.describe},
+	)
+}
+
+// UnimplementedOrdersHandler returns CodeUnimplemented from all methods.
+type UnimplementedOrdersHandler struct{}
+
+func (UnimplementedOrdersHandler) Place(context.Context, *testapi.OrderRequest) (*testapi.OrderResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "netgex.testapi.v1.Orders.Place is not implemented")
+}
+
+func (UnimplementedOrdersHandler) Describe(context.Context, *testapi.OrderRequest) (*testapi.OrderResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "netgex.testapi.v1.Orders.Describe is not implemented")
+}
+
+type ordersClient struct {
+	client *connect.Client
+}
+
+func (c *ordersClient) Place(ctx context.Context, req *testapi.OrderRequest) (*testapi.OrderResponse, error) {
+	var res testapi.OrderResponse
+	if err := c.client.CallUnary(ctx, ordersPlaceSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *ordersClient) Describe(ctx context.Context, req *testapi.OrderRequest) (*testapi.OrderResponse, error) {
+	var res testapi.OrderResponse
+	if err := c.client.CallUnary(ctx, ordersDescribeSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+type ordersHandler struct{ svc OrdersHandler }
+
+func (h ordersHandler) place(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req testapi.OrderRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.Place(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h ordersHandler) describe(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req testapi.OrderRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.Describe(ctx, &req)
 	if err != nil {
 		return err
 	}

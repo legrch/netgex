@@ -499,7 +499,8 @@ methods, err := rpc.Bind(srv, rpc.Name(rpcv1.Transport_TRANSPORT_CLI), billingv1
 
 - The file is in `proto/` of this module: add `$(go list -m -f '{{.Dir}}' github.com/legrch/netgex)/proto`
   to the paths of the compiler, or copy the file with its directories.
-- The application still lists the methods. The path on HTTP stays with `google.api.http`.
+- The application still lists the methods. The path on HTTP stays with `google.api.http`,
+  and `rpc.CheckOptions` refuses a method that has one and does not list `TRANSPORT_HTTP`.
 - There is one name, in the style of any transport. Give another transport its own by wrapping the function:
   `func(m protoreflect.MethodDescriptor) string { return strings.ReplaceAll(rpc.Name(mcpTransport)(m), " ", "_") }`.
 - A method without the option is not touched by any of this.
@@ -638,14 +639,21 @@ err = jobs.AddJob(scheduler.Job{Name: "reconcile", Schedule: scheduler.Every(tim
 `transports/inproc` lets one module call another through its contract, in the transaction of the caller:
 
 ```go
-modules := connect.NewServer(recovery.New(logPanic), observe.New(logCall)) // a chain of its own
-billingv1connect.RegisterBillingHandler(modules, billing)                 // the instance the network has
+transport := &inproc.Transport{} // the clients come first, and it opens last
+client := connect.NewClient(transport)
+billing := billing.New(ordersv1connect.NewOrdersClient(client)) // the two call each other
+orders := orders.New(billingv1connect.NewBillingClient(client))
 
-methods, err := rpc.Bind(modules, rpc.Name(rpcv1.Transport_TRANSPORT_INPROC), billingv1connect.BillingChargeProcedure)
+modules := connect.NewServer(recovery.New(logPanic), observe.New(logCall)) // a chain of its own
+billingv1connect.RegisterBillingHandler(modules, billing)                 // the instances the network has
+ordersv1connect.RegisterOrdersHandler(modules, orders)
+
+methods, err := rpc.Bind(modules, rpc.Name(rpcv1.Transport_TRANSPORT_INPROC),
+	billingv1connect.BillingChargeProcedure, ordersv1connect.OrdersDescribeProcedure)
 if err != nil {
 	return err
 }
-transport, err := inproc.New(methods, func(ctx context.Context) error { // your check for a transaction
+err = transport.Open(methods, func(ctx context.Context) error { // your check for a transaction
 	if !db.InTx(ctx) {
 		return errors.New("no open transaction")
 	}
@@ -654,7 +662,6 @@ transport, err := inproc.New(methods, func(ctx context.Context) error { // your 
 if err != nil {
 	return err
 }
-orders := orders.New(billingv1connect.NewBillingClient(connect.NewClient(transport)))
 ```
 
 - The method runs on the goroutine of the caller and with its context, so it finds the transaction there, and the call
@@ -665,15 +672,16 @@ orders := orders.New(billingv1connect.NewBillingClient(connect.NewClient(transpo
 - `errors.Is`, `errors.As` and `errx.Find` see the error of the method through the generated client. Compare with
   `errors.Is` and not with `==`: `connect.Client` puts every error into `errors.Join`.
 - `inproc.NotStarted(err)` says that the method did not start: the context had ended, an interceptor or the check
-  refused, or the method is not open. After any other error it may have taken effect, also when the error is
+  refused, or the method or the transport is not open. After any other error it may have taken effect, also when the error is
   `context.Canceled`. In a transaction, roll back either way.
+  Ask right where the call was made: a function that makes two calls and returns the error of the second one hides that
+  the first took effect.
 - The request and the response are copied, so neither module can change what the other holds. A call costs about
   a microsecond.
 - Authentication belongs to the transports of the network, and the rules about who owns what to the application, so
   neither is here. When you share one `connect.Server` with the network instead, an interceptor finds
   `inproc.Protocol` in `connect.CallInfo`.
-- Register a module before you bind its methods. Modules that call each other need the client of the later one set
-  after its registration.
+- `Open` works once, and a call before it fails at once. Open the transport before the program serves anything.
 
 ### Trailers over HTTP
 

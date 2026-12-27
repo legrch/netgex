@@ -44,3 +44,28 @@ message BalanceResponse {
   int64 amount = 1;
   bytes note = 2;
 }
+
+// Orders calls the ledger, and the ledger calls it.
+service Orders {
+  // Place posts the price of an order to the ledger in one transaction.
+  rpc Place(OrderRequest) returns (OrderResponse) {
+    option (netgex.rpc.v1.method) = {
+      transports: [TRANSPORT_INPROC]
+      joins_transaction: true
+    };
+  }
+  // Describe says what an order is.
+  rpc Describe(OrderRequest) returns (OrderResponse) {
+    option (netgex.rpc.v1.method) = {
+      transports: [TRANSPORT_INPROC]
+    };
+  }
+}
+
+message OrderRequest {
+  string id = 1;
+}
+
+message OrderResponse {
+  string title = 1;
+}

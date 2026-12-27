@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"connectrpc.com/connect/v2"
@@ -74,11 +76,16 @@ func bind(t testing.TB, l *ledger, open []string, chain ...connect.ServerInterce
 
 func dial(t testing.TB, l *ledger, chain ...connect.ServerInterceptor) testapiconnect.LedgerClient {
 	t.Helper()
-	transport, err := inproc.New(bind(t, l, []string{audit, post}, chain...), inTx)
-	if err != nil {
+	return testapiconnect.NewLedgerClient(connect.NewClient(opened(t, bind(t, l, []string{audit, post}, chain...), inTx)))
+}
+
+func opened(t testing.TB, methods map[string]rpc.Method, inTransaction func(context.Context) error) *inproc.Transport {
+	t.Helper()
+	transport := &inproc.Transport{}
+	if err := transport.Open(methods, inTransaction); err != nil {
 		t.Fatal(err)
 	}
-	return testapiconnect.NewLedgerClient(connect.NewClient(transport))
+	return transport
 }
 
 func before(check func(context.Context) error) connect.ServerInterceptor {
@@ -313,11 +320,9 @@ func TestATransactionIsNeeded(t *testing.T) {
 	}
 }
 
-func TestNew(t *testing.T) {
+func TestOpen(t *testing.T) {
 	// Without a check, as long as no open method needs one: the server has Post too
-	if _, err := inproc.New(bind(t, &ledger{}, []string{balance, audit}), nil); err != nil {
-		t.Error(err)
-	}
+	opened(t, bind(t, &ledger{}, []string{balance, audit}), nil)
 	// An application with an option of its own
 	srv := connect.NewServer()
 	testapiconnect.RegisterAccountHandler(srv, &fake.Account{})
@@ -325,11 +330,7 @@ func TestNew(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport, err := inproc.New(own, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := testapiconnect.NewAccountClient(connect.NewClient(transport))
+	client := testapiconnect.NewAccountClient(connect.NewClient(opened(t, own, nil)))
 	if resp, err := client.Rename(t.Context(), &testapi.RenameRequest{Name: "n"}); err != nil || resp.GetName() != "n" {
 		t.Errorf("Rename() = %v, %v", resp, err)
 	}
@@ -338,20 +339,76 @@ func TestNew(t *testing.T) {
 		post + " joins the transaction of its caller, and there is no check": bind(t, &ledger{}, []string{post}),
 		`the method of "x" is not bound`:                                     {"x": {}},
 	} {
-		if transport, err := inproc.New(methods, nil); transport != nil || err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("New() = %v, %v, want %q", transport, err, want)
+		transport := &inproc.Transport{}
+		if err := transport.Open(methods, nil); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Open() = %v, want %q", err, want)
 		}
+		if err := transport.Open(nil, nil); err != nil {
+			t.Errorf("a failed Open() left the transport open: %v", err)
+		}
+	}
+}
+
+func auditor(t testing.TB) map[string]rpc.Method {
+	return bind(t, &ledger{onAudit: func(context.Context, *testapi.BalanceRequest) (*testapi.BalanceResponse, error) {
+		return &testapi.BalanceResponse{}, nil
+	}}, []string{audit})
+}
+
+func TestOpenOnce(t *testing.T) {
+	transport := &inproc.Transport{}
+	client := testapiconnect.NewLedgerClient(connect.NewClient(transport))
+	_, err := client.Audit(t.Context(), &testapi.BalanceRequest{})
+	if err == nil || !strings.Contains(err.Error(), audit+" was called before Open") || !inproc.NotStarted(err) {
+		t.Errorf("before Open: %v", err)
+	}
+	if err := transport.Open(auditor(t), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := transport.Open(map[string]rpc.Method{}, nil); err == nil || !strings.Contains(err.Error(), "open already") {
+		t.Errorf("a second Open() = %v", err)
+	}
+	if _, err := client.Audit(t.Context(), &testapi.BalanceRequest{}); err != nil {
+		t.Errorf("after a second Open: %v", err)
+	}
+}
+
+// For the race detector: calls run while the transport opens, and one Open wins.
+func TestOpenBesideCalls(t *testing.T) {
+	transport := &inproc.Transport{}
+	client := testapiconnect.NewLedgerClient(connect.NewClient(transport))
+	methods := auditor(t)
+	var wins atomic.Int64
+	var group sync.WaitGroup
+	for range 4 {
+		group.Go(func() {
+			for { // until it is open
+				_, err := client.Audit(t.Context(), &testapi.BalanceRequest{})
+				if err == nil {
+					return
+				}
+				if !inproc.NotStarted(err) {
+					t.Error(err)
+					return
+				}
+				runtime.Gosched()
+			}
+		})
+		group.Go(func() {
+			if transport.Open(methods, nil) == nil {
+				wins.Add(1)
+			}
+		})
+	}
+	group.Wait()
+	if wins.Load() != 1 {
+		t.Errorf("Open succeeded %d times", wins.Load())
 	}
 }
 
 // A client made by hand, or generated from another contract, gets an error.
 func TestAClientThatDoesNotFit(t *testing.T) {
-	transport, err := inproc.New(bind(t, &ledger{onAudit: func(context.Context, *testapi.BalanceRequest) (*testapi.BalanceResponse, error) {
-		return &testapi.BalanceResponse{}, nil
-	}}, []string{audit}), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	transport := opened(t, auditor(t), nil)
 	client, spec := connect.NewClient(transport), connect.Spec{Procedure: audit}
 	req, resp := &testapi.BalanceRequest{}, &testapi.BalanceResponse{}
 	for name, tc := range map[string]struct {

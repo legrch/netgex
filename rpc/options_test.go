@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"connectrpc.com/connect/v2"
+	"google.golang.org/genproto/googleapis/api/annotations"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -31,11 +32,16 @@ func on(name string, joins bool, transports ...rpcv1.Transport) *rpcv1.MethodOpt
 }
 
 // describe makes the method /acme.v1.Plans/Get with an option.
-func describe(t *testing.T, option *rpcv1.MethodOptions) (*connect.Server, protoreflect.MethodDescriptor) {
+func describe(
+	t *testing.T, option *rpcv1.MethodOptions, more ...func(*descriptorpb.MethodOptions),
+) (*connect.Server, protoreflect.MethodDescriptor) {
 	t.Helper()
 	options := &descriptorpb.MethodOptions{}
 	if option != nil {
 		proto.SetExtension(options, rpcv1.E_Method, option)
+	}
+	for _, add := range more {
+		add(options)
 	}
 	empty := proto.String(".google.protobuf.Empty")
 	file, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
@@ -56,6 +62,29 @@ func describe(t *testing.T, option *rpcv1.MethodOptions) (*connect.Server, proto
 	srv.Register(connect.Method{Spec: connect.Spec{Procedure: "/other/Method"}}, // no protobuf
 		connect.Method{Spec: connect.Spec{Procedure: plans, Schema: method}})
 	return srv, method
+}
+
+func TestCheckOptionsOfAPath(t *testing.T) {
+	const http = rpcv1.Transport_TRANSPORT_HTTP
+	for name, tc := range map[string]struct {
+		option *rpcv1.MethodOptions
+		passes bool
+	}{
+		"no option":    {nil, true},
+		"listed":       {on("", false, http), true},
+		"not listed":   {on("", false, inproc, grpc), false},
+		"no transport": {on("", false), false},
+	} {
+		srv, _ := describe(t, tc.option, func(options *descriptorpb.MethodOptions) {
+			proto.SetExtension(options, annotations.E_Http, &annotations.HttpRule{
+				Pattern: &annotations.HttpRule_Get{Get: "/v1/plan"},
+			})
+		})
+		err := rpc.CheckOptions(srv)
+		if tc.passes != (err == nil) || err != nil && !strings.Contains(err.Error(), plans+" has a path of google.api.http") {
+			t.Errorf("%s: CheckOptions() = %v", name, err)
+		}
+	}
 }
 
 const plans = "/acme.v1.Plans/Get"
