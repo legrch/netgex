@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-28
+
 **1.13.0 is retracted**: do not use it. Its option `netgex.rpc.v1.method` is gone, with no alias, and the options below
 take its place. A contract that has the old one has to be changed.
 
