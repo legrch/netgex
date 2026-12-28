@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"runtime"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -32,6 +33,8 @@ type workerRun struct {
 type passFunc func(ctx context.Context, n int) (worked bool, err error)
 
 // startWorker runs a worker with an interval of a minute. Its AfterPass records the results.
+//
+//nolint:gocritic // a test may copy the configuration
 func startWorker(ctx context.Context, polling bool, cfg WorkerConfig, pass passFunc) *workerRun {
 	r := &workerRun{began: time.Now(), done: make(chan error, 1)}
 	cfg.Name, cfg.Interval = "sweep", time.Minute
@@ -303,11 +306,14 @@ func TestWorker_ShutdownGivesUp(t *testing.T) {
 func TestWorker_RefusesAWrongConfiguration(t *testing.T) {
 	pass := func(context.Context) error { t.Error("it ran"); return nil }
 	good := WorkerConfig{Name: "sweep", Interval: MinInterval}
+	badDrain := good
+	badDrain.DrainTimeout = -1
 	for want, worker := range map[string]*Worker{
-		`worker "": name is required`:                    NewPeriodic(WorkerConfig{Interval: time.Second}, pass),
-		`worker "sweep": interval must be at least 1ms`:  NewPeriodic(WorkerConfig{Name: "sweep", Interval: MinInterval - 1}, pass),
-		`worker "sweep": pass limit must be nonnegative`: NewPeriodic(WorkerConfig{Name: "sweep", Interval: time.Second, PassLimit: -1}, pass),
-		`worker "sweep": pass is required`:               NewPeriodic(good, nil),
+		`worker "": name is required`:                       NewPeriodic(WorkerConfig{Interval: time.Second}, pass),
+		`worker "sweep": interval must be at least 1ms`:     NewPeriodic(WorkerConfig{Name: "sweep", Interval: MinInterval - 1}, pass),
+		`worker "sweep": pass limit must be nonnegative`:    NewPeriodic(WorkerConfig{Name: "sweep", Interval: time.Second, PassLimit: -1}, pass),
+		`worker "sweep": drain timeout must be nonnegative`: NewPeriodic(badDrain, pass),
+		`worker "sweep": pass is required`:                  NewPeriodic(good, nil),
 	} {
 		require.EqualError(t, worker.PreRun(t.Context()), want)
 		require.EqualError(t, worker.Run(t.Context()), want)
@@ -383,4 +389,384 @@ func TestWorker_AfterPassHasTheContextOfTheWorker(t *testing.T) {
 	require.NoError(t, w.Run(ctx))
 	assert.Equal(t, "value", value)
 	assert.False(t, limited, "the limit is that of the pass")
+}
+
+// Both stops begin the same drain, once: the pass finishes, and no other starts.
+func TestWorker_DrainLetsThePassFinish(t *testing.T) {
+	for name, stops := range map[string][]string{
+		"server":              {"server"},
+		"Shutdown":            {"Shutdown"},
+		"server, Shutdown":    {"server", "Shutdown"},
+		"Shutdown and server": {"Shutdown", "server"},
+	} {
+		for _, work := range []time.Duration{9 * time.Second, time.Hour} {
+			t.Run(name+" "+work.String(), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					type key struct{}
+					ctx, cancel := context.WithCancel(context.WithValue(t.Context(), key{}, "value"))
+					defer cancel()
+					var value any
+					r := startWorker(ctx, true, WorkerConfig{DrainTimeout: 10 * time.Second}, func(ctx context.Context, _ int) (bool, error) {
+						select {
+						case <-ctx.Done():
+						case <-time.After(work):
+						}
+						value = ctx.Value(key{})
+						return true, ctx.Err()
+					})
+					synctest.Wait()
+					began := time.Now()
+					for _, stop := range stops { // the second one comes 5 seconds later
+						if stop == "server" {
+							cancel()
+						} else {
+							go func() { _ = r.Shutdown(context.Background()) }()
+						}
+						time.Sleep(5 * time.Second)
+					}
+					require.NoError(t, r.Shutdown(t.Context()), "it waits for the pass")
+					require.NoError(t, <-r.done)
+
+					want, took := PassResult{Ended: true}, work
+					if work > 10*time.Second {
+						want, took = PassResult{Err: context.Canceled, Failures: 1, Ended: true}, 10*time.Second
+					}
+					assert.Equal(t, []PassResult{want}, r.results)
+					assert.Equal(t, max(took, time.Duration(len(stops))*5*time.Second), time.Since(began))
+					assert.Equal(t, "value", value)
+				})
+			})
+		}
+	}
+}
+
+func TestWorker_DrainEndsWithTheCauseOfTheStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stopped := errors.New("stopped")
+		ctx, cancel := context.WithCancelCause(t.Context())
+		r := startWorker(ctx, true, WorkerConfig{DrainTimeout: time.Second}, func(ctx context.Context, _ int) (bool, error) {
+			<-ctx.Done()
+			return false, context.Cause(ctx)
+		})
+		synctest.Wait()
+		cancel(stopped)
+		require.NoError(t, <-r.done)
+		assert.Equal(t, time.Second, time.Since(r.began))
+		assert.Equal(t, []PassResult{{Err: stopped, Failures: 1, Ended: true}}, r.results)
+	})
+}
+
+// End means now: it knows no drain, and cuts one short.
+func TestWorker_EndDoesNotDrain(t *testing.T) {
+	latched := errors.New("latched")
+	for name, draining := range map[string]bool{"alone": false, "during a drain": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				end, endNow := context.WithCancelCause(t.Context())
+				r := startWorker(ctx, true, WorkerConfig{DrainTimeout: time.Hour, End: end}, func(ctx context.Context, _ int) (bool, error) {
+					<-ctx.Done()
+					return true, context.Cause(ctx)
+				})
+				synctest.Wait()
+				if draining {
+					cancel()
+				}
+				time.Sleep(time.Second)
+				endNow(latched)
+				require.NoError(t, <-r.done)
+				assert.Equal(t, time.Second, time.Since(r.began))
+				assert.Equal(t, []PassResult{{Err: latched, Failures: 1, Ended: true}}, r.results)
+			})
+		})
+	}
+}
+
+func TestWorker_PassLimitGoesOnDuringTheDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := WorkerConfig{PassLimit: 10 * time.Second, DrainTimeout: time.Minute}
+		r := startWorker(t.Context(), false, cfg, func(ctx context.Context, _ int) (bool, error) {
+			<-ctx.Done()
+			return false, ctx.Err()
+		})
+		r.stopAfter(t, 6*time.Second)
+		assert.Equal(t, 10*time.Second, time.Since(r.began))
+		assert.Equal(t, []PassResult{{Err: context.DeadlineExceeded, Failures: 1, Ended: true}}, r.results)
+	})
+}
+
+// AfterPass can still store a result during the drain, and has what is left of it.
+func TestWorker_AfterPassDuringTheDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		began := time.Now()
+		var before error
+		w := NewPeriodic(WorkerConfig{
+			Name: "sweep", Interval: time.Hour, DrainTimeout: 10 * time.Second, Logger: testkit.QuietLogger(),
+			AfterPass: func(ctx context.Context, _ PassResult) {
+				before = ctx.Err()
+				<-ctx.Done()
+			},
+		}, func(context.Context) error {
+			cancel()
+			time.Sleep(4 * time.Second)
+			return nil
+		})
+		require.NoError(t, w.Run(ctx))
+		require.NoError(t, before)
+		assert.Equal(t, 10*time.Second, time.Since(began))
+	})
+}
+
+// A worker that waits has nothing to drain.
+func TestWorker_DrainDoesNotHoldAWaitingWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := startWorker(t.Context(), false, WorkerConfig{DrainTimeout: time.Hour}, func(context.Context, int) (bool, error) {
+			return false, nil
+		})
+		r.stopAfter(t, time.Second)
+		assert.Equal(t, time.Second, time.Since(r.began))
+	})
+}
+
+// The ticks stay at every full minute, and the wait of a polling worker begins anew.
+func TestWorker_WakeStartsAWaitingWorker(t *testing.T) {
+	for name, tt := range map[string]struct {
+		polling bool
+		next    time.Duration
+	}{
+		modePeriodic: {false, time.Minute},
+		modePolling:  {true, 80 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := startWorker(t.Context(), tt.polling, WorkerConfig{}, func(context.Context, int) (bool, error) { return false, nil })
+				time.Sleep(20 * time.Second)
+				r.Wake()
+				r.stopAfter(t, 70*time.Second)
+				assert.Equal(t, []time.Duration{0, 20 * time.Second, tt.next}, r.starts)
+			})
+		})
+	}
+}
+
+func TestWorker_TicksDuringAnExtraPassAreDropped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := startWorker(t.Context(), false, WorkerConfig{}, func(_ context.Context, n int) (bool, error) {
+			if n == 2 {
+				time.Sleep(50 * time.Second)
+			}
+			return false, nil
+		})
+		time.Sleep(20 * time.Second)
+		r.Wake()
+		r.stopAfter(t, 110*time.Second)
+		assert.Equal(t, []time.Duration{0, 20 * time.Second, 2 * time.Minute}, r.starts)
+	})
+}
+
+// Calls during a pass bring one pass directly after it, also if it failed. If that one
+// fails too, the worker waits: a call is answered once.
+func TestWorker_WakeDuringAPassIsRememberedOnce(t *testing.T) {
+	for _, polling := range []bool{false, true} {
+		for name, err := range map[string]error{"success": nil, "failure": errPass} {
+			t.Run(name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r := startWorker(t.Context(), polling, WorkerConfig{}, func(context.Context, int) (bool, error) {
+						time.Sleep(10 * time.Second)
+						return false, err
+					})
+					time.Sleep(time.Second)
+					for range 20 {
+						go r.Wake()
+					}
+					r.stopAfter(t, 50*time.Second)
+					assert.Equal(t, []time.Duration{0, 10 * time.Second}, r.starts)
+				})
+			})
+		}
+	}
+}
+
+// It ends the wait after a failure as well, and new ticks begin with the extra pass.
+func TestWorker_WakeAfterAFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := startWorker(t.Context(), false, WorkerConfig{}, func(_ context.Context, n int) (bool, error) {
+			if n == 1 {
+				return false, errPass
+			}
+			return false, nil
+		})
+		time.Sleep(20 * time.Second)
+		r.Wake()
+		r.stopAfter(t, 70*time.Second)
+		assert.Equal(t, []time.Duration{0, 20 * time.Second, 80 * time.Second}, r.starts)
+	})
+}
+
+func TestWorker_WakeBeforeRunAddsNoPass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		passes := 0
+		w := NewPeriodic(WorkerConfig{Name: "sweep", Interval: time.Minute, Logger: testkit.QuietLogger()},
+			func(context.Context) error { passes++; return nil })
+		w.Wake()
+		w.Wake()
+		go func() { _ = w.Run(t.Context()) }()
+		time.Sleep(time.Second)
+		require.NoError(t, w.Shutdown(t.Context()))
+		assert.Equal(t, 1, passes)
+	})
+}
+
+func TestWorker_WakeAfterTheStopDoesNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		r := startWorker(ctx, false, WorkerConfig{DrainTimeout: time.Minute}, func(context.Context, int) (bool, error) {
+			time.Sleep(10 * time.Second)
+			return false, nil
+		})
+		time.Sleep(time.Second)
+		cancel()
+		r.Wake() // during the drain
+		require.NoError(t, <-r.done)
+		r.Wake() // after the end
+		r.Wake()
+		synctest.Wait()
+		assert.Equal(t, []time.Duration{0}, r.starts)
+	})
+}
+
+// A recovered panic is a failure like any other, and Terminal is asked about it.
+func TestWorker_RecoverPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := WorkerConfig{RecoverPanic: true, Terminal: func(err error) bool {
+			var panicked *PanicError
+			return errors.As(err, &panicked) && panicked.Value == "fatal"
+		}}
+		r := startWorker(t.Context(), true, cfg, func(_ context.Context, n int) (bool, error) {
+			switch n {
+			case 1:
+				return false, errPass
+			case 2:
+				panic(errPass)
+			case 3:
+				return false, nil
+			default:
+				panic("fatal")
+			}
+		})
+		require.NoError(t, <-r.done)
+		assert.Equal(t, []time.Duration{0, time.Minute, 2 * time.Minute, 3 * time.Minute}, r.starts)
+		require.Len(t, r.results, 4)
+
+		second := r.results[1]
+		var panicked *PanicError
+		require.ErrorAs(t, second.Err, &panicked)
+		require.EqualError(t, second.Err, "panic: pass failed")
+		require.NotErrorIs(t, second.Err, errPass, "the value is not unwrapped")
+		assert.Equal(t, errPass, panicked.Value)
+		assert.Contains(t, string(panicked.Stack), "worker_test.go", "the stack is that of the panic")
+		assert.Equal(t, PassResult{Err: second.Err, Failures: 2}, second)
+
+		assert.Equal(t, PassResult{Recovered: true}, r.results[2])
+		assert.Equal(t, PassResult{Err: r.results[3].Err, Failures: 1, Terminal: true}, r.results[3])
+	})
+}
+
+// Without AfterPass the worker logs a recovered panic itself, and no other failure.
+func TestWorker_LogsARecoveredPanicNobodyHearsOf(t *testing.T) {
+	for name, heard := range map[string]bool{"no AfterPass": false, "AfterPass": true} {
+		t.Run(name, func(t *testing.T) {
+			var out bytes.Buffer
+			cfg := WorkerConfig{
+				Name: "sweep", Interval: MinInterval, RecoverPanic: true, Logger: slog.New(slog.NewTextHandler(&out, nil)),
+				Terminal: func(err error) bool { return !errors.Is(err, errPass) },
+			}
+			if heard {
+				cfg.AfterPass = func(context.Context, PassResult) {}
+			}
+			passes := 0
+			require.NoError(t, NewPeriodic(cfg, func(context.Context) error {
+				passes++
+				if passes == 1 {
+					return errPass
+				}
+				panic("boom")
+			}).Run(t.Context()))
+			assert.NotContains(t, out.String(), errPass.Error())
+			if heard {
+				assert.NotContains(t, out.String(), "boom")
+				return
+			}
+			assert.Contains(t, out.String(), `level=ERROR msg="pass panicked" component=scheduler worker=sweep panic=boom stack=`)
+			assert.Contains(t, out.String(), "worker_test.go")
+		})
+	}
+}
+
+// goexitOnError is a handler that ends the goroutine of whoever logs an error.
+type goexitOnError struct{ slog.Handler }
+
+func (goexitOnError) Enabled(context.Context, slog.Level) bool { return true }
+
+//nolint:gocritic // the interface takes a value
+func (goexitOnError) Handle(_ context.Context, record slog.Record) error {
+	if record.Level == slog.LevelError {
+		runtime.Goexit()
+	}
+	return nil
+}
+
+func (h goexitOnError) WithAttrs([]slog.Attr) slog.Handler { return h }
+
+// A logger that fails with the record of a panic does not take the worker with it.
+func TestWorker_SurvivesTheLogOfARecoveredPanic(t *testing.T) {
+	passes, asked := 0, 0
+	w := NewPeriodic(WorkerConfig{
+		Name: "sweep", Interval: MinInterval, RecoverPanic: true, Logger: slog.New(goexitOnError{}),
+		Terminal: func(error) bool { asked++; return asked == 2 },
+	}, func(context.Context) error { passes++; panic("boom") })
+	done := make(chan error, 1)
+	go func() { done <- w.Run(t.Context()) }()
+	require.NoError(t, testkit.Receive(t, done))
+	assert.Equal(t, 2, passes)
+}
+
+// RecoverPanic is about the pass alone.
+func TestWorker_DoesNotRecoverAPanicOfTheConfiguration(t *testing.T) {
+	for name, cfg := range map[string]WorkerConfig{
+		"AfterPass": {AfterPass: func(context.Context, PassResult) { panic("boom") }},
+		"Terminal":  {Terminal: func(error) bool { panic("boom") }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg.Name, cfg.Interval, cfg.RecoverPanic, cfg.Logger = "sweep", time.Hour, true, testkit.QuietLogger()
+			w := NewPeriodic(cfg, func(context.Context) error { return errPass })
+			assert.PanicsWithValue(t, "boom", func() { _ = w.Run(t.Context()) })
+		})
+	}
+}
+
+// runtime.Goexit ends the goroutine of Run, with RecoverPanic too, and Shutdown does not
+// wait for a worker that is gone.
+func TestWorker_GoexitEndsTheWorker(t *testing.T) {
+	for name, recovers := range map[string]bool{"plain": false, "RecoverPanic": true} {
+		t.Run(name, func(t *testing.T) {
+			var results []PassResult
+			w := NewPeriodic(WorkerConfig{
+				Name: "sweep", Interval: MinInterval, RecoverPanic: recovers, Logger: testkit.QuietLogger(),
+				AfterPass: func(_ context.Context, result PassResult) { results = append(results, result) },
+			}, func(context.Context) error { runtime.Goexit(); return nil })
+			returned, gone := false, make(chan struct{})
+			go func() {
+				defer close(gone)
+				_ = w.Run(t.Context())
+				returned = true
+			}()
+			testkit.Receive(t, gone)
+			assert.False(t, returned)
+			assert.Empty(t, results)
+			require.NoError(t, w.Shutdown(t.Context()))
+		})
+	}
 }

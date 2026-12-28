@@ -3,8 +3,6 @@ package scheduler
 import (
 	"context"
 	"errors"
-	"fmt"
-	"runtime/debug"
 	"time"
 
 	"github.com/go-co-op/gocron/v2"
@@ -19,10 +17,9 @@ type runResult struct {
 }
 
 type callbackResult struct {
-	result     runResult
-	duration   time.Duration
-	stack      []byte
-	panicValue any
+	result   runResult
+	duration time.Duration
+	panicked *PanicError // nil if the job did not panic
 }
 
 var errJobExitedWithoutReturning = errors.New("job exited without returning")
@@ -152,27 +149,26 @@ func (s *Scheduler) invoke(ctx context.Context, job Job) (runResult, time.Durati
 	completed := make(chan callbackResult, 1)
 	go func() {
 		var result runResult
+		var panicked *PanicError
 		returned := false
 		var startedAt time.Time
 		defer func() {
 			duration := time.Since(startedAt)
-			var stack []byte
-			var panicValue any
-			if value := recover(); value != nil {
-				panicValue = value
-				stack = debug.Stack()
-				result = runResult{status: RunStatusPanic, err: fmt.Errorf("panic: %v", value)}
-			} else if !returned {
+			switch {
+			case panicked != nil:
+				// Its text is taken once: the value is the application's, and its methods may answer otherwise later.
+				result = runResult{status: RunStatusPanic, err: errors.New(panicked.Error())}
+			case !returned: // runtime.Goexit
 				result = runResult{status: RunStatusError, err: errJobExitedWithoutReturning}
-			} else if result.err != nil {
+			case result.err != nil:
 				result.status = RunStatusError
-			} else {
+			default:
 				result.status = RunStatusSuccess
 			}
-			completed <- callbackResult{result: result, duration: duration, stack: stack, panicValue: panicValue}
+			completed <- callbackResult{result: result, duration: duration, panicked: panicked}
 		}()
 		startedAt = time.Now()
-		result.details, result.err = job.Fn(ctx)
+		panicked = catchPanic(func() { result.details, result.err = job.Fn(ctx) })
 		returned = true
 	}()
 	completion := <-completed
@@ -186,8 +182,8 @@ func (s *Scheduler) logCallbackResult(job Job, completion *callbackResult) {
 	}
 	safe.Log(func() {
 		switch {
-		case completion.result.status == RunStatusPanic:
-			s.logger.Error("job panicked", "job", job.Name, "panic", completion.panicValue, "stack", string(completion.stack))
+		case completion.panicked != nil:
+			s.logger.Error("job panicked", "job", job.Name, "panic", completion.panicked.Value, "stack", string(completion.panicked.Stack))
 		case errors.Is(completion.result.err, errJobExitedWithoutReturning):
 			s.logger.Error("job exited without returning", "job", job.Name)
 		default:

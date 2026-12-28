@@ -1187,12 +1187,23 @@ server.WithProcesses(sweep, outbox)
 
 - The first pass starts at once. The ticks of a periodic worker count from there, and those
   that come during a pass are dropped. After a failure both kinds wait the whole interval,
-  which is at least `scheduler.MinInterval`, one millisecond.
+  which is at least `scheduler.MinInterval`, one millisecond, unless `Wake` is called, and
+  the ticks count from the pass that follows.
+- `Wake` asks for a pass now, for example when new work was stored: a waiting worker starts
+  it at once, and calls during a pass bring one more directly after it, however many come.
+  Otherwise the ticks stay where they are.
+- When the server stops, no further pass starts and the context of the one under way ends.
+  With `DrainTimeout` that context stays alive for up to this time, so that the pass can
+  finish. Keep it shorter than the close timeout of the server. `End` always ends it at once.
 - An error never stops the server. One that `Terminal` accepts stops the worker alone.
 - `AfterPass` hears every pass, one that failed after the end too, with `Ended` set. The
-  worker logs only its start, its stop and a missing `AfterPass`.
+  worker logs only its start, its stop, a missing `AfterPass` and, without one, a panic that
+  `RecoverPanic` caught.
 - A panic is not recovered and ends the program, as with `scheduler.Poll`. That of a
-  scheduled job is logged, and the job runs again.
+  scheduled job is logged, and the job runs again. With `RecoverPanic` a panic of a pass
+  is a failure like any other, a `*scheduler.PanicError` with the value and the stack, which
+  the worker logs itself if there is no `AfterPass`. A panic of `AfterPass` or `Terminal`
+  still ends the program.
 - It takes no lock and runs on every replica. For a lock, cron, audit or metrics use a
   scheduled job.
 

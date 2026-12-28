@@ -25,10 +25,25 @@ type WorkerConfig struct {
 	// that a pass then returns is a failure like any other.
 	PassLimit time.Duration
 
+	// DrainTimeout lets a pass under way finish when the worker is told to stop, by the server
+	// or by Shutdown. No further pass starts then, but the context of this one, and of its
+	// AfterPass, stays alive for up to this time, counted from the first of the two. PassLimit
+	// goes on as before and may end the pass earlier. Zero ends the context at once. Shutdown
+	// waits no longer than its own context, so keep this shorter than the time it is given.
+	DrainTimeout time.Duration
+
 	// End is a second end of the worker, beside the stop of the server: when it ends, a pass
-	// under way sees its context end with the same cause, and no other follows. The server
+	// under way sees its context end with the same cause, and no other follows. It means now:
+	// DrainTimeout does not delay it, and it cuts short a drain that has begun. The server
 	// goes on. Nil is none.
 	End context.Context
+
+	// RecoverPanic makes a panic of a pass the error of that pass, a *PanicError, and so a
+	// failure like any other: the worker waits the interval and goes on. Without an AfterPass
+	// the worker logs it at Error with its stack. A panic of AfterPass, of Terminal or of End
+	// still ends the program. runtime.Goexit in a pass is not a panic, and does what it does
+	// without this setting: it ends the goroutine of Run, and with it the worker.
+	RecoverPanic bool
 
 	// Terminal reports whether no later pass can get over an error. The worker then stops,
 	// and the server goes on. It is asked once for every error. Nil is never.
@@ -37,7 +52,8 @@ type WorkerConfig struct {
 	// AfterPass is called after every pass, before the wait for the next one, on the
 	// goroutine of the passes. It decides what a failure means and how loud it is: the
 	// worker itself does not log one. ctx is the context of the worker, without PassLimit.
-	// A worker without AfterPass says at its start that nobody hears of its failures.
+	// A worker without AfterPass says at its start that nobody hears of its failures; it
+	// logs only a panic that RecoverPanic caught.
 	AfterPass func(ctx context.Context, result PassResult)
 
 	// Logger gets the start and the stop of the worker and what is wrong with its
@@ -57,7 +73,8 @@ type PassResult struct {
 	// Recovered says that this pass succeeded and the one before it failed.
 	Recovered bool
 
-	// Ended says that the worker had been told to stop when the pass returned. An error is
+	// Ended says that the worker had been told to stop when the pass returned, also if the
+	// pass then finished in its DrainTimeout, with a nil Err if it succeeded. An error is
 	// then often only the end of the context, but it may be one that matters. Compare it with
 	// context.Canceled by ==: errors.Is also finds that in an error joined to a real failure.
 	Ended bool
@@ -71,20 +88,22 @@ type PassResult struct {
 // every Run.
 //
 // The first pass starts at once. After a pass that failed the worker always waits the
-// whole interval. An error never stops the server, and stops the worker only if Terminal
-// says so. No pass starts once the worker was told to stop, by the server, by Shutdown or
-// by End, and Shutdown waits for the one under way.
+// whole interval, unless Wake is called. An error never stops the server, and stops the
+// worker only if Terminal says so. No pass starts once the worker was told to stop, by the
+// server, by Shutdown or by End, and Shutdown waits for the one under way.
 //
 // As with Poll, a panic of a pass, or of a function of the configuration, is not
-// recovered: it ends the program. A job of a Scheduler, whose panic is logged and whose
-// next run comes, differs in that. A worker takes no lock and records no metrics, so it
-// runs on every replica: use a Scheduler for a Locker, a cron schedule, audit or metrics.
+// recovered: it ends the program. RecoverPanic changes that for the pass. A job of a
+// Scheduler differs: its panic is always logged, and its next run comes. A worker takes no
+// lock and records no metrics, so it runs on every replica: use a Scheduler for a Locker, a
+// cron schedule, audit or metrics.
 type Worker struct {
 	cfg    WorkerConfig
 	mode   string
 	pass   func(ctx context.Context) (worked bool, err error) // nil when none was given
 	logger *slog.Logger
 	once   background.Run
+	wake   chan struct{} // holds one call of Wake until a pass starts
 
 	failures int // in a row; only the goroutine of the passes uses it
 }
@@ -97,6 +116,8 @@ const (
 // NewPeriodic returns a worker that waits for its next tick after every pass. The ticks
 // come at every interval from the first pass on, or from the one after a failure. Those
 // that come during a pass are dropped. PreRun and Run refuse a wrong configuration.
+//
+//nolint:gocritic // the API takes a value
 func NewPeriodic(cfg WorkerConfig, pass func(ctx context.Context) error) *Worker {
 	if pass == nil {
 		return newWorker(&cfg, modePeriodic, nil)
@@ -107,12 +128,14 @@ func NewPeriodic(cfg WorkerConfig, pass func(ctx context.Context) error) *Worker
 // NewPolling returns a worker that goes straight on after a pass that found work, and
 // waits the interval after one that found none. PreRun and Run refuse a wrong
 // configuration.
+//
+//nolint:gocritic // the API takes a value
 func NewPolling(cfg WorkerConfig, pass func(ctx context.Context) (worked bool, err error)) *Worker {
 	return newWorker(&cfg, modePolling, pass)
 }
 
 func newWorker(cfg *WorkerConfig, mode string, pass func(ctx context.Context) (bool, error)) *Worker {
-	w := &Worker{cfg: *cfg, mode: mode, pass: pass, logger: cfg.Logger}
+	w := &Worker{cfg: *cfg, mode: mode, pass: pass, logger: cfg.Logger, wake: make(chan struct{}, 1)}
 	if w.logger == nil {
 		w.logger = slog.Default()
 	}
@@ -133,6 +156,8 @@ func (w *Worker) PreRun(context.Context) error {
 		err = errors.New("pass is required")
 	case w.cfg.PassLimit < 0:
 		err = errors.New("pass limit must be nonnegative")
+	case w.cfg.DrainTimeout < 0:
+		err = errors.New("drain timeout must be nonnegative")
 	default:
 		err = checkInterval(w.cfg.Interval)
 	}
@@ -154,8 +179,27 @@ func (w *Worker) Run(ctx context.Context) error {
 	})
 }
 
-// Shutdown starts no further pass, ends the context of the one under way and waits for it
-// to return, or for ctx to end.
+// Wake asks for a pass now. A waiting worker starts one at once, also in the wait after a
+// failure. Calls during a pass are remembered as one, and one pass follows it directly,
+// even if it failed. A pass answers every call made before it started, so failures alone
+// never make passes follow each other without a wait; a pass, or an AfterPass, that always
+// calls Wake does.
+//
+// The ticks of a periodic worker stay where they are: the extra pass comes in between, and
+// those that come during it are dropped, as during any pass. Only after a failure do they
+// begin anew, with the next pass, whatever started it.
+//
+// Wake never blocks and may be called from any goroutine. Before Run it adds nothing to the
+// first pass, and once the worker was told to stop it does nothing.
+func (w *Worker) Wake() {
+	select {
+	case w.wake <- struct{}{}:
+	default: // a call is remembered already
+	}
+}
+
+// Shutdown starts no further pass, ends the context of the one under way, after DrainTimeout
+// if there is one, and waits for it to return, or for ctx to end.
 func (w *Worker) Shutdown(ctx context.Context) error { return w.once.Stop(ctx, w.what()) }
 
 func (w *Worker) what() string { return fmt.Sprintf("worker %q", w.cfg.Name) }
@@ -163,18 +207,27 @@ func (w *Worker) what() string { return fmt.Sprintf("worker %q", w.cfg.Name) }
 // work makes the passes. server is the context of Run, and stop the one made from it that
 // Shutdown ends.
 func (w *Worker) work(server, stop context.Context) {
-	ctx, cancel := context.WithCancelCause(stop)
-	defer cancel(nil)
-	defer context.AfterFunc(w.cfg.End, func() { cancel(context.Cause(w.cfg.End)) })()
-	// ended asks both contexts of the application itself, as their end may reach ctx a little
-	// later, and asks ctx last: their Err may take its time, and Shutdown may come meanwhile.
+	// admit ends when no further pass may start, and ctx, that of the passes, no earlier.
+	admit, halt := context.WithCancelCause(stop)
+	defer halt(nil)
+	ctx, cut := w.passContext(admit)
+	defer cut(nil)
+	endNow := func() {
+		cause := context.Cause(w.cfg.End)
+		halt(cause)
+		cut(cause)
+	}
+	defer context.AfterFunc(w.cfg.End, endNow)()
+	// ended asks both contexts of the application itself, as their end may reach admit a little
+	// later, and asks admit last: their Err may take its time, and Shutdown may come meanwhile.
 	ended := func() bool {
-		for _, end := range []context.Context{server, w.cfg.End} {
-			if end.Err() != nil {
-				cancel(context.Cause(end))
-			}
+		if server.Err() != nil {
+			halt(context.Cause(server))
 		}
-		return ctx.Err() != nil
+		if w.cfg.End.Err() != nil {
+			endNow()
+		}
+		return admit.Err() != nil
 	}
 
 	w.logger.Info("worker started", "mode", w.mode, "interval", w.cfg.Interval)
@@ -183,11 +236,15 @@ func (w *Worker) work(server, stop context.Context) {
 	}
 	terminal := false
 	var origin time.Time // of the ticks; zero until a pass sets it
-	loop(ctx, func(ctx context.Context) time.Duration {
+	loop(admit, w.wake, func(context.Context) time.Duration {
 		// The one place that admits a pass. From here on it is under way: an end reaches it
 		// through its context, and Shutdown waits for it.
 		if ended() {
 			return 0
+		}
+		select {
+		case <-w.wake: // this pass answers it
+		default:
 		}
 		if origin.IsZero() {
 			origin = time.Now()
@@ -196,7 +253,7 @@ func (w *Worker) work(server, stop context.Context) {
 		terminal = w.report(ctx, err, ended())
 		switch {
 		case terminal:
-			cancel(nil)
+			halt(nil)
 			return 0
 		case err != nil:
 			origin = time.Time{}
@@ -212,6 +269,23 @@ func (w *Worker) work(server, stop context.Context) {
 	w.logger.Info("worker stopped", "reason", stopReason(terminal, server.Err() != nil || stop.Err() != nil))
 }
 
+// passContext returns the context of the passes. It ends with admit or, if there is a
+// DrainTimeout, that much later, with the same cause and the values of admit.
+func (w *Worker) passContext(admit context.Context) (context.Context, context.CancelCauseFunc) {
+	if w.cfg.DrainTimeout == 0 {
+		return context.WithCancelCause(admit)
+	}
+	ctx, cut := context.WithCancelCause(context.WithoutCancel(admit))
+	context.AfterFunc(admit, func() {
+		select {
+		case <-time.After(w.cfg.DrainTimeout):
+			cut(context.Cause(admit))
+		case <-ctx.Done(): // End, or the worker has returned
+		}
+	})
+	return ctx, cut
+}
+
 // untilNextTick is the time from now to the first tick after it. The ticks come at every
 // interval from origin on, whenever the passes between them really started, so that the
 // delays of the timers do not add up.
@@ -225,7 +299,17 @@ func (w *Worker) runPass(ctx context.Context) (worked bool, err error) {
 		ctx, cancel = context.WithTimeout(ctx, w.cfg.PassLimit)
 		defer cancel()
 	}
-	return w.pass(ctx)
+	if !w.cfg.RecoverPanic {
+		return w.pass(ctx)
+	}
+	panicked := catchPanic(func() { worked, err = w.pass(ctx) })
+	if panicked == nil {
+		return worked, err
+	}
+	if w.cfg.AfterPass == nil {
+		safe.Log(func() { w.logger.Error("pass panicked", "panic", panicked.Value, "stack", string(panicked.Stack)) })
+	}
+	return false, panicked
 }
 
 // report tells AfterPass of a pass that returned err, and returns whether err is terminal.

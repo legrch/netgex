@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-28
+
+### Added
+- `scheduler.WorkerConfig.DrainTimeout`: a pass under way when the server stops, or `Shutdown` is called, keeps its
+  context for up to this time to finish. No further pass starts. Without it the context ends at once, as before.
+- `scheduler.Worker.Wake` asks for a pass now: a waiting worker starts it at once, and calls during a pass bring one more
+  directly after it. The ticks of a periodic worker stay where they are.
+- `scheduler.WorkerConfig.RecoverPanic` makes a panic of a pass its error, a `*scheduler.PanicError` with the value and
+  the stack, and the worker goes on as after any failure. Without `AfterPass` the worker logs it. Without the setting a
+  panic ends the program, as before.
+
+### Fixed
+- A job of a `scheduler.Scheduler` that calls `panic(nil)` under `GODEBUG=panicnil=1` has the status of a panic. It was
+  taken for one that exited without returning.
+
 ## [1.14.0] - 2026-12-28
 
 **1.13.0 is retracted**: do not use it. Its option `netgex.rpc.v1.method` is gone, with no alias, and the options below
