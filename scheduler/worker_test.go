@@ -705,6 +705,33 @@ func TestWorker_LogsARecoveredPanicNobodyHearsOf(t *testing.T) {
 	}
 }
 
+// goexitOnError is a handler that ends the goroutine of whoever logs an error.
+type goexitOnError struct{ slog.Handler }
+
+func (goexitOnError) Enabled(context.Context, slog.Level) bool { return true }
+
+func (goexitOnError) Handle(_ context.Context, record slog.Record) error {
+	if record.Level == slog.LevelError {
+		runtime.Goexit()
+	}
+	return nil
+}
+
+func (h goexitOnError) WithAttrs([]slog.Attr) slog.Handler { return h }
+
+// A logger that fails with the record of a panic does not take the worker with it.
+func TestWorker_SurvivesTheLogOfARecoveredPanic(t *testing.T) {
+	passes, asked := 0, 0
+	w := NewPeriodic(WorkerConfig{
+		Name: "sweep", Interval: MinInterval, RecoverPanic: true, Logger: slog.New(goexitOnError{}),
+		Terminal: func(error) bool { asked++; return asked == 2 },
+	}, func(context.Context) error { passes++; panic("boom") })
+	done := make(chan error, 1)
+	go func() { done <- w.Run(t.Context()) }()
+	require.NoError(t, testkit.Receive(t, done))
+	assert.Equal(t, 2, passes)
+}
+
 // RecoverPanic is about the pass alone.
 func TestWorker_DoesNotRecoverAPanicOfTheConfiguration(t *testing.T) {
 	for name, cfg := range map[string]WorkerConfig{

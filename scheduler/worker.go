@@ -307,7 +307,7 @@ func (w *Worker) runPass(ctx context.Context) (worked bool, err error) {
 		return worked, err
 	}
 	if w.cfg.AfterPass == nil {
-		w.logger.Error("pass panicked", "panic", panicked.Value, "stack", string(panicked.Stack))
+		safe.Log(func() { w.logger.Error("pass panicked", "panic", panicked.Value, "stack", string(panicked.Stack)) })
 	}
 	return false, panicked
 }

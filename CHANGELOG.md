@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-28
+
 ### Added
 - `scheduler.WorkerConfig.DrainTimeout`: a pass under way when the server stops, or `Shutdown` is called, keeps its
   context for up to this time to finish. No further pass starts. Without it the context ends at once, as before.

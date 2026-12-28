@@ -156,7 +156,8 @@ func (s *Scheduler) invoke(ctx context.Context, job Job) (runResult, time.Durati
 			duration := time.Since(startedAt)
 			switch {
 			case panicked != nil:
-				result = runResult{status: RunStatusPanic, err: panicked}
+				// Its text is taken once: the value is the application's, and its methods may answer otherwise later.
+				result = runResult{status: RunStatusPanic, err: errors.New(panicked.Error())}
 			case !returned: // runtime.Goexit
 				result = runResult{status: RunStatusError, err: errJobExitedWithoutReturning}
 			case result.err != nil:
