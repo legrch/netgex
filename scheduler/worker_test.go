@@ -186,6 +186,39 @@ func TestWorker_EndDuringAPass(t *testing.T) {
 	}
 }
 
+// errHook is a context that never ends, and calls a function when it is asked whether it has.
+type errHook struct {
+	context.Context
+	asked func()
+}
+
+func (c errHook) Err() error { c.asked(); return nil }
+
+// The stop comes after the worker began to look whether it may start a pass, and before
+// the pass: it does not start.
+func TestWorker_StopWhileAPassIsAdmitted(t *testing.T) {
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	for name, stop := range map[string]func(w *Worker, cancelRun func()){
+		// With an ended context Shutdown stops the worker and does not wait for it
+		"Shutdown":       func(w *Worker, _ func()) { _ = w.Shutdown(ended) },
+		"context of Run": func(_ *Worker, cancelRun func()) { cancelRun() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancelRun := context.WithCancel(t.Context())
+			defer cancelRun()
+			passes := 0
+			var w *Worker
+			w = NewPolling(WorkerConfig{
+				Name: "sweep", Interval: time.Hour, Logger: testkit.QuietLogger(),
+				End: errHook{t.Context(), func() { stop(w, cancelRun) }},
+			}, func(context.Context) (bool, error) { passes++; return true, nil })
+			require.NoError(t, w.Run(ctx))
+			assert.Zero(t, passes)
+		})
+	}
+}
+
 // A pass that ends the worker itself is back before the end has reached its context: no
 // other pass starts, and the result says that the worker has ended.
 func TestWorker_PassThatEndsTheWorker(t *testing.T) {

@@ -148,8 +148,8 @@ func (w *Worker) Run(ctx context.Context) error {
 	if err := w.PreRun(ctx); err != nil {
 		return err
 	}
-	return w.once.Do(ctx, w.what(), func(ctx context.Context) error {
-		w.work(ctx)
+	return w.once.Do(ctx, w.what(), func(stop context.Context) error {
+		w.work(ctx, stop)
 		return nil
 	})
 }
@@ -160,11 +160,22 @@ func (w *Worker) Shutdown(ctx context.Context) error { return w.once.Stop(ctx, w
 
 func (w *Worker) what() string { return fmt.Sprintf("worker %q", w.cfg.Name) }
 
-func (w *Worker) work(server context.Context) {
-	ctx, cancel := context.WithCancelCause(server)
+// work makes the passes. server is the context of Run, and stop the one made from it that
+// Shutdown ends.
+func (w *Worker) work(server, stop context.Context) {
+	ctx, cancel := context.WithCancelCause(stop)
 	defer cancel(nil)
-	end := func() { cancel(context.Cause(w.cfg.End)) }
-	defer context.AfterFunc(w.cfg.End, end)()
+	defer context.AfterFunc(w.cfg.End, func() { cancel(context.Cause(w.cfg.End)) })()
+	// ended asks both contexts of the application itself, as their end may reach ctx a little
+	// later, and asks ctx last: their Err may take its time, and Shutdown may come meanwhile.
+	ended := func() bool {
+		for _, end := range []context.Context{server, w.cfg.End} {
+			if end.Err() != nil {
+				cancel(context.Cause(end))
+			}
+		}
+		return ctx.Err() != nil
+	}
 
 	w.logger.Info("worker started", "mode", w.mode, "interval", w.cfg.Interval)
 	if w.cfg.AfterPass == nil {
@@ -172,17 +183,14 @@ func (w *Worker) work(server context.Context) {
 	}
 	terminal := false
 	loop(ctx, func(ctx context.Context) time.Duration {
-		// AfterFunc ends ctx on another goroutine, which may not have run yet
-		if w.cfg.End.Err() != nil {
-			end()
+		startedAt := time.Now()
+		// The one place that admits a pass. From here on it is under way: an end reaches it
+		// through its context, and Shutdown waits for it.
+		if ended() {
 			return 0
 		}
-		startedAt := time.Now()
 		worked, err := w.runPass(ctx)
-		if w.cfg.End.Err() != nil {
-			end()
-		}
-		terminal = w.report(ctx, err)
+		terminal = w.report(ctx, err, ended())
 		switch {
 		case terminal:
 			cancel(nil)
@@ -197,7 +205,7 @@ func (w *Worker) work(server context.Context) {
 			return w.cfg.Interval
 		}
 	})
-	w.logger.Info("worker stopped", "reason", stopReason(server, terminal))
+	w.logger.Info("worker stopped", "reason", stopReason(terminal, server.Err() != nil || stop.Err() != nil))
 }
 
 func (w *Worker) runPass(ctx context.Context) (worked bool, err error) {
@@ -210,8 +218,8 @@ func (w *Worker) runPass(ctx context.Context) (worked bool, err error) {
 }
 
 // report tells AfterPass of a pass that returned err, and returns whether err is terminal.
-func (w *Worker) report(ctx context.Context, err error) (terminal bool) {
-	result := PassResult{Err: err, Ended: ctx.Err() != nil}
+func (w *Worker) report(ctx context.Context, err error, ended bool) (terminal bool) {
+	result := PassResult{Err: err, Ended: ended}
 	if err != nil {
 		w.failures++
 		result.Terminal = w.cfg.Terminal != nil && w.cfg.Terminal(err)
@@ -226,11 +234,11 @@ func (w *Worker) report(ctx context.Context, err error) (terminal bool) {
 	return result.Terminal
 }
 
-func stopReason(server context.Context, terminal bool) string {
+func stopReason(terminal, shutdown bool) string {
 	switch {
 	case terminal:
 		return "terminal error"
-	case server.Err() != nil:
+	case shutdown:
 		return "shutdown"
 	default:
 		return "end of its context"
