@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	"google.golang.org/grpc"
@@ -43,8 +44,8 @@ type DeadlinePolicy struct {
 	// what it made, such as a secret. The context of the handler still ends with the budget,
 	// so one that returns the error of its context answers DeadlineExceeded, and a caller
 	// whose own deadline is over no longer gets the response. A success without a response
-	// answers DeadlineExceeded. Streaming calls are as without it: they get no deadline from
-	// this policy, so there is no late answer to keep.
+	// (nil, or a nil pointer) answers DeadlineExceeded. Streaming calls are as without it:
+	// they get no deadline from this policy, so there is no late answer to keep.
 	KeepAnswer bool
 }
 
@@ -78,7 +79,7 @@ func (p DeadlinePolicy) unary(ctx context.Context, req any, info *grpc.UnaryServ
 	// Once the server's own budget has fired the call has failed, whatever the handler
 	// returned after it, except for what the policy keeps. The caller's cancellation, if it came first, is not the budget.
 	if errors.Is(context.Cause(budgetCtx), errBudget) {
-		if p.KeepAnswer && err == nil && resp != nil {
+		if p.KeepAnswer && err == nil && hasResponse(resp) {
 			return resp, nil
 		}
 		if p.KeepStatus {
@@ -91,4 +92,11 @@ func (p DeadlinePolicy) unary(ctx context.Context, req any, info *grpc.UnaryServ
 		return nil, context.DeadlineExceeded
 	}
 	return resp, err
+}
+
+// hasResponse reports whether resp is there to be sent: a nil pointer in the interface,
+// such as (*Reply)(nil), is none.
+func hasResponse(resp any) bool {
+	v := reflect.ValueOf(resp)
+	return v.IsValid() && (v.Kind() != reflect.Pointer || !v.IsNil())
 }

@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/legrch/netgex/internal/testkit"
 )
@@ -87,6 +88,7 @@ func TestDeadlinePolicyBudgetIsTheCause(t *testing.T) {
 // KeepAnswer changes what a late success answers and nothing else.
 func TestDeadlinePolicyKeepAnswer(t *testing.T) {
 	const answer = "the only copy"
+	empty := new(emptypb.Empty)
 	refusal := status.Error(codes.Unavailable, "try again")
 	call := func(policy DeadlinePolicy, resp any, late error) (got any, cause, err error) {
 		got, err = policy.unary(t.Context(), nil, &grpc.UnaryServerInfo{FullMethod: unaryMethod}, func(ctx context.Context, _ any) (any, error) {
@@ -110,6 +112,8 @@ func TestDeadlinePolicyKeepAnswer(t *testing.T) {
 		{name: "late success, off", resp: answer, wantCode: codes.DeadlineExceeded},
 		{name: "late success, only statuses kept", keepStatus: true, resp: answer, wantCode: codes.DeadlineExceeded},
 		{name: "success without a response", keepAnswer: true, wantCode: codes.DeadlineExceeded},
+		{name: "nil pointer for a response", keepAnswer: true, resp: (*emptypb.Empty)(nil), wantCode: codes.DeadlineExceeded},
+		{name: "empty response", keepAnswer: true, resp: empty, wantResponse: empty, wantCode: codes.OK},
 		{name: "late status", keepAnswer: true, resp: answer, late: refusal, wantCode: codes.DeadlineExceeded},
 		{name: "late status, statuses kept", keepAnswer: true, keepStatus: true, resp: answer, late: refusal, wantCode: codes.Unavailable},
 		{
