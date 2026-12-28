@@ -7,7 +7,7 @@
 package testapi
 
 import (
-	_ "github.com/legrch/netgex/proto/netgex/rpc/v1"
+	_ "github.com/legrch/netgex/proto/netgex/api"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
@@ -270,7 +270,7 @@ var File_ledger_proto protoreflect.FileDescriptor
 
 const file_ledger_proto_rawDesc = "" +
 	"\n" +
-	"\fledger.proto\x12\x11netgex.testapi.v1\x1a\x1bnetgex/rpc/v1/options.proto\"*\n" +
+	"\fledger.proto\x12\x11netgex.testapi.v1\x1a\x1cnetgex/api/annotations.proto\"*\n" +
 	"\x0eBalanceRequest\x12\x18\n" +
 	"\aaccount\x18\x01 \x01(\tR\aaccount\"S\n" +
 	"\vPostRequest\x12\x18\n" +
@@ -283,19 +283,16 @@ const file_ledger_proto_rawDesc = "" +
 	"\fOrderRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\"%\n" +
 	"\rOrderResponse\x12\x14\n" +
-	"\x05title\x18\x01 \x01(\tR\x05title2\xa3\x02\n" +
-	"\x06Ledger\x12i\n" +
-	"\aBalance\x12!.netgex.testapi.v1.BalanceRequest\x1a\".netgex.testapi.v1.BalanceResponse\"\x17\xba\xeb\x18\x13\n" +
-	"\x03\x01\x03\x02\x12\fbalance show\x12W\n" +
-	"\x05Audit\x12!.netgex.testapi.v1.BalanceRequest\x1a\".netgex.testapi.v1.BalanceResponse\"\a\xba\xeb\x18\x03\n" +
-	"\x01\x01\x12U\n" +
-	"\x04Post\x12\x1e.netgex.testapi.v1.PostRequest\x1a\".netgex.testapi.v1.BalanceResponse\"\t\xba\xeb\x18\x05\n" +
-	"\x01\x01\x18\x012\xb7\x01\n" +
-	"\x06Orders\x12U\n" +
-	"\x05Place\x12\x1f.netgex.testapi.v1.OrderRequest\x1a .netgex.testapi.v1.OrderResponse\"\t\xba\xeb\x18\x05\n" +
-	"\x01\x01\x18\x01\x12V\n" +
-	"\bDescribe\x12\x1f.netgex.testapi.v1.OrderRequest\x1a .netgex.testapi.v1.OrderResponse\"\a\xba\xeb\x18\x03\n" +
-	"\x01\x01B;Z9github.com/legrch/netgex/internal/testkit/testapi;testapib\x06proto3"
+	"\x05title\x18\x01 \x01(\tR\x05title2\xce\x02\n" +
+	"\x06Ledger\x12\x97\x01\n" +
+	"\aBalance\x12!.netgex.testapi.v1.BalanceRequest\x1a\".netgex.testapi.v1.BalanceResponse\"E\xc2\xeb\x18/\n" +
+	"\fbalance show\x12\x1fShows the balance of an account\xd2\xeb\x18\x0e\n" +
+	"\fshow_balance\x12X\n" +
+	"\x05Audit\x12!.netgex.testapi.v1.BalanceRequest\x1a\".netgex.testapi.v1.BalanceResponse\"\b\xba\xeb\x18\x00\xca\xeb\x18\x00\x12P\n" +
+	"\x04Post\x12\x1e.netgex.testapi.v1.PostRequest\x1a\".netgex.testapi.v1.BalanceResponse\"\x04\xba\xeb\x18\x002\xa3\x01\n" +
+	"\x06Orders\x12J\n" +
+	"\x05Place\x12\x1f.netgex.testapi.v1.OrderRequest\x1a .netgex.testapi.v1.OrderResponse\x12M\n" +
+	"\bDescribe\x12\x1f.netgex.testapi.v1.OrderRequest\x1a .netgex.testapi.v1.OrderResponseB;Z9github.com/legrch/netgex/internal/testkit/testapi;testapib\x06proto3"
 
 var (
 	file_ledger_proto_rawDescOnce sync.Once

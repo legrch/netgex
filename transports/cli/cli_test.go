@@ -239,7 +239,7 @@ func bound(t *testing.T, ledger *fake.Ledger, name, procedure string) map[string
 }
 
 func TestTheContractClosesACommand(t *testing.T) {
-	const want = "the contract of /netgex.testapi.v1.Ledger/Post does not list TRANSPORT_CLI"
+	const want = "/netgex.testapi.v1.Ledger/Post has the option netgex.api.internal and not netgex.api.cli"
 	ledger := &fake.Ledger{}
 	methods := bound(t, ledger, "post", testapiconnect.LedgerPostProcedure)
 	if c, err := cli.New(methods); c != nil || err == nil || !strings.Contains(err.Error(), want) {
@@ -259,5 +259,23 @@ func TestTheContractClosesACommand(t *testing.T) {
 	}
 	if code := c.Run(t.Context(), []string{"sum"}, io.Discard, io.Discard); code != cli.Failed { // it is not implemented
 		t.Errorf("Run() = %d", code)
+	}
+}
+
+func TestTheSummaryOfTheContract(t *testing.T) {
+	c, err := cli.New(bound(t, &fake.Ledger{}, "balance show", testapiconnect.LedgerBalanceProcedure))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const summary = "Shows the balance of an account"
+	for line, want := range map[string]string{
+		"balance show --help": summary + "\nUsage of balance show:\n",
+		"balance":             "\n  balance show: " + summary + "\n",
+	} {
+		var stderr bytes.Buffer
+		c.Run(t.Context(), strings.Fields(line), io.Discard, &stderr)
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("Run(%q) says %q", line, &stderr)
+		}
 	}
 }

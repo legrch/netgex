@@ -6,10 +6,10 @@ import (
 	"fmt"
 
 	"connectrpc.com/connect/v2"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/legrch/netgex/internal/testkit/testapi"
 	"github.com/legrch/netgex/internal/testkit/testapi/testapiconnect"
-	rpcv1 "github.com/legrch/netgex/proto/netgex/rpc/v1"
 	"github.com/legrch/netgex/rpc"
 	"github.com/legrch/netgex/transports/inproc"
 )
@@ -76,19 +76,13 @@ func ExampleTransport() {
 	modules := connect.NewServer()
 	testapiconnect.RegisterLedgerHandler(modules, books{orders: orders})
 	testapiconnect.RegisterOrdersHandler(modules, shop{ledger: testapiconnect.NewLedgerClient(client)})
-	if err := rpc.CheckOptions(modules); err != nil {
-		panic(err)
-	}
-	methods, err := rpc.Bind(modules, rpc.Name(rpcv1.Transport_TRANSPORT_INPROC),
+	name := func(m protoreflect.MethodDescriptor) string { return string(m.FullName()) } // no client sees it
+	methods, err := rpc.Bind(modules, name,
 		testapiconnect.LedgerPostProcedure, testapiconnect.OrdersPlaceProcedure, testapiconnect.OrdersDescribeProcedure)
 	if err != nil {
 		panic(err)
 	}
-	err = transport.Open(methods, func(ctx context.Context) error {
-		_, err := current(ctx)
-		return err
-	})
-	if err != nil {
+	if err := transport.Open(methods); err != nil {
 		panic(err)
 	}
 
@@ -100,5 +94,5 @@ func ExampleTransport() {
 	fmt.Println(err, inproc.NotStarted(err))
 	// Output:
 	// ["order a1" "post tea for a1"] <nil>
-	// inproc: /netgex.testapi.v1.Orders/Place joins the transaction of its caller: no open transaction true
+	// no open transaction false
 }

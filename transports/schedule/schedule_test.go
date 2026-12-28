@@ -185,10 +185,14 @@ func TestTheContractClosesAJob(t *testing.T) {
 	ledger := &fake.Ledger{}
 	method := bound(t, ledger, "post", testapiconnect.LedgerPostProcedure)["post"]
 	fn, err := schedule.Func(method, &testapi.PostRequest{})
-	if fn != nil || err == nil || !strings.Contains(err.Error(), "Ledger/Post does not list TRANSPORT_SCHEDULE") {
+	if fn != nil || err == nil || !strings.Contains(err.Error(), "Post has the option netgex.api.internal and not netgex.api.schedule") {
 		t.Errorf("Func() = %v", err)
 	}
 	if ledger.Posts.Load() != 0 {
 		t.Error("the method ran")
+	}
+	audit := bound(t, ledger, "audit", testapiconnect.LedgerAuditProcedure)["audit"]
+	if _, err := schedule.Func(audit, &testapi.BalanceRequest{}); err != nil {
+		t.Errorf("an internal method with a schedule: %v", err)
 	}
 }

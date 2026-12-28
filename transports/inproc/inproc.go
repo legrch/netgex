@@ -1,6 +1,10 @@
 // Package inproc calls the methods of a connect.Server from another module of the same
 // process, through the generated client of the contract and inside the database
 // transaction of the caller.
+//
+// Deprecated: let a module hold the server of the other module, as the interface that is
+// generated for its service, and call it directly. Such a call runs no interceptors and
+// copies no messages.
 package inproc
 
 import (
@@ -15,9 +19,7 @@ import (
 	"connectrpc.com/connect/v2"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/legrch/netgex/internal/contract"
 	"github.com/legrch/netgex/internal/passed"
-	rpcv1 "github.com/legrch/netgex/proto/netgex/rpc/v1"
 	"github.com/legrch/netgex/rpc"
 )
 
@@ -45,7 +47,7 @@ const Protocol = "inproc"
 // connect.Server with an interceptor chain of its own, and register the same
 // implementations there.
 type Transport struct {
-	open atomic.Pointer[map[string]target] // by procedure; nil before Open
+	open atomic.Pointer[map[string]rpc.Method] // by procedure; nil before Open
 }
 
 // Open opens methods, bound by rpc.Bind, for the calls that begin after it. Their names
@@ -53,33 +55,18 @@ type Transport struct {
 // names it. So does every call before Open, at once: it does not wait. Other goroutines
 // may call while Open runs.
 //
-// inTransaction returns an error when ctx has no open transaction. A method whose
-// option netgex.rpc.v1.method says joins_transaction is refused then, before its
-// interceptors run. It may be nil when no method says so. Other methods run either way,
-// and in the transaction of the caller when they look for one in the context.
+// Any unary method opens, whatever the options of its contract, and finds the transaction
+// of the caller in the context. An interceptor of the server can refuse a call without one.
 //
-// Open fails, naming the method, when one is not bound, when its option contradicts
-// itself or does not list INPROC, and when it joins a transaction and inTransaction is
-// nil. It fails too when the transport is open already. A failed Open changes nothing.
-// Treat an error as fatal.
-func (t *Transport) Open(methods map[string]rpc.Method, inTransaction func(context.Context) error) error {
-	open := make(map[string]target, len(methods))
+// Open fails when a method is not bound and when the transport is open already. A failed
+// Open changes nothing. Treat an error as fatal.
+func (t *Transport) Open(methods map[string]rpc.Method) error {
+	open := make(map[string]rpc.Method, len(methods))
 	for name, method := range methods {
-		desc := method.Descriptor()
-		if desc == nil {
+		if method.Descriptor() == nil {
 			return fmt.Errorf("inproc: the method of %q is not bound", name)
 		}
-		if err := contract.CheckTransport(desc, rpcv1.Transport_TRANSPORT_INPROC); err != nil {
-			return fmt.Errorf("inproc: %w", err)
-		}
-		to, procedure := target{method: method}, method.Spec().Procedure
-		if contract.Options(desc).GetJoinsTransaction() {
-			if inTransaction == nil {
-				return fmt.Errorf("inproc: %s joins the transaction of its caller, and there is no check for one", procedure)
-			}
-			to.inTransaction = inTransaction
-		}
-		open[procedure] = to
+		open[method.Spec().Procedure] = method
 	}
 	if !t.open.CompareAndSwap(nil, &open) {
 		return errors.New("inproc: the transport is open already")
@@ -89,9 +76,9 @@ func (t *Transport) Open(methods map[string]rpc.Method, inTransaction func(conte
 
 // NotStarted reports whether err, as a client over a Transport returned it, means that
 // the method did not receive its request, and so had no effect: the context ended
-// before, an interceptor refused the call, there was no transaction, or the method or
-// the transport is not open. It is the rule of rpc.Method.Call. After any other error
-// the method may have taken effect, also when the error is that of a context.
+// before, an interceptor refused the call, or the method or the transport is not open. It
+// is the rule of rpc.Method.Call. After any other error the method may have taken effect,
+// also when the error is that of a context.
 //
 // Ask right where the call was made. The answer is about the call that err came from,
 // and a plain Go function that makes two calls hides which one that was:
@@ -119,11 +106,6 @@ func NotStarted(err error) bool {
 	return false
 }
 
-type target struct {
-	method        rpc.Method
-	inTransaction func(context.Context) error // nil when the method does not join one
-}
-
 // NewClientStream implements connect.Transport.
 func (t *Transport) NewClientStream(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
 	open := t.open.Load()
@@ -133,16 +115,11 @@ func (t *Transport) NewClientStream(ctx context.Context, spec connect.Spec) (con
 	if spec.StreamType != connect.StreamTypeUnary {
 		return nil, &passed.Error{Err: fmt.Errorf("inproc: %s streams, and only unary methods open", spec.Procedure)}
 	}
-	to, ok := (*open)[spec.Procedure]
+	method, ok := (*open)[spec.Procedure]
 	if !ok {
 		return nil, &passed.Error{Err: fmt.Errorf("inproc: %s is not open", spec.Procedure)}
 	}
-	if to.inTransaction != nil {
-		if err := to.inTransaction(ctx); err != nil {
-			return nil, &passed.Error{Err: fmt.Errorf("inproc: %s joins the transaction of its caller: %w", spec.Procedure, err)}
-		}
-	}
-	return &stream{ctx: ctx, method: to.method}, nil
+	return &stream{ctx: ctx, method: method}, nil
 }
 
 // stream is one call. The method runs in Receive, on its goroutine, where the message for

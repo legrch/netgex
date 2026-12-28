@@ -1,53 +1,45 @@
 package contract_test
 
 import (
+	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/legrch/netgex/internal/contract"
 	"github.com/legrch/netgex/internal/testkit/testapi"
-	rpcv1 "github.com/legrch/netgex/proto/netgex/rpc/v1"
+	"github.com/legrch/netgex/internal/testkit/testapi/fake"
 )
 
-func method(service, name protoreflect.Name) protoreflect.MethodDescriptor {
-	file := testapi.File_ledger_proto
-	if service != "Ledger" {
-		file = testapi.File_testapi_proto
-	}
-	return file.Services().ByName(service).Methods().ByName(name)
-}
-
-func TestCheckTransport(t *testing.T) {
-	const cli, grpc = rpcv1.Transport_TRANSPORT_CLI, rpcv1.Transport_TRANSPORT_GRPC
-	for _, tc := range []struct {
-		method    protoreflect.MethodDescriptor
-		transport rpcv1.Transport
-		passes    bool
-	}{
-		{method("Ledger", "Balance"), cli, true},
-		{method("Ledger", "Balance"), rpcv1.Transport_TRANSPORT_SCHEDULE, false},
-		{method("Ledger", "Audit"), grpc, false},
-		{method("Ledger", "Post"), cli, false},
-		{method("Ledger", "Post"), rpcv1.Transport_TRANSPORT_INPROC, true},
-		{method("Account", "Show"), cli, true}, // no option
+func TestCheckTheWayIn(t *testing.T) {
+	ledger := testapi.File_ledger_proto.Services().ByName("Ledger").Methods()
+	account := testapi.File_testapi_proto.Services().ByName("Account").Methods()
+	for method, want := range map[protoreflect.MethodDescriptor][3]bool{ // cli, mcp, schedule
+		ledger.ByName("Balance"): {true, true, false},
+		ledger.ByName("Audit"):   {false, false, true},
+		ledger.ByName("Post"):    {false, false, false},
+		account.ByName("Show"):   {true, true, true}, // no option
+		fake.Contradiction():     {false, false, false},
 	} {
-		if err := contract.CheckTransport(tc.method, tc.transport); (err == nil) != tc.passes {
-			t.Errorf("CheckTransport(%s, %s) = %v", tc.method.FullName(), tc.transport, err)
+		got := [3]bool{contract.CheckCLI(method) == nil, contract.CheckMCP(method) == nil, contract.CheckSchedule(method) == nil}
+		if got != want {
+			t.Errorf("%s opens on %v, want %v", method.FullName(), got, want)
 		}
 	}
-	if contract.Has(method("Account", "Show"), grpc) || contract.Options(nil) != nil {
-		t.Error("a method without the option has one")
+	const want = "/netgex.testapi.v1.Ledger/Post has the option netgex.api.internal and not netgex.api.cli"
+	if err := contract.CheckCLI(ledger.ByName("Post")); err == nil || err.Error() != want {
+		t.Errorf("CheckCLI() = %v", err)
 	}
 }
 
 func TestCheckGRPC(t *testing.T) {
-	const ledger = "netgex.testapi.v1.Ledger"
-	if err := contract.CheckGRPC(ledger, "Post"); err == nil {
-		t.Error("Post may be on gRPC")
+	web := fake.Contradiction()
+	err := contract.CheckGRPC(string(web.Parent().FullName()), string(web.Name()))
+	if err == nil || !strings.Contains(err.Error(), "cannot have the option google.api.http") {
+		t.Errorf("an internal method with a path: %v", err)
 	}
 	for service, name := range map[string]string{
-		ledger:                        "Balance",
+		"netgex.testapi.v1.Ledger":    "Post",
 		"netgex.testapi.v1.Account":   "Show",
 		"netgex.testapi.v1.Workspace": "Missing",
 		"netgex.testapi.v1.Unknown":   "Show", // registered by hand

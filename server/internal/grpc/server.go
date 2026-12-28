@@ -253,8 +253,7 @@ func (s *Server) PreRun(_ context.Context) error {
 }
 
 // checkContracts fails, naming the first method, when a service was registered with a
-// method that its option netgex.rpc.v1.method keeps off gRPC, as when the generated
-// registration of the whole service was used.
+// method whose options of netgex.api are wrong or contradict each other.
 func checkContracts(services map[string]grpc.ServiceInfo) error {
 	for _, name := range slices.Sorted(maps.Keys(services)) {
 		var methods []string // gRPC gives them in no order

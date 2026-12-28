@@ -37,7 +37,7 @@ type input struct {
 }
 
 // parse reads the flags of a command. It reports a mistake to stderr itself.
-func parse(name string, cmd command, args []string, stderr io.Writer) (*input, error) {
+func parse(name string, cmd *command, args []string, stderr io.Writer) (*input, error) {
 	given := &input{values: map[protoreflect.FieldDescriptor][]protoreflect.Value{}}
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -66,6 +66,9 @@ func parse(name string, cmd command, args []string, stderr io.Writer) (*input, e
 		})
 	}
 	flags.Usage = func() {
+		if cmd.summary != "" {
+			say(stderr, cmd.summary)
+		}
 		say(stderr, "Usage of "+name+":")
 		flags.PrintDefaults()
 		if len(cmd.jsonOnly) > 0 {
