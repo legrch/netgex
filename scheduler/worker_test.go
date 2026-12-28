@@ -710,6 +710,7 @@ type goexitOnError struct{ slog.Handler }
 
 func (goexitOnError) Enabled(context.Context, slog.Level) bool { return true }
 
+//nolint:gocritic // the interface takes a value
 func (goexitOnError) Handle(_ context.Context, record slog.Record) error {
 	if record.Level == slog.LevelError {
 		runtime.Goexit()
