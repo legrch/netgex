@@ -42,3 +42,16 @@ func Call(call func(), handle func(p any, stack []byte)) {
 		handle(nil, abnormalStack)
 	}
 }
+
+// Panic is a panic that Catch recovered.
+type Panic struct {
+	Value any    // nil for a panic(nil) under GODEBUG=panicnil=1
+	Stack []byte // of the goroutine at the panic
+}
+
+// Catch runs call and returns its panic, or nil if it returned. A runtime.Goexit in it is no
+// panic, and goes on.
+func Catch(call func()) (panicked *Panic) {
+	Call(call, func(value any, stack []byte) { panicked = &Panic{Value: value, Stack: stack} })
+	return panicked
+}

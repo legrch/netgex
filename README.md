@@ -24,7 +24,8 @@ This package offers a unified approach to create and manage various server compo
 
 - `server/` - Main server implementation
 - `service/` - Service registration interfaces
-- `scheduler/` - Periodic jobs and background workers that run as a server process
+- `worker/` - Background workers that work in passes and run as a server process, with no other library
+- `scheduler/` - Periodic jobs with locks, audit and metrics that run as a server process
 - `scheduler/pglock/` - Optional PostgreSQL advisory locks for scheduled jobs
 - `config/` - Configuration utilities
 - `clientaddr/` - The network address a call came from, for limits on callers without an account
@@ -1146,15 +1147,15 @@ before it goes on to the processes given before the worker. An error returned be
 that stops the server, so a failure that must not do so is handled in the function. One
 that returns nil has done its work, and the server goes on.
 
-`scheduler.Worker` is a process that works in passes, one at a time, and needs no loop of
+`worker.Worker` is a process that works in passes, one at a time, and needs no loop of
 yours. A periodic one waits for its next tick after every pass:
 
 ```go
-sweep := scheduler.NewPeriodic(scheduler.WorkerConfig{
+sweep := worker.NewPeriodic(worker.Config{
 	Name:      "sweep",
 	Interval:  time.Minute,
 	PassLimit: 20 * time.Second,
-	AfterPass: func(ctx context.Context, pass scheduler.PassResult) {
+	AfterPass: func(ctx context.Context, pass worker.Result) {
 		switch {
 		case pass.Ended && pass.Err == context.Canceled: // only the stop
 		case pass.Failures >= 3:
@@ -1174,7 +1175,7 @@ and would hide the real failure joined to it.
 A polling one goes straight on while a pass found work, and otherwise waits the interval:
 
 ```go
-outbox := scheduler.NewPolling(scheduler.WorkerConfig{
+outbox := worker.NewPolling(worker.Config{
 	Name:      "outbox",
 	Interval:  5 * time.Second,
 	End:       fence, // a second context that ends this worker
@@ -1185,10 +1186,11 @@ outbox := scheduler.NewPolling(scheduler.WorkerConfig{
 server.WithProcesses(sweep, outbox)
 ```
 
-- The first pass starts at once. The ticks of a periodic worker count from there, and those
-  that come during a pass are dropped. After a failure both kinds wait the whole interval,
-  which is at least `scheduler.MinInterval`, one millisecond, unless `Wake` is called, and
-  the ticks count from the pass that follows.
+- The first pass starts at once, or after `InitialDelay`, which `Wake` cuts short. The ticks
+  of a periodic worker count from that pass, and those that come during a pass are dropped.
+  After a failure both kinds wait the whole interval, which is at least
+  `worker.MinInterval`, one millisecond, unless `Wake` is called, and the ticks count from
+  the pass that follows.
 - `Wake` asks for a pass now, for example when new work was stored: a waiting worker starts
   it at once, and calls during a pass bring one more directly after it, however many come.
   Otherwise the ticks stay where they are.
@@ -1197,15 +1199,21 @@ server.WithProcesses(sweep, outbox)
   finish. Keep it shorter than the close timeout of the server. `End` always ends it at once.
 - An error never stops the server. One that `Terminal` accepts stops the worker alone.
 - `AfterPass` hears every pass, one that failed after the end too, with `Ended` set. The
-  worker logs only its start, its stop, a missing `AfterPass` and, without one, a panic that
-  `RecoverPanic` caught.
+  worker logs only its start, its stop, a missing `AfterPass` and a panic that `RecoverPanic`
+  caught.
 - A panic is not recovered and ends the program, as with `scheduler.Poll`. That of a
   scheduled job is logged, and the job runs again. With `RecoverPanic` a panic of a pass
-  is a failure like any other, a `*scheduler.PanicError` with the value and the stack, which
-  the worker logs itself if there is no `AfterPass`. A panic of `AfterPass` or `Terminal`
-  still ends the program.
+  is a failure like any other, a `*worker.PanicError`. The worker always logs it itself,
+  once, at Error with the stack, so `AfterPass` need not. The log and the text of the error
+  give an error of the Go runtime in full and of any other value only its type, because its
+  text may quote private data, and the logged stack leaves the arguments of the calls out.
+  `PanicError` has the value itself and the whole stack: take care where you write them.
+  A panic of `AfterPass` or `Terminal` still ends the program.
 - It takes no lock and runs on every replica. For a lock, cron, audit or metrics use a
   scheduled job.
+
+The package `worker` brings in no other library. The names it had in `scheduler`, such as
+`scheduler.NewPeriodic` and `scheduler.WorkerConfig`, still work and are deprecated.
 
 ### Scheduled jobs
 
@@ -1298,7 +1306,7 @@ The interval must be at least one millisecond. `Poll` runs on the caller's
 goroutine and returns nil when the context ends. It takes no lock, records no
 metrics and does not recover panics, so it suits work that every replica may
 poll because the step claims each item itself. As a process of the server, use
-`scheduler.NewPolling` instead. Use a `Scheduler` job with a
+`worker.NewPolling` instead. Use a `Scheduler` job with a
 `Locker` when only one replica may run the work.
 
 ## Examples

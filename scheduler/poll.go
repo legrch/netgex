@@ -3,19 +3,13 @@ package scheduler
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
+
+	"github.com/legrch/netgex/internal/loop"
 )
 
-// MinInterval is the shortest interval that Every, Poll and a Worker accept.
-const MinInterval = time.Millisecond
-
-func checkInterval(d time.Duration) error {
-	if d < MinInterval {
-		return fmt.Errorf("interval must be at least %s", MinInterval)
-	}
-	return nil
-}
+// MinInterval is the shortest interval that Every and Poll accept.
+const MinInterval = loop.MinInterval
 
 // Poll runs step until ctx ends and then returns nil. After a step that
 // reports work and no error it runs step again at once; after an idle or
@@ -32,13 +26,13 @@ func checkInterval(d time.Duration) error {
 // step itself claims its work, and use a Scheduler job when the work needs a
 // Locker.
 func Poll(ctx context.Context, interval time.Duration, step func(ctx context.Context) (worked bool, err error), onError func(error)) error {
-	if err := checkInterval(interval); err != nil {
+	if err := loop.CheckInterval(interval); err != nil {
 		return err
 	}
 	if step == nil {
 		return errors.New("step is required")
 	}
-	loop(ctx, nil, func(ctx context.Context) time.Duration {
+	loop.Run(ctx, nil, func(ctx context.Context) time.Duration {
 		worked, err := step(ctx)
 		if err != nil && onError != nil && !endedBy(ctx, err) {
 			onError(err)
@@ -49,26 +43,6 @@ func Poll(ctx context.Context, interval time.Duration, step func(ctx context.Con
 		return interval
 	})
 	return nil
-}
-
-// loop runs pass until ctx ends, and waits after each one for as long as it says, or until
-// it receives from wake, which may be nil.
-func loop(ctx context.Context, wake <-chan struct{}, pass func(ctx context.Context) (wait time.Duration)) {
-	for ctx.Err() == nil {
-		wait := pass(ctx)
-		if wait <= 0 {
-			continue
-		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-wake:
-			timer.Stop()
-		case <-timer.C:
-		}
-	}
 }
 
 // endedBy reports whether err is the end of ctx: ctx has ended and err is its

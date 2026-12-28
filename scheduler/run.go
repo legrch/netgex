@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/go-co-op/gocron/v2"
@@ -19,10 +20,13 @@ type runResult struct {
 type callbackResult struct {
 	result   runResult
 	duration time.Duration
-	panicked *PanicError // nil if the job did not panic
+	panicked *safe.Panic // nil if the job did not panic
 }
 
-var errJobExitedWithoutReturning = errors.New("job exited without returning")
+var (
+	errJobExitedWithoutReturning = errors.New("job exited without returning")
+	errPanicWithoutText          = errors.New("panic: a value that cannot be formatted")
+)
 
 const unlockTimeout = 5 * time.Second
 
@@ -149,7 +153,7 @@ func (s *Scheduler) invoke(ctx context.Context, job Job) (runResult, time.Durati
 	completed := make(chan callbackResult, 1)
 	go func() {
 		var result runResult
-		var panicked *PanicError
+		var panicked *safe.Panic
 		returned := false
 		var startedAt time.Time
 		defer func() {
@@ -157,7 +161,9 @@ func (s *Scheduler) invoke(ctx context.Context, job Job) (runResult, time.Durati
 			switch {
 			case panicked != nil:
 				// Its text is taken once: the value is the application's, and its methods may answer otherwise later.
-				result = runResult{status: RunStatusPanic, err: errors.New(panicked.Error())}
+				// They may also end the goroutine that asks, which must not be this one: the run waits for it.
+				result = runResult{status: RunStatusPanic, err: errPanicWithoutText}
+				safe.Log(func() { result.err = fmt.Errorf("panic: %v", panicked.Value) })
 			case !returned: // runtime.Goexit
 				result = runResult{status: RunStatusError, err: errJobExitedWithoutReturning}
 			case result.err != nil:
@@ -168,7 +174,7 @@ func (s *Scheduler) invoke(ctx context.Context, job Job) (runResult, time.Durati
 			completed <- callbackResult{result: result, duration: duration, panicked: panicked}
 		}()
 		startedAt = time.Now()
-		panicked = catchPanic(func() { result.details, result.err = job.Fn(ctx) })
+		panicked = safe.Catch(func() { result.details, result.err = job.Fn(ctx) })
 		returned = true
 	}()
 	completion := <-completed

@@ -42,3 +42,11 @@ func TestCall_GoexitGoesOn(t *testing.T) {
 	assert.False(t, handled)
 	assert.False(t, returned)
 }
+
+func TestCatch(t *testing.T) {
+	assert.Nil(t, Catch(func() {}))
+
+	got := Catch(func() { panic("boom") })
+	assert.Equal(t, "boom", got.Value)
+	assert.Contains(t, string(got.Stack), "call_test.go", "the stack is not that of the panic")
+}
