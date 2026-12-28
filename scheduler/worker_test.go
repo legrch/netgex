@@ -76,6 +76,40 @@ func TestWorker_PeriodicWaitsForItsNextTick(t *testing.T) {
 	})
 }
 
+func TestUntilNextTick(t *testing.T) {
+	origin := time.Now()
+	for _, tt := range []struct{ sinceOrigin, want time.Duration }{
+		{0, time.Minute},
+		{time.Second, 59 * time.Second},
+		{time.Minute - 1, 1},
+		{time.Minute, time.Minute}, // a tick that is now is not after now
+		{time.Minute + 1, time.Minute - 1},
+		{10*time.Minute + 20*time.Second, 40 * time.Second},
+	} {
+		assert.Equal(t, tt.want, untilNextTick(origin, origin.Add(tt.sinceOrigin), time.Minute), "%s after the origin", tt.sinceOrigin)
+	}
+}
+
+// Every pass starts late, here by the second that End takes to answer, and the delays do
+// not add up. The first pass after a failure begins new ticks.
+func TestWorker_DelaysDoNotAddUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		end := errHook{t.Context(), func() { time.Sleep(time.Second) }}
+		r := startWorker(t.Context(), false, WorkerConfig{End: end}, func(_ context.Context, n int) (bool, error) {
+			if n == 3 {
+				time.Sleep(10 * time.Second)
+				return false, errPass
+			}
+			return false, nil
+		})
+		r.stopAfter(t, 330*time.Second)
+		assert.Equal(t, []time.Duration{
+			time.Second, 62 * time.Second, 122 * time.Second, // ticks at 1s, 61s and 121s
+			194 * time.Second, 255 * time.Second, 315 * time.Second, // failed at 133s: ticks at 194s, 254s and 314s
+		}, r.starts)
+	})
+}
+
 func TestWorker_PollingGoesOnWhileThereIsWork(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := startWorker(t.Context(), true, WorkerConfig{}, func(_ context.Context, n int) (bool, error) {

@@ -182,12 +182,15 @@ func (w *Worker) work(server, stop context.Context) {
 		w.logger.Warn("worker has no AfterPass: nobody hears of its failures")
 	}
 	terminal := false
+	var origin time.Time // of the ticks; zero until a pass sets it
 	loop(ctx, func(ctx context.Context) time.Duration {
-		startedAt := time.Now()
 		// The one place that admits a pass. From here on it is under way: an end reaches it
 		// through its context, and Shutdown waits for it.
 		if ended() {
 			return 0
+		}
+		if origin.IsZero() {
+			origin = time.Now()
 		}
 		worked, err := w.runPass(ctx)
 		terminal = w.report(ctx, err, ended())
@@ -196,16 +199,24 @@ func (w *Worker) work(server, stop context.Context) {
 			cancel(nil)
 			return 0
 		case err != nil:
+			origin = time.Time{}
 			return w.cfg.Interval
 		case worked:
 			return 0
 		case w.mode == modePeriodic:
-			return w.cfg.Interval - time.Since(startedAt)%w.cfg.Interval
+			return untilNextTick(origin, time.Now(), w.cfg.Interval)
 		default:
 			return w.cfg.Interval
 		}
 	})
 	w.logger.Info("worker stopped", "reason", stopReason(terminal, server.Err() != nil || stop.Err() != nil))
+}
+
+// untilNextTick is the time from now to the first tick after it. The ticks come at every
+// interval from origin on, whenever the passes between them really started, so that the
+// delays of the timers do not add up.
+func untilNextTick(origin, now time.Time, interval time.Duration) time.Duration {
+	return interval - now.Sub(origin)%interval
 }
 
 func (w *Worker) runPass(ctx context.Context) (worked bool, err error) {
