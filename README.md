@@ -24,7 +24,7 @@ This package offers a unified approach to create and manage various server compo
 
 - `server/` - Main server implementation
 - `service/` - Service registration interfaces
-- `scheduler/` - Periodic jobs that run as a server process
+- `scheduler/` - Periodic jobs and background workers that run as a server process
 - `scheduler/pglock/` - Optional PostgreSQL advisory locks for scheduled jobs
 - `config/` - Configuration utilities
 - `clientaddr/` - The network address a call came from, for limits on callers without an account
@@ -799,7 +799,9 @@ judges the result when the chain returns. A call whose server budget fired
 answers `DeadlineExceeded`, whatever the handler returned after it. A caller
 that needs a bound on response time sets its own deadline. With `KeepStatus` an
 error that is itself a gRPC status is kept, so a deliberate `Unavailable` with a
-retry delay still reaches the caller.
+retry delay still reaches the caller. With `KeepAnswer` a response returned
+without an error is delivered although the budget has fired: the work is done, and
+the response may hold the only copy of what it made, such as a secret.
 
 The policy runs after outer recovery and request logging, before application
 interceptors in the gRPC chain. A single `grpc.UnaryInterceptor` or
@@ -1134,8 +1136,8 @@ server.WithProcesses(yourCustomProcess)
 `server.NewWorker` makes a process of one function:
 
 ```go
-server.WithProcesses(server.NewWorker("outbox", func(ctx context.Context) error {
-	return scheduler.Poll(ctx, 5*time.Second, sendNext, logFailure)
+server.WithProcesses(server.NewWorker("consumer", func(ctx context.Context) error {
+	return consumer.Run(ctx)
 }))
 ```
 
@@ -1143,6 +1145,56 @@ The context ends when the server begins to stop, and the stop waits for the func
 before it goes on to the processes given before the worker. An error returned before
 that stops the server, so a failure that must not do so is handled in the function. One
 that returns nil has done its work, and the server goes on.
+
+`scheduler.Worker` is a process that works in passes, one at a time, and needs no loop of
+yours. A periodic one waits for its next tick after every pass:
+
+```go
+sweep := scheduler.NewPeriodic(scheduler.WorkerConfig{
+	Name:      "sweep",
+	Interval:  time.Minute,
+	PassLimit: 20 * time.Second,
+	AfterPass: func(ctx context.Context, pass scheduler.PassResult) {
+		switch {
+		case pass.Ended && pass.Err == context.Canceled: // only the stop
+		case pass.Failures >= 3:
+			logger.ErrorContext(ctx, "sweep keeps failing", "failures", pass.Failures, "error", pass.Err)
+		case pass.Err != nil:
+			logger.WarnContext(ctx, "sweep failed", "error", pass.Err)
+		case pass.Recovered:
+			logger.InfoContext(ctx, "sweep works again")
+		}
+	},
+}, store.DeleteExpired) // func(ctx context.Context) error
+```
+
+The example compares with `==` because `errors.Is` also finds the stop in a joined error,
+and would hide the real failure joined to it.
+
+A polling one goes straight on while a pass found work, and otherwise waits the interval:
+
+```go
+outbox := scheduler.NewPolling(scheduler.WorkerConfig{
+	Name:      "outbox",
+	Interval:  5 * time.Second,
+	End:       fence, // a second context that ends this worker
+	Terminal:  func(err error) bool { return errors.Is(err, errSchemaTooNew) },
+	AfterPass: report,
+}, queue.SendNext) // func(ctx context.Context) (worked bool, err error)
+
+server.WithProcesses(sweep, outbox)
+```
+
+- The first pass starts at once. The ticks of a periodic worker count from there, and those
+  that come during a pass are dropped. After a failure both kinds wait the whole interval,
+  which is at least `scheduler.MinInterval`, one millisecond.
+- An error never stops the server. One that `Terminal` accepts stops the worker alone.
+- `AfterPass` hears every pass, one that failed after the end too, with `Ended` set. The
+  worker logs only its start, its stop and a missing `AfterPass`.
+- A panic is not recovered and ends the program, as with `scheduler.Poll`. That of a
+  scheduled job is logged, and the job runs again.
+- It takes no lock and runs on every replica. For a lock, cron, audit or metrics use a
+  scheduled job.
 
 ### Scheduled jobs
 
@@ -1234,7 +1286,8 @@ err := scheduler.Poll(ctx, 5*time.Second, func(ctx context.Context) (bool, error
 The interval must be at least one millisecond. `Poll` runs on the caller's
 goroutine and returns nil when the context ends. It takes no lock, records no
 metrics and does not recover panics, so it suits work that every replica may
-poll because the step claims each item itself. Use a `Scheduler` job with a
+poll because the step claims each item itself. As a process of the server, use
+`scheduler.NewPolling` instead. Use a `Scheduler` job with a
 `Locker` when only one replica may run the work.
 
 ## Examples

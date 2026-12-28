@@ -2,7 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/go-co-op/gocron/v2"
@@ -26,16 +25,11 @@ func Cron(expr string) Schedule {
 	}}
 }
 
-// Every creates a fixed-duration schedule. Intervals must be at least 1ms.
+// Every creates a fixed-duration schedule. Intervals must be at least MinInterval.
 func Every(d time.Duration) Schedule {
 	return Schedule{build: func() (gocron.JobDefinition, []gocron.JobOption) {
 		return gocron.DurationJob(d), nil
-	}, validate: func(*time.Location, time.Time) error {
-		if d < time.Millisecond {
-			return errors.New("interval must be at least 1ms")
-		}
-		return nil
-	}}
+	}, validate: func(*time.Location, time.Time) error { return checkInterval(d) }}
 }
 
 // Job describes a periodic task. Each field is copied when AddJob is called.

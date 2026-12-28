@@ -23,6 +23,13 @@ take its place. A contract that has the old one has to be changed.
 - `rpc.Command` and `rpc.Tool` read the names for `rpc.Bind`.
 - `rpc.CheckOptions` refuses two methods with the same command or the same tool.
 - `transports/cli` shows the summary of a command in its help and in the list of commands.
+- `server.DeadlinePolicy.KeepAnswer` delivers the response of a unary call that succeeded after its server deadline.
+  Without it such a call still answers `DeadlineExceeded`.
+- `scheduler.Worker`: a background job as a process of the server, with no loop of its own. `scheduler.NewPeriodic`
+  waits for the next tick after every pass, and `scheduler.NewPolling` goes straight on while a pass finds work. A
+  limit for one pass, a second context that ends the worker and errors that stop it alone are settings, and one
+  callback hears the result of every pass.
+- `scheduler.MinInterval` is the shortest interval that `Every`, `Poll` and a worker accept, one millisecond as before.
 
 ### Changed
 - `transports/cli`, `transports/mcp` and `transports/schedule` refuse a method that has options of netgex and not theirs.

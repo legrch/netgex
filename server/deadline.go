@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	"google.golang.org/grpc"
@@ -23,8 +24,8 @@ var errBudget = errors.New("server deadline budget exceeded")
 // The budget starts when the deadline interceptor is entered and works by cooperative
 // cancellation: handlers see the bounded context end, and the server judges the result
 // when the chain returns. A call whose server budget fired answers DeadlineExceeded,
-// whatever the handler returned after it, unless KeepStatus is set. A caller that needs a
-// bound on response time sets its own deadline.
+// whatever the handler returned after it, unless KeepStatus or KeepAnswer is set. A caller
+// that needs a bound on response time sets its own deadline.
 type DeadlinePolicy struct {
 	Unary time.Duration // Default for unary calls. Zero adds no deadline.
 
@@ -35,8 +36,17 @@ type DeadlinePolicy struct {
 	// KeepStatus keeps an error of the chain that is itself a gRPC status, one with a
 	// GRPCStatus method, when the budget has fired: a deliberate answer, such as an
 	// Unavailable with a retry delay, reaches the caller. A status wrapped with %w, any
-	// other error and a success still answer DeadlineExceeded.
+	// other error still answer DeadlineExceeded, and so does a success without KeepAnswer.
 	KeepStatus bool
+
+	// KeepAnswer delivers the response of a chain that returned one without an error after
+	// the budget had fired: the work is done, and the response may hold the only copy of
+	// what it made, such as a secret. The context of the handler still ends with the budget,
+	// so one that returns the error of its context answers DeadlineExceeded, and a caller
+	// whose own deadline is over no longer gets the response. A success without a response
+	// (nil, or a nil pointer) answers DeadlineExceeded. Streaming calls are as without it:
+	// they get no deadline from this policy, so there is no late answer to keep.
+	KeepAnswer bool
 }
 
 func (p DeadlinePolicy) validate() error {
@@ -67,8 +77,11 @@ func (p DeadlinePolicy) unary(ctx context.Context, req any, info *grpc.UnaryServ
 	defer cancel()
 	resp, err := handler(budgetCtx, req)
 	// Once the server's own budget has fired the call has failed, whatever the handler
-	// returned after it. The caller's cancellation, if it came first, is not the budget.
+	// returned after it, except for what the policy keeps. The caller's cancellation, if it came first, is not the budget.
 	if errors.Is(context.Cause(budgetCtx), errBudget) {
+		if p.KeepAnswer && err == nil && hasResponse(resp) {
+			return resp, nil
+		}
 		if p.KeepStatus {
 			if kept, ok := errmap.KeepStatus(err); ok {
 				return nil, kept
@@ -79,4 +92,11 @@ func (p DeadlinePolicy) unary(ctx context.Context, req any, info *grpc.UnaryServ
 		return nil, context.DeadlineExceeded
 	}
 	return resp, err
+}
+
+// hasResponse reports whether resp is there to be sent: a nil pointer in the interface,
+// such as (*Reply)(nil), is none.
+func hasResponse(resp any) bool {
+	v := reflect.ValueOf(resp)
+	return v.IsValid() && (v.Kind() != reflect.Pointer || !v.IsNil())
 }
