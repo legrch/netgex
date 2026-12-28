@@ -1,5 +1,7 @@
-// Package scheduler runs periodic singleton jobs using gocron, and polling
-// loops with Poll. A Scheduler can be passed directly to server.WithProcesses.
+// Package scheduler runs the background work of a program. A Scheduler runs jobs on
+// a schedule using gocron, with locks, audit and metrics. A Worker is one job without
+// them that works in passes, periodic or polling. Both can be passed directly to
+// server.WithProcesses. Poll is the bare polling loop.
 package scheduler
 
 import (

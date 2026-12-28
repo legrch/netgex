@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `server.DeadlinePolicy.KeepAnswer` delivers the response of a unary call that succeeded after its server deadline.
   Without it such a call still answers `DeadlineExceeded`.
+- `scheduler.Worker`: a background job as a process of the server, with no loop of its own. `scheduler.NewPeriodic`
+  waits for the next tick after every pass, and `scheduler.NewPolling` goes straight on while a pass finds work. A
+  limit for one pass, a second context that ends the worker and errors that stop it alone are settings, and one
+  callback hears the result of every pass.
+- `scheduler.MinInterval` is the shortest interval that `Every`, `Poll` and a worker accept, one millisecond as before.
 
 ## [1.13.0] - 2026-12-27
 
