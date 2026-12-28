@@ -38,7 +38,7 @@ func Poll(ctx context.Context, interval time.Duration, step func(ctx context.Con
 	if step == nil {
 		return errors.New("step is required")
 	}
-	loop(ctx, func(ctx context.Context) time.Duration {
+	loop(ctx, nil, func(ctx context.Context) time.Duration {
 		worked, err := step(ctx)
 		if err != nil && onError != nil && !endedBy(ctx, err) {
 			onError(err)
@@ -51,8 +51,9 @@ func Poll(ctx context.Context, interval time.Duration, step func(ctx context.Con
 	return nil
 }
 
-// loop runs pass until ctx ends, and waits after each one for as long as it says.
-func loop(ctx context.Context, pass func(ctx context.Context) (wait time.Duration)) {
+// loop runs pass until ctx ends, and waits after each one for as long as it says, or until
+// it receives from wake, which may be nil.
+func loop(ctx context.Context, wake <-chan struct{}, pass func(ctx context.Context) (wait time.Duration)) {
 	for ctx.Err() == nil {
 		wait := pass(ctx)
 		if wait <= 0 {
@@ -63,6 +64,8 @@ func loop(ctx context.Context, pass func(ctx context.Context) (wait time.Duratio
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-wake:
+			timer.Stop()
 		case <-timer.C:
 		}
 	}
