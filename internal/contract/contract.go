@@ -10,37 +10,90 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
 
 	netgexpb "github.com/legrch/netgex/proto/netgex/api"
 )
 
 // CLI returns the option netgex.api.cli of a method, or nil.
 func CLI(method protoreflect.MethodDescriptor) *netgexpb.Cli {
-	if !has(method, netgexpb.E_Cli) {
-		return nil
-	}
-	option, _ := proto.GetExtension(method.Options(), netgexpb.E_Cli).(*netgexpb.Cli)
+	option, _ := get(method, netgexpb.E_Cli).(*netgexpb.Cli)
 	return option
 }
 
 // MCP returns the option netgex.api.mcp of a method, or nil.
 func MCP(method protoreflect.MethodDescriptor) *netgexpb.Mcp {
-	if !has(method, netgexpb.E_Mcp) {
-		return nil
-	}
-	option, _ := proto.GetExtension(method.Options(), netgexpb.E_Mcp).(*netgexpb.Mcp)
+	option, _ := get(method, netgexpb.E_Mcp).(*netgexpb.Mcp)
 	return option
 }
 
-// IsInternal reports whether a method has the option netgex.api.internal.
-func IsInternal(method protoreflect.MethodDescriptor) bool { return has(method, netgexpb.E_Internal) }
+// IsInternal reports whether a method has the option netgex.api.internal. A method whose
+// options cannot be read counts as one: Check refuses it, and whoever does not ask Check
+// must not open it.
+func IsInternal(method protoreflect.MethodDescriptor) bool {
+	options, err := read(method)
+	return err != nil || proto.HasExtension(options, netgexpb.E_Internal)
+}
 
 func has(method protoreflect.MethodDescriptor, option protoreflect.ExtensionType) bool {
-	return method != nil && proto.HasExtension(method.Options(), option)
+	options, err := read(method)
+	return err == nil && proto.HasExtension(options, option)
+}
+
+func get(method protoreflect.MethodDescriptor, option protoreflect.ExtensionType) any {
+	if !has(method, option) {
+		return nil
+	}
+	options, _ := read(method)
+	return proto.GetExtension(options, option)
+}
+
+// read returns the options of a method with the extensions as this package knows them. A
+// contract loaded at run time, from a descriptor set or from another program, can have
+// them as unknown fields or as dynamic messages: those are decoded again.
+func read(method protoreflect.MethodDescriptor) (*descriptorpb.MethodOptions, error) {
+	if method == nil {
+		return nil, nil //nolint:nilnil // no method has no options
+	}
+	options, ok := method.Options().(*descriptorpb.MethodOptions)
+	if !ok || options == nil {
+		return nil, nil //nolint:nilnil // no options
+	}
+	if known(options) {
+		return options, nil
+	}
+	wire, err := proto.MarshalOptions{AllowPartial: true}.Marshal(options)
+	if err != nil {
+		return nil, fmt.Errorf("%s has options that cannot be read: %w", Procedure(method), err)
+	}
+	decoded := new(descriptorpb.MethodOptions)
+	if err := (proto.UnmarshalOptions{AllowPartial: true}).Unmarshal(wire, decoded); err != nil {
+		return nil, fmt.Errorf("%s has options that cannot be read: %w", Procedure(method), err)
+	}
+	return decoded, nil
+}
+
+func known(options *descriptorpb.MethodOptions) bool {
+	if len(options.ProtoReflect().GetUnknown()) > 0 {
+		return false
+	}
+	generated := true
+	options.ProtoReflect().Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
+		if field.IsExtension() && field.Message() != nil && !field.IsList() && !field.IsMap() {
+			_, dynamic := value.Message().Interface().(*dynamicpb.Message)
+			generated = !dynamic
+		}
+		return generated
+	})
+	return generated
 }
 
 // Check fails, naming the method, when its options are wrong or contradict each other.
 func Check(method protoreflect.MethodDescriptor) error {
+	if _, err := read(method); err != nil {
+		return err
+	}
 	if option := CLI(method); option != nil && !IsCommand(option.GetCommand()) {
 		return fmt.Errorf("%s has the command %q, which is not a command name", Procedure(method), option.GetCommand())
 	}
