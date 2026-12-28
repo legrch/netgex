@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `server.DeadlinePolicy.KeepAnswer` delivers the response of a unary call that succeeded after its server deadline.
+  Without it such a call still answers `DeadlineExceeded`.
+
 ## [1.13.0] - 2026-12-27
 
 ### Added

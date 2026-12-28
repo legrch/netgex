@@ -191,6 +191,30 @@ func TestDeadlinePolicyKeepStatus(t *testing.T) {
 	}
 }
 
+// With KeepAnswer the response of a call that succeeded after the budget is on the wire,
+// and a caller whose own deadline is shorter still gives up at it.
+func TestDeadlinePolicyKeepAnswer(t *testing.T) {
+	policy := server.DeadlinePolicy{Unary: 40 * time.Millisecond, KeepAnswer: true}
+	late := func(ctx context.Context) error { <-ctx.Done(); return nil }
+
+	t.Run("late success", func(t *testing.T) {
+		r := start(t, server.WithDeadlines(policy), server.WithErrorMapper(server.ErrorMapperConfig{}),
+			server.WithServices(deadlineService{handle: late}))
+		require.NoError(t, invokeDeadlineUnary(t, dial(t, r.grpcAddress), deadlineTestCallContext(t)))
+		require.NoError(t, r.stop(t))
+	})
+
+	t.Run("shorter deadline of the caller", func(t *testing.T) {
+		policy.Unary = time.Minute
+		r := start(t, server.WithDeadlines(policy), server.WithServices(deadlineService{handle: late}))
+		ctx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+		defer cancel()
+		err := invokeDeadlineUnary(t, dial(t, r.grpcAddress), ctx)
+		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+		require.NoError(t, r.stop(t))
+	})
+}
+
 // noStatusError has the method of a status error and no status. It counts in reads,
 // when it has one, how often it was asked.
 type noStatusError struct {

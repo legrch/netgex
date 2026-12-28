@@ -790,7 +790,9 @@ judges the result when the chain returns. A call whose server budget fired
 answers `DeadlineExceeded`, whatever the handler returned after it. A caller
 that needs a bound on response time sets its own deadline. With `KeepStatus` an
 error that is itself a gRPC status is kept, so a deliberate `Unavailable` with a
-retry delay still reaches the caller.
+retry delay still reaches the caller. With `KeepAnswer` a response returned
+without an error is delivered although the budget has fired: the work is done, and
+the response may hold the only copy of what it made, such as a secret.
 
 The policy runs after outer recovery and request logging, before application
 interceptors in the gRPC chain. A single `grpc.UnaryInterceptor` or
