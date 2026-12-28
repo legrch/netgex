@@ -1082,3 +1082,12 @@ func (a *failingAudit) LogStart(context.Context, string, time.Time) (int64, erro
 func (*failingAudit) LogFinish(context.Context, int64, RunStatus, int64, string, any) error {
 	return errors.New("finish failed")
 }
+
+// Under this setting recover returns nil for it, as it does for runtime.Goexit.
+func TestPanicWithNilIsAPanic(t *testing.T) {
+	t.Setenv("GODEBUG", "panicnil=1")
+	s := testScheduler(t, testkit.QuietLogger())
+	result, _ := s.invoke(t.Context(), Job{Name: "nil", Fn: func(context.Context) (any, error) { panic(nil) }})
+	assert.Equal(t, RunStatusPanic, result.status)
+	assert.EqualError(t, result.err, "panic: <nil>")
+}

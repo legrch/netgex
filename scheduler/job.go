@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/go-co-op/gocron/v2"
+
+	"github.com/legrch/netgex/internal/loop"
 )
 
 // JobFunc runs one iteration of a job and returns optional audit details.
@@ -29,7 +31,7 @@ func Cron(expr string) Schedule {
 func Every(d time.Duration) Schedule {
 	return Schedule{build: func() (gocron.JobDefinition, []gocron.JobOption) {
 		return gocron.DurationJob(d), nil
-	}, validate: func(*time.Location, time.Time) error { return checkInterval(d) }}
+	}, validate: func(*time.Location, time.Time) error { return loop.CheckInterval(d) }}
 }
 
 // Job describes a periodic task. Each field is copied when AddJob is called.

@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-28
+
+### Added
+- The package `worker` with the worker that was in `scheduler`: `worker.NewPeriodic`, `worker.NewPolling`,
+  `worker.Worker`, `worker.Config`, `worker.Result`, `worker.PanicError` and `worker.MinInterval`. It brings in no other
+  library, so a program that needs only a worker no longer gets gocron and Prometheus with it.
+- `worker.Config.InitialDelay` is the wait before the first pass. `Wake` cuts it short, and a stop ends it with no pass
+  made. The ticks of a periodic worker count from the first pass on. Without it the first pass starts at once, as before.
+
+### Changed
+- A worker with `RecoverPanic` logs every panic of a pass itself, once, as `pass panicked` at Error with the failures in a
+  row and the stack. Before it did so only without `AfterPass`. An `AfterPass` that logs the panic too now makes a second
+  line of it.
+- The text of a `PanicError`, and the log of the worker, give a `runtime.Error` in full and of any other value only the
+  type, as in `panic: a value of type string`, because its text may quote private data. `PanicError.Value` still has the
+  value. The jobs of a `scheduler.Scheduler` are logged and audited as before.
+- The log of a worker says `component=worker`. It was `component=scheduler`.
+
+### Deprecated
+- `scheduler.Worker`, `WorkerConfig`, `PassResult`, `PanicError`, `NewPeriodic` and `NewPolling` are other names of what is
+  in `worker` now. Programs that use them compile unchanged.
+
 ## [1.15.0] - 2026-12-28
 
 ### Added

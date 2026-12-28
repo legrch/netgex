@@ -19,7 +19,7 @@ type Worker struct {
 var _ Process = (*Worker)(nil)
 
 // NewWorker returns a Process that runs a function in the background. For one that works
-// in passes there is scheduler.Worker. The context of the function has the values of the
+// in passes there is worker.Worker. The context of the function has the values of the
 // one given to the server's Run and ends when the server begins to stop.
 //
 // An error the function returns before that stops the whole server: handle in the
