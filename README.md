@@ -1147,7 +1147,7 @@ sweep := scheduler.NewPeriodic(scheduler.WorkerConfig{
 	PassLimit: 20 * time.Second,
 	AfterPass: func(ctx context.Context, pass scheduler.PassResult) {
 		switch {
-		case pass.Ended && errors.Is(pass.Err, context.Canceled): // only the stop
+		case pass.Ended && pass.Err == context.Canceled: // only the stop
 		case pass.Failures >= 3:
 			logger.ErrorContext(ctx, "sweep keeps failing", "failures", pass.Failures, "error", pass.Err)
 		case pass.Err != nil:
@@ -1158,6 +1158,9 @@ sweep := scheduler.NewPeriodic(scheduler.WorkerConfig{
 	},
 }, store.DeleteExpired) // func(ctx context.Context) error
 ```
+
+The example compares with `==` because `errors.Is` also finds the stop in a joined error,
+and would hide the real failure joined to it.
 
 A polling one goes straight on while a pass found work, and otherwise waits the interval:
 

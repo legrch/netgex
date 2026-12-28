@@ -58,8 +58,8 @@ type PassResult struct {
 	Recovered bool
 
 	// Ended says that the worker had been told to stop when the pass returned. An error is
-	// then often only the end of the context, but it may be one that matters: compare it with
-	// context.Canceled and context.Cause of the context of AfterPass.
+	// then often only the end of the context, but it may be one that matters. Compare it with
+	// context.Canceled by ==: errors.Is also finds that in an error joined to a real failure.
 	Ended bool
 
 	// Terminal says that WorkerConfig.Terminal took Err for one that ends the worker.
