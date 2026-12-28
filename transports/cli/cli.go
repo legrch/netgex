@@ -1,9 +1,9 @@
 // Package cli runs unary methods, such as those of a connect.Server, as commands
 // of a program.
 //
-// The name of a command is the key of the map the application gives, not a name
-// this package reads in the contract. A contract that names a method "chat.read"
-// gets the command "chat read" from the function given to rpc.Bind.
+// The name of a command is the key of the map the application gives. rpc.Command reads it
+// in the option netgex.api.cli of the contract, and a function of your own given to
+// rpc.Bind can take it from elsewhere. The summary in that option is shown in the help.
 //
 // The fields of a request are flags, and FILE in --request-file FILE is the whole
 // request in protobuf JSON, for what a flag cannot express. Other processes can see
@@ -33,7 +33,6 @@ import (
 
 	"github.com/legrch/netgex/errx"
 	"github.com/legrch/netgex/internal/contract"
-	rpcv1 "github.com/legrch/netgex/proto/netgex/rpc/v1"
 	"github.com/legrch/netgex/rpc"
 )
 
@@ -90,6 +89,7 @@ type Commands struct {
 // command is a method with the ways its request can be given.
 type command struct {
 	Method
+	summary  string // of the contract, or empty
 	flags    []protoreflect.FieldDescriptor
 	jsonOnly []protoreflect.FieldDescriptor // the fields that cannot be flags
 	json     bool                           // whether the command has the flag requestFile
@@ -121,21 +121,20 @@ func New(methods map[string]rpc.Method) (*Commands, error) {
 
 // NewMethods is New for methods that are not all on a connect.Server of this
 // process, such as one that a running program owns the state of. Both fail for a method
-// whose option netgex.rpc.v1.method does not list CLI, whatever its name comes from.
+// that has options of netgex.api and not cli, whatever its name comes from.
 func NewMethods(methods map[string]Method) (*Commands, error) {
 	c := &Commands{methods: make(map[string]command, len(methods)), names: slices.Sorted(maps.Keys(methods))}
 	for name, method := range methods {
-		words := strings.Fields(name)
-		if len(words) == 0 || strings.Join(words, " ") != name || strings.HasPrefix(name, "-") || strings.Contains(name, " -") {
+		if !contract.IsCommand(name) {
 			return nil, fmt.Errorf("cli: %q is not a command name", name)
 		}
 		if method == nil || method.Descriptor() == nil {
 			return nil, fmt.Errorf("cli: the method of %q is not bound", name)
 		}
-		if err := contract.CheckTransport(method.Descriptor(), rpcv1.Transport_TRANSPORT_CLI); err != nil {
+		if err := contract.CheckCLI(method.Descriptor()); err != nil {
 			return nil, fmt.Errorf("cli: %w", err)
 		}
-		cmd := command{Method: method, json: true}
+		cmd := command{Method: method, json: true, summary: contract.CLI(method.Descriptor()).GetSummary()}
 		fields := method.Descriptor().Input().Fields()
 		for i := range fields.Len() {
 			field := fields.Get(i)
@@ -181,12 +180,16 @@ func (c *Commands) RunWithInput(ctx context.Context, args []string, stdin io.Rea
 	if !ok {
 		say(stderr, "unknown command, expected one of:")
 		for _, name := range c.names {
-			say(stderr, "  "+name)
+			line := "  " + name
+			if summary := c.methods[name].summary; summary != "" {
+				line += ": " + summary
+			}
+			say(stderr, line)
 		}
 		return Usage
 	}
 	cmd := c.methods[name]
-	given, err := parse(name, cmd, args[len(strings.Fields(name)):], stderr)
+	given, err := parse(name, &cmd, args[len(strings.Fields(name)):], stderr)
 	switch {
 	case errors.Is(err, flag.ErrHelp):
 		return OK

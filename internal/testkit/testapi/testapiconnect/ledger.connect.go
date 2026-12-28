@@ -64,11 +64,11 @@ var (
 
 // LedgerClient is a client for the netgex.testapi.v1.Ledger service.
 type LedgerClient interface {
-	// Balance opens on several transports.
+	// Balance is a command and a tool as well.
 	Balance(context.Context, *testapi.BalanceRequest) (*testapi.BalanceResponse, error)
-	// Audit is for the other modules of the process.
+	// Audit is for the own services and a schedule.
 	Audit(context.Context, *testapi.BalanceRequest) (*testapi.BalanceResponse, error)
-	// Post works in the transaction of its caller.
+	// Post is for the own services.
 	Post(context.Context, *testapi.PostRequest) (*testapi.BalanceResponse, error)
 }
 
@@ -80,11 +80,11 @@ func NewLedgerClient(client *connect.Client) LedgerClient {
 
 // LedgerHandler is an implementation of the netgex.testapi.v1.Ledger service.
 type LedgerHandler interface {
-	// Balance opens on several transports.
+	// Balance is a command and a tool as well.
 	Balance(context.Context, *testapi.BalanceRequest) (*testapi.BalanceResponse, error)
-	// Audit is for the other modules of the process.
+	// Audit is for the own services and a schedule.
 	Audit(context.Context, *testapi.BalanceRequest) (*testapi.BalanceResponse, error)
-	// Post works in the transaction of its caller.
+	// Post is for the own services.
 	Post(context.Context, *testapi.PostRequest) (*testapi.BalanceResponse, error)
 }
 
@@ -198,7 +198,7 @@ var (
 
 // OrdersClient is a client for the netgex.testapi.v1.Orders service.
 type OrdersClient interface {
-	// Place posts the price of an order to the ledger in one transaction.
+	// Place posts the price of an order to the ledger.
 	Place(context.Context, *testapi.OrderRequest) (*testapi.OrderResponse, error)
 	// Describe says what an order is.
 	Describe(context.Context, *testapi.OrderRequest) (*testapi.OrderResponse, error)
@@ -212,7 +212,7 @@ func NewOrdersClient(client *connect.Client) OrdersClient {
 
 // OrdersHandler is an implementation of the netgex.testapi.v1.Orders service.
 type OrdersHandler interface {
-	// Place posts the price of an order to the ledger in one transaction.
+	// Place posts the price of an order to the ledger.
 	Place(context.Context, *testapi.OrderRequest) (*testapi.OrderResponse, error)
 	// Describe says what an order is.
 	Describe(context.Context, *testapi.OrderRequest) (*testapi.OrderResponse, error)

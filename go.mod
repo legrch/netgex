@@ -2,6 +2,9 @@ module github.com/legrch/netgex
 
 go 1.27.0
 
+// Its option netgex.rpc.v1.method became the options of netgex.api, one for each way in.
+retract v1.13.0
+
 require (
 	connectrpc.com/connect/v2 v2.2.0
 	github.com/go-co-op/gocron/v2 v2.21.2

@@ -10,7 +10,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/legrch/netgex/internal/contract"
-	rpcv1 "github.com/legrch/netgex/proto/netgex/rpc/v1"
 	"github.com/legrch/netgex/rpc"
 	"github.com/legrch/netgex/scheduler"
 )
@@ -34,15 +33,15 @@ const Protocol = "schedule"
 //
 // The error of the method comes back to the scheduler as it is, which logs it with
 // its private text. The response is dropped: a method that has something to record
-// records it itself. Func fails when method is not bound, when its option
-// netgex.rpc.v1.method does not list SCHEDULE, and when request is not a request of it;
-// treat that as fatal.
+// records it itself. Func fails when method is not bound, when it has
+// options of netgex.api and not schedule, and when request is not a request of it; treat
+// that as fatal.
 func Func(method rpc.Method, request proto.Message) (scheduler.JobFunc, error) {
 	desc := method.Descriptor()
 	if desc == nil {
 		return nil, errors.New("schedule: the method is not bound")
 	}
-	if err := contract.CheckTransport(desc, rpcv1.Transport_TRANSPORT_SCHEDULE); err != nil {
+	if err := contract.CheckSchedule(desc); err != nil {
 		return nil, fmt.Errorf("schedule: %w", err)
 	}
 	if request == nil || !request.ProtoReflect().IsValid() {

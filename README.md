@@ -36,10 +36,10 @@ This package offers a unified approach to create and manage various server compo
 - `transports/` - The methods of a `connect.Server` on other transports:
   - `cli/` - as commands of a program
   - `grpc/` - on a gRPC server and, through grpc-gateway, on HTTP
-  - `inproc/` - for the other modules of the process
+  - `inproc/` - for the other modules of the process; deprecated
   - `mcp/` - as tools of an assistant
   - `schedule/` - as scheduled jobs
-- `proto/` - The option with which a contract says where its methods open
+- `proto/` - The options with which a contract says how its methods open
 - `interceptors/` - Optional interceptors for a `connect.Server`
 - `splash/` - Terminal startup display
 - `internal/` - What several packages share and nobody else can import: `safe/`, which calls code of the
@@ -434,7 +434,7 @@ srv := connect.NewServer( // the first interceptor is the outermost
 )
 billingv1connect.RegisterBillingHandler(srv, billing)
 
-methods, err := rpc.Bind(srv, commandName, billingv1connect.BillingGetPlanProcedure)
+methods, err := rpc.Bind(srv, rpc.Command, billingv1connect.BillingShowPlanProcedure)
 if err != nil {
 	return err // names the method that is missing, streaming, unnamed or named twice
 }
@@ -446,8 +446,8 @@ os.Exit(commands.Run(ctx, os.Args[1:], os.Stdout, os.Stderr))
 ```
 
 - A method opens on a transport only when the contract names it there and the
-  application lists it. `commandName` reads the name from the method's
-  descriptor, for example from an option of your own.
+  application lists it. `rpc.Command` reads the name in an option of netgex, see below,
+  and a function of your own can read it from anywhere in the method's descriptor.
 - `Method.CallJSON` calls a method with a protobuf JSON request, for a program
   with its own message loop such as JSON-RPC over a pipe. `rpc.IsInvalidParams`
   tells that the JSON was not a request and the method did not run.
@@ -509,45 +509,58 @@ chooses the exit code of such a response, and without it that is 0. It is asked 
 the response is written, so the code of a refusal stands when the response is lost. A lost
 response never exits with 0: one that was a success goes to `ExitCode` as `cli.ErrNotWritten`.
 
-The contract can say where a method opens with an option of netgex:
+The contract says how a method opens with options of netgex, one for each way in, beside `google.api.http`:
 
 ```proto
-import "netgex/rpc/v1/options.proto";
+import "netgex/api/annotations.proto";
 
+// An ordinary method needs none of them.
 rpc GetPlan(GetPlanRequest) returns (GetPlanResponse) {
-  option (netgex.rpc.v1.method) = {
-    transports: [TRANSPORT_INPROC, TRANSPORT_GRPC, TRANSPORT_CLI]
-    name: "plan show"
-  };
+  option (google.api.http) = {get: "/v1/plan"};
 }
-rpc Charge(ChargeRequest) returns (ChargeResponse) {
-  option (netgex.rpc.v1.method) = {
-    transports: [TRANSPORT_INPROC]
-    joins_transaction: true
-  };
+// For your own services only.
+rpc CloseAccount(CloseAccountRequest) returns (CloseAccountResponse) {
+  option (netgex.api.internal) = {};
+}
+// For your own services, and a command of an operator.
+rpc ShowPlan(ShowPlanRequest) returns (ShowPlanResponse) {
+  option (netgex.api.internal) = {};
+  option (netgex.api.cli) = {command: "plan show", summary: "Shows the plan of an account"};
+}
+// For your own services, and a scheduled job.
+rpc Reconcile(ReconcileRequest) returns (ReconcileResponse) {
+  option (netgex.api.internal) = {};
+  option (netgex.api.schedule) = {};
+}
+// A tool of an assistant.
+rpc ListInvoices(ListInvoicesRequest) returns (ListInvoicesResponse) {
+  option (netgex.api.mcp) = {name: "list_invoices"};
 }
 ```
 
 ```go
 if err := rpc.CheckOptions(srv); err != nil { // once, when the services are registered
-	return err // names the method whose option contradicts itself
+	return err // names the method whose options contradict each other
 }
-methods, err := rpc.Bind(srv, rpc.Name(rpcv1.Transport_TRANSPORT_CLI), billingv1connect.BillingGetPlanProcedure)
+methods, err := rpc.Bind(srv, rpc.Command, billingv1connect.BillingShowPlanProcedure) // rpc.Tool for mcp
 ```
 
 - The file is in `proto/` of this module: add `$(go list -m -f '{{.Dir}}' github.com/legrch/netgex)/proto`
   to the paths of the compiler, or copy the file with its directories.
-- The application still lists the methods. The path on HTTP stays with `google.api.http`,
-  and `rpc.CheckOptions` refuses a method that has one and does not list `TRANSPORT_HTTP`.
-- A method that lists `TRANSPORT_HTTP` has to list `TRANSPORT_GRPC` too: grpc-gateway serves HTTP by calls to the
-  gRPC server, and whoever reaches that server can call the method there.
-- Every transport here refuses a method whose option does not list it, whatever name the function given to `rpc.Bind`
-  returns. `rpc.Bind` cannot: it does not know the transport. For a transport of your own, such as a JSON-RPC loop
-  over `Method.CallJSON`, bind with `rpc.Name`. Neither can netgex see an implementation that `RegisterHTTP` gives to
-  grpc-gateway directly, as the generated `Register...HandlerServer` does.
-- There is one name, in the style of any transport. Give another transport its own by wrapping the function:
-  `func(m protoreflect.MethodDescriptor) string { return strings.ReplaceAll(rpc.Name(mcpTransport)(m), " ", "_") }`.
-- A method without the option is not touched by any of this.
+- An option counts when it is there, also when it is empty. `transports/cli`, `transports/schedule` and
+  `transports/mcp` refuse a method that has options of netgex and not theirs, whatever name the function given to
+  `rpc.Bind` returns. A method with none of them opens wherever the application puts it, under the name it gives.
+- gRPC has no option: every method of a registered service is on the gRPC server. Whether a program starts one, and on
+  which address, is its configuration and not its contract. HTTP is only `google.api.http`.
+- An internal method is never for an application or a person outside, so it cannot have `google.api.http` or
+  `netgex.api.mcp`. A command and a schedule are fine: an operator and a timer are yours.
+- **Netgex does not know who calls, and `internal` alone keeps nobody out.** A server that opens internal methods on a
+  network has to refuse callers that are not its own services. Do it in the interceptor that checks access:
+  `rpc.IsInternal` tells from the descriptor of a method whether it is one.
+- `rpc.CheckOptions` also refuses two methods with the same command or the same tool. It sees the methods of one
+  `connect.Server`, and not a path in a separate file for grpc-gateway.
+- For a transport of your own, such as a JSON-RPC loop over `Method.CallJSON`, give `rpc.Bind` a function of your own,
+  and refuse a method that `rpc.IsInternal` when strangers can call.
 
 A program with commands of its own puts them in a table, and one entry can hold the
 methods. For an unknown command `Dispatch` prints nothing and returns 0 and false, so
@@ -593,9 +606,9 @@ func (b Billing) RegisterGRPC(s *grpc.Server) {
   `connect.CallInfoForServerContext(ctx)` instead; gRPC sends them on success, and
   a transport without headers drops them.
 - A service with a streaming method is refused. Register it with gRPC directly.
-- A method whose option does not list `TRANSPORT_GRPC` is not served, and a call of it is one of an unknown method.
-  `server.Server` does not start when the generated registration put such a method on its gRPC server.
-- This does not cover a `connect.Server` that you serve with `connecthttp`: that opens every method registered on it.
+- Every method of the service is served, those with the option `netgex.api.internal` included. Neither `Register` nor
+  `server.Server` accepts a method whose options contradict each other.
+- A `connect.Server` that you serve with `connecthttp` opens every method registered on it, and no option is looked at.
   Give the network and the modules a `connect.Server` each, and register on the first only what the network may call.
 - Change `RegisterGRPC` on the type you register today, or embed that concrete type
   and replace the method. Do not wrap it as `struct{ service.Registrar }`: Go gives
@@ -679,7 +692,9 @@ err = jobs.AddJob(scheduler.Job{Name: "reconcile", Schedule: scheduler.Every(tim
 - A loop that claims items from a queue is not a call with a request: use
   `scheduler.Poll` for it.
 
-`transports/inproc` lets one module call another through its contract, in the transaction of the caller:
+`transports/inproc` is **deprecated**: let a module hold the server of the other module, as the interface that is
+generated for its service, and call it directly. Such a call runs no interceptors and copies no messages. The package
+lets one module call another through its contract, in the transaction of the caller:
 
 ```go
 transport := &inproc.Transport{} // the clients come first, and it opens last
@@ -691,18 +706,12 @@ modules := connect.NewServer(recovery.New(logPanic), observe.New(logCall)) // a 
 billingv1connect.RegisterBillingHandler(modules, billing)                 // the instances the network has
 ordersv1connect.RegisterOrdersHandler(modules, orders)
 
-methods, err := rpc.Bind(modules, rpc.Name(rpcv1.Transport_TRANSPORT_INPROC),
+methods, err := rpc.Bind(modules, fullName, // any function that gives each method a name of its own
 	billingv1connect.BillingChargeProcedure, ordersv1connect.OrdersDescribeProcedure)
 if err != nil {
 	return err
 }
-err = transport.Open(methods, func(ctx context.Context) error { // your check for a transaction
-	if !db.InTx(ctx) {
-		return errors.New("no open transaction")
-	}
-	return nil
-})
-if err != nil {
+if err := transport.Open(methods); err != nil {
 	return err
 }
 ```
@@ -710,11 +719,11 @@ if err != nil {
 - The method runs on the goroutine of the caller and with its context, so it finds the transaction there, and the call
   has ended when it returns. An interceptor that gives up on a method and returns first breaks that, as does a
   goroutine that the method starts: use neither here. `interceptors/deadline` waits.
-- A method with `joins_transaction` is refused before it runs when the check says that no transaction is open. The
-  check may be nil when no method you open has it.
+- Any unary method opens, whatever the options of its contract. To refuse a call without a transaction, check the
+  context in an interceptor of `modules`.
 - `errors.Is`, `errors.As` and `errx.Find` see the error of the method through the generated client. Compare with
   `errors.Is` and not with `==`: `connect.Client` puts every error into `errors.Join`.
-- `inproc.NotStarted(err)` says that the method did not start: the context had ended, an interceptor or the check
+- `inproc.NotStarted(err)` says that the method did not start: the context had ended, an interceptor
   refused, or the method or the transport is not open. After any other error it may have taken effect, also when the error is
   `context.Canceled`. In a transaction, roll back either way.
   Ask right where the call was made: a function that makes two calls and returns the error of the second one hides that
