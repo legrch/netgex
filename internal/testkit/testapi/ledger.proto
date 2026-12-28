@@ -2,31 +2,25 @@ syntax = "proto3";
 
 package netgex.testapi.v1;
 
-import "netgex/rpc/v1/options.proto";
+import "netgex/api/annotations.proto";
 
 option go_package = "github.com/legrch/netgex/internal/testkit/testapi;testapi";
 
-// Ledger says with the option of netgex where its methods open.
+// Ledger says with the options of netgex how its methods open.
 service Ledger {
-  // Balance opens on several transports.
+  // Balance is a command and a tool as well.
   rpc Balance(BalanceRequest) returns (BalanceResponse) {
-    option (netgex.rpc.v1.method) = {
-      transports: [TRANSPORT_INPROC, TRANSPORT_GRPC, TRANSPORT_CLI]
-      name: "balance show"
-    };
+    option (netgex.api.cli) = {command: "balance show", summary: "Shows the balance of an account"};
+    option (netgex.api.mcp) = {name: "show_balance"};
   }
-  // Audit is for the other modules of the process.
+  // Audit is for the own services and a schedule.
   rpc Audit(BalanceRequest) returns (BalanceResponse) {
-    option (netgex.rpc.v1.method) = {
-      transports: [TRANSPORT_INPROC]
-    };
+    option (netgex.api.internal) = {};
+    option (netgex.api.schedule) = {};
   }
-  // Post works in the transaction of its caller.
+  // Post is for the own services.
   rpc Post(PostRequest) returns (BalanceResponse) {
-    option (netgex.rpc.v1.method) = {
-      transports: [TRANSPORT_INPROC]
-      joins_transaction: true
-    };
+    option (netgex.api.internal) = {};
   }
 }
 
@@ -47,19 +41,10 @@ message BalanceResponse {
 
 // Orders calls the ledger, and the ledger calls it.
 service Orders {
-  // Place posts the price of an order to the ledger in one transaction.
-  rpc Place(OrderRequest) returns (OrderResponse) {
-    option (netgex.rpc.v1.method) = {
-      transports: [TRANSPORT_INPROC]
-      joins_transaction: true
-    };
-  }
+  // Place posts the price of an order to the ledger.
+  rpc Place(OrderRequest) returns (OrderResponse);
   // Describe says what an order is.
-  rpc Describe(OrderRequest) returns (OrderResponse) {
-    option (netgex.rpc.v1.method) = {
-      transports: [TRANSPORT_INPROC]
-    };
-  }
+  rpc Describe(OrderRequest) returns (OrderResponse);
 }
 
 message OrderRequest {

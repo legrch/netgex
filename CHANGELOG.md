@@ -7,7 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-28
+
+**1.13.0 is retracted**: do not use it. Its option `netgex.rpc.v1.method` is gone, with no alias, and the options below
+take its place. A contract that has the old one has to be changed.
+
 ### Added
+- `proto/netgex/api/annotations.proto`: options that say how a method opens, one for each way in, beside
+  `google.api.http`. `netgex.api.cli` makes it a command, with a summary for the help, `netgex.api.mcp` a tool of an
+  assistant, and `netgex.api.schedule` lets a scheduled job call it. gRPC has none: every method of a registered service
+  is on the gRPC server.
+- The option `netgex.api.internal`: the method is for your own services only. It cannot have `google.api.http` or
+  `netgex.api.mcp`. Netgex does not know who calls: a server that opens such methods on a network has to refuse callers
+  that are not its own services, and `rpc.IsInternal` tells it which methods those are.
+- `rpc.Command` and `rpc.Tool` read the names for `rpc.Bind`.
+- `rpc.CheckOptions` refuses two methods with the same command or the same tool.
+- `transports/cli` shows the summary of a command in its help and in the list of commands.
 - `server.DeadlinePolicy.KeepAnswer` delivers the response of a unary call that succeeded after its server deadline.
   Without it such a call still answers `DeadlineExceeded`.
 - `scheduler.Worker`: a background job as a process of the server, with no loop of its own. `scheduler.NewPeriodic`
@@ -15,6 +30,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limit for one pass, a second context that ends the worker and errors that stop it alone are settings, and one
   callback hears the result of every pass.
 - `scheduler.MinInterval` is the shortest interval that `Every`, `Poll` and a worker accept, one millisecond as before.
+
+### Changed
+- `transports/cli`, `transports/mcp` and `transports/schedule` refuse a method that has options of netgex and not theirs.
+  One without any works as in 1.12.
+- `transports/grpc` serves every method of a service again. It and `server.Server` refuse a method whose options
+  contradict each other.
+- `inproc.Transport.Open` opens any unary method and takes no check for a transaction any more. Check the context in an
+  interceptor instead.
+
+### Deprecated
+- `transports/inproc`: let a module hold the server of the other module and call it directly.
+
+### Removed
+- The package `proto/netgex/rpc/v1` with the list of transports, the shared name and `joins_transaction`, and
+  `rpc.Options` and `rpc.Name`, which read them.
 
 ## [1.13.0] - 2026-12-27
 

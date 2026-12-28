@@ -76,7 +76,7 @@ func (a *Account) Rename(ctx context.Context, req *testapi.RenameRequest) (*test
 	return &testapi.AccountResponse{Name: req.GetName(), Plan: "free"}, nil
 }
 
-// Ledger implements the method that joins the transaction of its caller, and no other.
+// Ledger implements the method Post, which only the own services may call, and no other.
 type Ledger struct {
 	testapiconnect.UnimplementedLedgerHandler
 	Posts atomic.Int64

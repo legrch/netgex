@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/legrch/netgex/internal/testkit/testapi"
+	"github.com/legrch/netgex/internal/testkit/testapi/fake"
 )
 
 func TestNewServer(t *testing.T) {
@@ -298,12 +299,17 @@ func (late) RegisterHTTP(context.Context, *runtime.ServeMux, string, []grpc.Dial
 	return nil
 }
 
-// The generated registration serves a whole service, whatever the contract says about
-// its methods. The server does not start then.
-func TestServer_RefusesMethodsTheContractCloses(t *testing.T) {
-	const closed = "the contract of /netgex.testapi.v1.Ledger/Audit does not list TRANSPORT_GRPC"
+// The generated registration looks at no option. The server does not start with options
+// that contradict each other.
+func TestServer_RefusesContradictions(t *testing.T) {
+	const closed = "/netgex.testweb.v1.Web/Get is internal"
+	fake.Contradiction()
+	web := func(s *grpc.Server) {
+		s.RegisterService(&grpc.ServiceDesc{
+			ServiceName: "netgex.testweb.v1.Web", HandlerType: (*any)(nil), Methods: []grpc.MethodDesc{{MethodName: "Get"}},
+		}, struct{}{})
+	}
 	ledger := func(s *grpc.Server) { testapi.RegisterLedgerServer(s, nil) }
-	account := func(s *grpc.Server) { testapi.RegisterAccountServer(s, nil) } // without the option
 	start := func(register late) (*Server, error) {
 		s := NewServer(slog.New(slog.DiscardHandler), time.Second, "127.0.0.1:0", WithServices(register))
 		t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
@@ -311,11 +317,11 @@ func TestServer_RefusesMethodsTheContractCloses(t *testing.T) {
 		return s, err
 	}
 
-	_, err := start(ledger)
+	_, err := start(web)
 	require.ErrorContains(t, err, closed)
 
-	s, err := start(account)
+	s, err := start(ledger)
 	require.NoError(t, err)
-	ledger(s.server) // after PreRun
+	web(s.server) // after PreRun
 	require.ErrorContains(t, s.Run(t.Context()), closed)
 }

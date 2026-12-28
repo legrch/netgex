@@ -28,11 +28,11 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type LedgerClient interface {
-	// Balance opens on several transports.
+	// Balance is a command and a tool as well.
 	Balance(ctx context.Context, in *BalanceRequest, opts ...grpc.CallOption) (*BalanceResponse, error)
-	// Audit is for the other modules of the process.
+	// Audit is for the own services and a schedule.
 	Audit(ctx context.Context, in *BalanceRequest, opts ...grpc.CallOption) (*BalanceResponse, error)
-	// Post works in the transaction of its caller.
+	// Post is for the own services.
 	Post(ctx context.Context, in *PostRequest, opts ...grpc.CallOption) (*BalanceResponse, error)
 }
 
@@ -75,11 +75,11 @@ func (c *ledgerClient) Post(ctx context.Context, in *PostRequest, opts ...grpc.C
 // All implementations should embed UnimplementedLedgerServer
 // for forward compatibility
 type LedgerServer interface {
-	// Balance opens on several transports.
+	// Balance is a command and a tool as well.
 	Balance(context.Context, *BalanceRequest) (*BalanceResponse, error)
-	// Audit is for the other modules of the process.
+	// Audit is for the own services and a schedule.
 	Audit(context.Context, *BalanceRequest) (*BalanceResponse, error)
-	// Post works in the transaction of its caller.
+	// Post is for the own services.
 	Post(context.Context, *PostRequest) (*BalanceResponse, error)
 }
 
@@ -195,7 +195,7 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type OrdersClient interface {
-	// Place posts the price of an order to the ledger in one transaction.
+	// Place posts the price of an order to the ledger.
 	Place(ctx context.Context, in *OrderRequest, opts ...grpc.CallOption) (*OrderResponse, error)
 	// Describe says what an order is.
 	Describe(ctx context.Context, in *OrderRequest, opts ...grpc.CallOption) (*OrderResponse, error)
@@ -231,7 +231,7 @@ func (c *ordersClient) Describe(ctx context.Context, in *OrderRequest, opts ...g
 // All implementations should embed UnimplementedOrdersServer
 // for forward compatibility
 type OrdersServer interface {
-	// Place posts the price of an order to the ledger in one transaction.
+	// Place posts the price of an order to the ledger.
 	Place(context.Context, *OrderRequest) (*OrderResponse, error)
 	// Describe says what an order is.
 	Describe(context.Context, *OrderRequest) (*OrderResponse, error)

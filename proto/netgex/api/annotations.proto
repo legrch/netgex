@@ -1,0 +1,51 @@
+syntax = "proto3";
+
+// The options that say how a method may be called, beside google.api.http. Each opens one
+// way in, and it counts when it is there, also when it is empty. The application still
+// lists the methods it opens: a method opens where both agree. A method with none of these
+// options opens wherever the application puts it.
+//
+// gRPC has no option: every method of a registered service is on the gRPC server. Whether a
+// program starts one, and on which address, is its configuration and not its contract.
+package netgex.api;
+
+import "google/protobuf/descriptor.proto";
+
+option go_package = "github.com/legrch/netgex/proto/netgex/api;netgexpb";
+
+// The numbers are from the range for use within one organization and are not registered
+// with the protobuf project: other options of yours may not have the same ones.
+extend google.protobuf.MethodOptions {
+  Internal internal = 50871;
+  Cli cli = 50872;
+  Schedule schedule = 50873;
+  Mcp mcp = 50874;
+}
+
+// Internal says that a method is for your own services only, and never for an application
+// or a person outside. It cannot have google.api.http or mcp. It may have cli and schedule:
+// an operator and a timer are yours.
+//
+// This does not keep anybody off gRPC. Netgex does not know who calls: a server that opens
+// internal methods on a network has to refuse callers that are not its own services.
+// rpc.IsInternal tells it which methods those are.
+message Internal {}
+
+// Cli makes a method a command of a program. Its flags are the fields of the request.
+message Cli {
+  // One or more words, such as "plan show". Required.
+  string command = 1;
+  // What the command does, in one line for its help.
+  string summary = 2;
+}
+
+// Schedule lets a scheduled job call a method. When it runs, and with what request, is the
+// application's to say.
+message Schedule {}
+
+// Mcp makes a method a tool of an assistant. What the assistant reads about it and which
+// fields it sees are the application's to say.
+message Mcp {
+  // At most 64 letters, digits, "_" and "-", such as "get_plan". Required.
+  string name = 1;
+}

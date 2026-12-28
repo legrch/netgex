@@ -600,7 +600,7 @@ func TestTheContractClosesATool(t *testing.T) {
 		"z_post": {Description: "Posts", Output: []string{"amount"}, Session: asOne},
 		"read":   {Description: "Reads", Output: []string{"size"}, Session: asOne},
 	}, noPanic(t))
-	if err == nil || !strings.Contains(err.Error(), "the contract of /netgex.testapi.v1.Ledger/Post does not list TRANSPORT_MCP") {
+	if err == nil || !strings.Contains(err.Error(), "Ledger/Post has the option netgex.api.internal and not netgex.api.mcp") {
 		t.Errorf("Add() = %v", err)
 	}
 	session := connected(t, server)

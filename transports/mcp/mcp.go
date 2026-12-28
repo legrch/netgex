@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"regexp"
 	"slices"
 
 	"connectrpc.com/connect/v2"
@@ -22,12 +21,8 @@ import (
 	"github.com/legrch/netgex/interceptors/recovery"
 	"github.com/legrch/netgex/internal/contract"
 	"github.com/legrch/netgex/internal/safe"
-	rpcv1 "github.com/legrch/netgex/proto/netgex/rpc/v1"
 	"github.com/legrch/netgex/rpc"
 )
-
-// toolName is what assistants accept, narrower than the specification.
-var toolName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
 // Tool says how a method is offered. Every field is required.
 type Tool struct {
@@ -55,8 +50,8 @@ type Tool struct {
 // Add offers methods, bound by rpc.Bind to the names of tools, on server. methods
 // and tools must have the same names. Add checks everything before it adds the
 // first tool, and fails for a method whose request has a field other than a
-// string, a bool, an integer, an enum or a list of them, and for one whose option
-// netgex.rpc.v1.method does not list MCP.
+// string, a bool, an integer, an enum or a list of them, and for one that has
+// options of netgex.api and not mcp. rpc.Tool reads the name in that option.
 //
 // A tool that server already has under the same name is replaced, as by its AddTool,
 // which does not tell. To offer the tools of several modules, collect them first,
@@ -109,9 +104,9 @@ type offer struct {
 }
 
 func newOffer(name string, method rpc.Method, tool Tool, onPanic recovery.Report) (*offer, error) {
-	closed := contract.CheckTransport(method.Descriptor(), rpcv1.Transport_TRANSPORT_MCP)
+	closed := contract.CheckMCP(method.Descriptor())
 	switch {
-	case !toolName.MatchString(name):
+	case !contract.IsTool(name):
 		return nil, errors.New("not a name of a tool")
 	case method.Descriptor() == nil:
 		return nil, errors.New("the method is not bound")
