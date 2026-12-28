@@ -1205,8 +1205,9 @@ server.WithProcesses(sweep, outbox)
   scheduled job is logged, and the job runs again. With `RecoverPanic` a panic of a pass
   is a failure like any other, a `*worker.PanicError`. The worker always logs it itself,
   once, at Error with the stack, so `AfterPass` need not. The log and the text of the error
-  give a `runtime.Error` in full and of any other value only its type, because its text may
-  quote private data. `PanicError.Value` has the value itself: take care where you write it.
+  give an error of the Go runtime in full and of any other value only its type, because its
+  text may quote private data, and the logged stack leaves the arguments of the calls out.
+  `PanicError` has the value itself and the whole stack: take care where you write them.
   A panic of `AfterPass` or `Terminal` still ends the program.
 - It takes no lock and runs on every replica. For a lock, cron, audit or metrics use a
   scheduled job.

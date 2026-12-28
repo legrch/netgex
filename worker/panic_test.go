@@ -3,11 +3,18 @@ package worker
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// ownRuntimeError implements runtime.Error outside the runtime.
+type ownRuntimeError struct{}
+
+func (ownRuntimeError) RuntimeError() {}
+func (ownRuntimeError) Error() string { runtime.Goexit(); return "secret" }
 
 // The text of a value may quote private data, so only that of the runtime is shown.
 func TestPanicError_Text(t *testing.T) {
@@ -28,6 +35,9 @@ func TestPanicError_Text(t *testing.T) {
 		assert.Contains(t, string(panicked.Stack), "panic_test.go")
 		assert.NotContains(t, string(panicked.Stack), "secret")
 	}
+	panicked := catchPanic(func() { panic(ownRuntimeError{}) })
+	require.EqualError(t, panicked, "panic: a value of type worker.ownRuntimeError")
+	require.EqualError(t, catchPanic(func() { panic(&ownRuntimeError{}) }), "panic: a value of type *worker.ownRuntimeError")
 	require.EqualError(t, &PanicError{}, "panic: a value of type <nil>") // panic(nil) under GODEBUG=panicnil=1
 }
 

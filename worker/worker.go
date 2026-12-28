@@ -53,7 +53,8 @@ type Config struct {
 	// failure like any other: the worker waits the interval and goes on. The worker logs every
 	// such panic itself, once, at Error with its stack, before it calls Terminal and AfterPass,
 	// also after it was told to stop. The log says what was panicked as PanicError.Error does,
-	// without a text that may quote private data. A panic of AfterPass, of Terminal or of End
+	// without a text that may quote private data, and leaves the arguments of the calls out of
+	// the stack. A panic of AfterPass, of Terminal or of End
 	// still ends the program. runtime.Goexit in a pass is not a panic, and does what it does
 	// without this setting: it ends the goroutine of Run, and with it the worker.
 	RecoverPanic bool
@@ -325,7 +326,7 @@ func (w *Worker) runPass(ctx context.Context) (worked bool, err error) {
 	}
 	failures := w.failures + 1 // report counts this one
 	safe.Log(func() {
-		w.logger.Error("pass panicked", "failures", failures, "panic", panicked.what(), "stack", string(panicked.Stack))
+		w.logger.Error("pass panicked", "failures", failures, "panic", panicked.what(), "stack", safe.Sites(panicked.Stack))
 	})
 	return false, panicked
 }

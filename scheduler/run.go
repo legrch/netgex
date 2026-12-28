@@ -23,7 +23,10 @@ type callbackResult struct {
 	panicked *safe.Panic // nil if the job did not panic
 }
 
-var errJobExitedWithoutReturning = errors.New("job exited without returning")
+var (
+	errJobExitedWithoutReturning = errors.New("job exited without returning")
+	errPanicWithoutText          = errors.New("panic: a value that cannot be formatted")
+)
 
 const unlockTimeout = 5 * time.Second
 
@@ -158,7 +161,9 @@ func (s *Scheduler) invoke(ctx context.Context, job Job) (runResult, time.Durati
 			switch {
 			case panicked != nil:
 				// Its text is taken once: the value is the application's, and its methods may answer otherwise later.
-				result = runResult{status: RunStatusPanic, err: fmt.Errorf("panic: %v", panicked.Value)}
+				// They may also end the goroutine that asks, which must not be this one: the run waits for it.
+				result = runResult{status: RunStatusPanic, err: errPanicWithoutText}
+				safe.Log(func() { result.err = fmt.Errorf("panic: %v", panicked.Value) })
 			case !returned: // runtime.Goexit
 				result = runResult{status: RunStatusError, err: errJobExitedWithoutReturning}
 			case result.err != nil:

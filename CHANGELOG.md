@@ -18,16 +18,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - A worker with `RecoverPanic` logs every panic of a pass itself, once, as `pass panicked` at Error with the failures in a
-  row and the stack. Before it did so only without `AfterPass`. An `AfterPass` that logs the panic too now makes a second
+  row and the stack, without the arguments of the calls. Before it did so only without `AfterPass`. An `AfterPass` that logs the panic too now makes a second
   line of it.
-- The text of a `PanicError`, and the log of the worker, give a `runtime.Error` in full and of any other value only the
+- The text of a `PanicError`, and the log of the worker, give an error of the Go runtime in full and of any other value only the
   type, as in `panic: a value of type string`, because its text may quote private data. `PanicError.Value` still has the
-  value. The jobs of a `scheduler.Scheduler` are logged and audited as before.
+  value, and `PanicError.Stack` the whole stack. The jobs of a `scheduler.Scheduler` are logged and audited as before.
 - The log of a worker says `component=worker`. It was `component=scheduler`.
 
 ### Deprecated
 - `scheduler.Worker`, `WorkerConfig`, `PassResult`, `PanicError`, `NewPeriodic` and `NewPolling` are other names of what is
-  in `worker` now. Programs that use them compile unchanged.
+  in `worker` now. Programs that use them compile unchanged, except a `WorkerConfig` literal without field names: it
+  needs the names, as the type has a new field.
+
+### Fixed
+- A job of a `scheduler.Scheduler` that panics with a value whose text ends the goroutine no longer keeps its run, and its
+  lock, for ever.
 
 ## [1.15.0] - 2026-12-28
 

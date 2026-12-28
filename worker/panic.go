@@ -2,6 +2,7 @@ package worker
 
 import (
 	"fmt"
+	"reflect"
 	"runtime"
 
 	"github.com/legrch/netgex/internal/safe"
@@ -14,20 +15,29 @@ type PanicError struct {
 	// it. It is not unwrapped if it is an error: errors.Is and errors.As do not find it.
 	Value any
 
-	// Stack is the stack of the goroutine at the panic. The text of the error leaves it out.
+	// Stack is the stack of the goroutine at the panic. The text of the error leaves it out. It
+	// shows the arguments of the calls as words of memory, which the log of the worker does not.
 	Stack []byte
 }
 
-// Error says what was panicked: a runtime.Error, such as an index out of range, in full, and
-// of any other value only its type, as in "panic: a value of type string".
+// Error says what was panicked: an error of the Go runtime, such as an index out of range, in
+// full, and of any other value only its type, as in "panic: a value of type string".
 func (e *PanicError) Error() string { return "panic: " + e.what() }
 
 func (e *PanicError) what() string {
-	// Not errors.As: an error that wraps a runtime.Error has a text of its own.
-	if err, ok := e.Value.(runtime.Error); ok {
+	if err, ok := e.Value.(runtime.Error); ok && ofRuntime(reflect.TypeOf(err)) {
 		return err.Error()
 	}
 	return fmt.Sprintf("a value of type %T", e.Value)
+}
+
+// ofRuntime reports whether t is a type of package runtime. The interface alone does not say so:
+// an application can implement runtime.Error, with a text of its own.
+func ofRuntime(t reflect.Type) bool {
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t.PkgPath() == "runtime"
 }
 
 // catchPanic runs call and returns its panic, or nil if it returned.

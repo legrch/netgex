@@ -102,3 +102,16 @@ func TestAuditGetsThePanicThatTheLogCannotFormat(t *testing.T) {
 	assert.Equal(t, RunStatusPanic, audit.status)
 	assert.Equal(t, "panic: boom", audit.message)
 }
+
+// exiting is an error whose text ends the goroutine that asks for it.
+type exiting struct{}
+
+func (exiting) Error() string { runtime.Goexit(); return "" }
+
+func TestAPanicThatCannotBeFormattedStillEndsItsRun(t *testing.T) {
+	audit := &recordingAudit{}
+	s := testScheduler(t, slog.New(slog.NewTextHandler(io.Discard, nil)), WithAuditLogger(audit))
+	s.runJob(t.Context(), Job{Name: "exiting", Fn: func(context.Context) (any, error) { panic(exiting{}) }})
+	assert.Equal(t, RunStatusPanic, audit.status)
+	assert.Equal(t, "panic: a value that cannot be formatted", audit.message)
+}
