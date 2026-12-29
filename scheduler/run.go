@@ -25,7 +25,6 @@ type callbackResult struct {
 
 var (
 	errJobExitedWithoutReturning = errors.New("job exited without returning")
-	errPanicWithoutText          = errors.New("panic: a value that cannot be formatted")
 )
 
 const unlockTimeout = 5 * time.Second
@@ -160,10 +159,8 @@ func (s *Scheduler) invoke(ctx context.Context, job Job) (runResult, time.Durati
 			duration := time.Since(startedAt)
 			switch {
 			case panicked != nil:
-				// Its text is taken once: the value is the application's, and its methods may answer otherwise later.
-				// They may also end the goroutine that asks, which must not be this one: the run waits for it.
-				result = runResult{status: RunStatusPanic, err: errPanicWithoutText}
-				safe.Log(func() { result.err = fmt.Errorf("panic: %v", panicked.Value) })
+				// Not the text of the value, which may quote private data.
+				result = runResult{status: RunStatusPanic, err: fmt.Errorf("panic: %s", panicked.What())}
 			case !returned: // runtime.Goexit
 				result = runResult{status: RunStatusError, err: errJobExitedWithoutReturning}
 			case result.err != nil:
@@ -183,19 +180,33 @@ func (s *Scheduler) invoke(ctx context.Context, job Job) (runResult, time.Durati
 }
 
 func (s *Scheduler) logCallbackResult(job Job, completion *callbackResult) {
-	if completion.result.status == RunStatusSuccess {
+	failures := s.countFailure(job.Name, completion.result.status)
+	if failures == 0 {
 		return
 	}
 	safe.Log(func() {
 		switch {
 		case completion.panicked != nil:
-			s.logger.Error("job panicked", "job", job.Name, "panic", completion.panicked.Value, "stack", string(completion.panicked.Stack))
+			s.logger.Error("job panicked", "job", job.Name, "failures", failures,
+				"panic", completion.panicked.What(), "stack", safe.Sites(completion.panicked.Stack))
 		case errors.Is(completion.result.err, errJobExitedWithoutReturning):
-			s.logger.Error("job exited without returning", "job", job.Name)
+			s.logger.Error("job exited without returning", "job", job.Name, "failures", failures)
 		default:
-			s.logger.Error("job failed", "job", job.Name, "error", completion.result.err)
+			s.logger.Error("job failed", "job", job.Name, "failures", failures, "error", completion.result.err)
 		}
 	})
+}
+
+// countFailure returns how many runs of the job have failed in a row, the one with this status included.
+func (s *Scheduler) countFailure(name string, status RunStatus) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if status == RunStatusSuccess {
+		delete(s.failures, name)
+		return 0
+	}
+	s.failures[name]++
+	return s.failures[name]
 }
 
 func (s *Scheduler) releaseLock(ctx context.Context, jobName string, lock gocron.Lock) {

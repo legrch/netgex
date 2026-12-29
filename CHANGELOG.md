@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-29
+
+### Added
+- The lines `job panicked`, `job failed` and `job exited without returning` of a `scheduler.Scheduler` have `failures`,
+  the runs of this job that failed in a row.
+
+### Changed
+- The log and the audit of a `scheduler.Scheduler` give a panic as those of a `worker.Worker` do: an error of the Go runtime
+  in full and of any other value only the type, as in `a value of type string`, and the stack without the arguments of
+  the calls. Before they quoted the value and the whole stack, which may hold private data.
+
 ## [1.16.0] - 2026-12-28
 
 ### Added

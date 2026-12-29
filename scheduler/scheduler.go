@@ -41,6 +41,7 @@ type Scheduler struct {
 
 	mu                sync.Mutex
 	jobs              map[string]struct{}
+	failures          map[string]int // of each job in a row
 	lockIDs           map[int64]string
 	jobDefs           []Job
 	prepared          bool
@@ -69,6 +70,7 @@ func New(logger *slog.Logger, opts ...Option) (*Scheduler, error) {
 		shutdownTimeout: defaultShutdownTimeout,
 		lockTimeout:     defaultLockTimeout,
 		jobs:            make(map[string]struct{}),
+		failures:        make(map[string]int),
 		lockIDs:         make(map[int64]string),
 		stopping:        stopping,
 		beginStop:       beginStop,

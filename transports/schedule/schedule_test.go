@@ -101,7 +101,8 @@ func TestAScheduledCall(t *testing.T) {
 			timeout: 20 * time.Millisecond, status: scheduler.RunStatusError, message: "context deadline exceeded", calls: 1,
 		},
 		"panic": {
-			method: func(context.Context) error { panic("boom") }, status: scheduler.RunStatusPanic, message: "panic: boom", calls: 1,
+			method: func(context.Context) error { panic("boom") },
+			status: scheduler.RunStatusPanic, message: "panic: a value of type string", calls: 1,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
