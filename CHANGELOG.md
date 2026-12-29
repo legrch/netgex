@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-29
+
 ### Added
 - The lines `job panicked`, `job failed` and `job exited without returning` of a `scheduler.Scheduler` have `failures`,
   the runs of this job that failed in a row.
