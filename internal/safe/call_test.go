@@ -50,3 +50,17 @@ func TestCatch(t *testing.T) {
 	assert.Equal(t, "boom", got.Value)
 	assert.Contains(t, string(got.Stack), "call_test.go", "the stack is not that of the panic")
 }
+
+func TestWhat_GivesTheTextOfARuntimeErrorOnly(t *testing.T) {
+	var none []int
+	past := 0
+	bounds := Catch(func() { _ = none[past] })
+	for want, value := range map[string]any{
+		"runtime error: index out of range [0] with length 0": bounds.Value,
+		"a value of type string":                              "private",
+		"a value of type *runtime.TypeAssertionError":         (*runtime.TypeAssertionError)(nil),
+		"a value of type <nil>":                               nil,
+	} {
+		assert.Equal(t, want, (&Panic{Value: value}).What())
+	}
+}

@@ -222,7 +222,15 @@ func (s *Scheduler) unregisterMetricsLocked() {
 	if s.metrics == nil || !s.metricsRegistered {
 		return
 	}
-	s.metrics.unregister(s.registerer)
+	collectors := []prometheus.Collector{
+		s.metrics.jobDuration,
+		s.metrics.jobRunsTotal,
+		s.metrics.lastSuccess,
+		s.metrics.inProgress,
+	}
+	for _, collector := range collectors {
+		s.registerer.Unregister(collector)
+	}
 	s.metricsRegistered = false
 }
 

@@ -22,19 +22,21 @@ func TestShutdownUnregistersMetricsForReplacementScheduler(t *testing.T) {
 	require.NoError(t, replacement.Shutdown(context.Background()))
 }
 
-func TestSchedulersOfOneRegistryShareTheMetrics(t *testing.T) {
+// A metric that is taken leaves none of the others registered.
+func TestNewMetricsRegistersAllOrNothing(t *testing.T) {
 	registry := prometheus.NewRegistry()
 	first, err := newMetrics(registry)
 	require.NoError(t, err)
-	second, err := newMetrics(registry)
+	registry.Unregister(first.jobDuration)
+	registry.Unregister(first.jobRunsTotal)
+	registry.Unregister(first.lastSuccess)
+
+	_, err = newMetrics(registry) // the last of the four is still there
+
+	require.ErrorContains(t, err, "register scheduler metrics")
+	registry.Unregister(first.inProgress)
+	_, err = newMetrics(registry)
 	require.NoError(t, err)
-
-	second.record("second", RunStatusSuccess, time.Second)
-	second.unregister(registry)
-
-	require.Contains(t, gathered(t, registry), "scheduler_job_last_success_timestamp")
-	first.unregister(registry)
-	require.Empty(t, gathered(t, registry))
 }
 
 func TestMetricsRecordTheLastSuccessOnly(t *testing.T) {

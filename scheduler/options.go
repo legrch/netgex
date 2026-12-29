@@ -51,9 +51,7 @@ func WithClock(clock clockwork.Clock) Option {
 	return func(s *Scheduler) { s.clock = clock }
 }
 
-// WithMetrics registers Prometheus metrics for job executions. Schedulers with one registry
-// share the metrics; the one that registered them removes them when it stops, so give one that outlives it a
-// registry of its own.
+// WithMetrics registers Prometheus metrics for job executions. Use one registry per scheduler.
 func WithMetrics(reg prometheus.Registerer) Option {
 	return func(s *Scheduler) { s.registerer = reg }
 }

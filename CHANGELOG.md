@@ -14,7 +14,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the runs of this job that failed in a row.
 
 ### Changed
-- Schedulers whose `WithMetrics` got the same registry share the metrics. Before the second one failed to start.
 - The log and the audit of a `scheduler.Scheduler` give a panic as those of a `worker.Worker` do: an error of the Go runtime
   in full and of any other value only the type, as in `a value of type string`, and the stack without the arguments of
   the calls. Before they quoted the value and the whole stack, which may hold private data.

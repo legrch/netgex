@@ -57,11 +57,13 @@ type Panic struct {
 // What says what was panicked: an error of the Go runtime, such as an index out of range, in
 // full, and of any other value only its type, as in "a value of type string", because the text
 // of a value may quote private data.
-func (p *Panic) What() string {
+func (p *Panic) What() (what string) {
+	what = fmt.Sprintf("a value of type %T", p.Value)
 	if err, ok := p.Value.(runtime.Error); ok && ofRuntime(reflect.TypeOf(err)) {
-		return err.Error()
+		// A nil or empty error of the runtime, which a program can make, panics when it is asked.
+		Call(func() { what = err.Error() }, func(any, []byte) {})
 	}
-	return fmt.Sprintf("a value of type %T", p.Value)
+	return what
 }
 
 // ofRuntime reports whether t is a type of package runtime. The interface alone does not say so:
