@@ -130,7 +130,7 @@ func TestEndedContextPreparesNothing(t *testing.T) {
 
 func TestPreparationFailureCleansUpCreatedResources(t *testing.T) {
 	registry := prometheus.NewRegistry()
-	existingRuns := prometheus.NewCounterVec(prometheus.CounterOpts{
+	existingRuns := prometheus.NewGaugeVec(prometheus.GaugeOpts{ // of another kind than the scheduler's
 		Namespace: "scheduler",
 		Name:      "job_runs_total",
 		Help:      "Total number of job executions by status.",

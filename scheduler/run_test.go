@@ -6,6 +6,8 @@ import (
 	"io"
 	"log/slog"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -960,6 +962,43 @@ func TestPanicDoesNotStopJob(t *testing.T) {
 	require.NoError(t, s.Shutdown(context.Background()))
 	assert.Contains(t, log.String(), "job panicked")
 	assert.Contains(t, log.String(), "job=panic-job")
+	assert.NotContains(t, log.String(), "test panic")
+}
+
+// spread panics with a number that its caller handed over.
+//
+//go:noinline
+func spread(secret uint64) { panic(secret) }
+
+func TestLogCountsFailuresInARowAndQuotesNoPanic(t *testing.T) {
+	const secret uint64 = 0xdecafbad
+	var log logBuffer
+	s := testScheduler(t, slog.New(slog.NewTextHandler(&log, nil)))
+	run := func(fn JobFunc) { s.runJob(t.Context(), Job{Name: "job", Fn: fn}) }
+	fault := func(context.Context) (any, error) {
+		spread(secret)
+		return nil, nil
+	}
+
+	run(fault)
+	run(func(context.Context) (any, error) { return nil, errors.New("refused") })
+	s.runJob(t.Context(), Job{Name: "other", Fn: fault})
+	run(noOp)
+	run(fault)
+
+	said := strings.Split(strings.TrimSpace(log.String()), "\n")
+	require.Len(t, said, 4)
+	for i, want := range []string{
+		`msg="job panicked" component=scheduler job=job failures=1 panic="a value of type uint64"`,
+		`msg="job failed" component=scheduler job=job failures=2 error=refused`,
+		`msg="job panicked" component=scheduler job=other failures=1`,
+		`msg="job panicked" component=scheduler job=job failures=1`,
+	} {
+		assert.Contains(t, said[i], want)
+	}
+	assert.Contains(t, said[0], "run_test.go")
+	assert.NotContains(t, log.String(), "decafbad")
+	assert.NotContains(t, log.String(), strconv.FormatUint(secret, 10))
 }
 
 func TestLockSkipsRun(t *testing.T) {
@@ -1089,5 +1128,5 @@ func TestPanicWithNilIsAPanic(t *testing.T) {
 	s := testScheduler(t, testkit.QuietLogger())
 	result, _ := s.invoke(t.Context(), Job{Name: "nil", Fn: func(context.Context) (any, error) { panic(nil) }})
 	assert.Equal(t, RunStatusPanic, result.status)
-	assert.EqualError(t, result.err, "panic: <nil>")
+	assert.EqualError(t, result.err, "panic: a value of type <nil>")
 }

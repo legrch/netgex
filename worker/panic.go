@@ -1,12 +1,6 @@
 package worker
 
-import (
-	"fmt"
-	"reflect"
-	"runtime"
-
-	"github.com/legrch/netgex/internal/safe"
-)
+import "github.com/legrch/netgex/internal/safe"
 
 // PanicError is the error of a pass that panicked, with Config.RecoverPanic.
 type PanicError struct {
@@ -25,19 +19,7 @@ type PanicError struct {
 func (e *PanicError) Error() string { return "panic: " + e.what() }
 
 func (e *PanicError) what() string {
-	if err, ok := e.Value.(runtime.Error); ok && ofRuntime(reflect.TypeOf(err)) {
-		return err.Error()
-	}
-	return fmt.Sprintf("a value of type %T", e.Value)
-}
-
-// ofRuntime reports whether t is a type of package runtime. The interface alone does not say so:
-// an application can implement runtime.Error, with a text of its own.
-func ofRuntime(t reflect.Type) bool {
-	if t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
-	return t.PkgPath() == "runtime"
+	return (&safe.Panic{Value: e.Value}).What()
 }
 
 // catchPanic runs call and returns its panic, or nil if it returned.

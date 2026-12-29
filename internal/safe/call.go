@@ -1,7 +1,12 @@
 // Package safe calls code of the application, which may panic, without failing with it.
 package safe
 
-import "runtime/debug"
+import (
+	"fmt"
+	"reflect"
+	"runtime"
+	"runtime/debug"
+)
 
 // Call runs call and hands handle the value of a panic in it. A panic is a call
 // that did not return, which is not the same as a recover() that returned
@@ -47,6 +52,25 @@ func Call(call func(), handle func(p any, stack []byte)) {
 type Panic struct {
 	Value any    // nil for a panic(nil) under GODEBUG=panicnil=1
 	Stack []byte // of the goroutine at the panic
+}
+
+// What says what was panicked: an error of the Go runtime, such as an index out of range, in
+// full, and of any other value only its type, as in "a value of type string", because the text
+// of a value may quote private data.
+func (p *Panic) What() string {
+	if err, ok := p.Value.(runtime.Error); ok && ofRuntime(reflect.TypeOf(err)) {
+		return err.Error()
+	}
+	return fmt.Sprintf("a value of type %T", p.Value)
+}
+
+// ofRuntime reports whether t is a type of package runtime. The interface alone does not say so:
+// an application can implement runtime.Error, with a text of its own.
+func ofRuntime(t reflect.Type) bool {
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t.PkgPath() == "runtime"
 }
 
 // Catch runs call and returns its panic, or nil if it returned. A runtime.Goexit in it is no

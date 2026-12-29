@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"runtime"
 	"testing"
 	"time"
 
@@ -31,7 +30,7 @@ func TestAuditAndMetrics(t *testing.T) {
 	assert.Equal(t, "panicking", audit.name)
 	assert.EqualValues(t, 1, audit.finishedID)
 	assert.Equal(t, RunStatusPanic, audit.status)
-	assert.Equal(t, "panic: failure", audit.message)
+	assert.Equal(t, "panic: a value of type string", audit.message)
 	require.NoError(t, audit.finishContextErr)
 
 	s.runJob(context.Background(), Job{Name: "successful", Fn: noOp})
@@ -83,35 +82,20 @@ func (a *recordingAudit) LogFinish(ctx context.Context, id int64, status RunStat
 	return nil
 }
 
-// onceReadable is an error whose text can be asked for once.
-type onceReadable struct{ asked *int }
+// quoting is an error whose text, which quotes private data, nobody may ask for.
+type quoting struct{ asked *bool }
 
-func (e onceReadable) Error() string {
-	*e.asked++
-	if *e.asked > 1 {
-		runtime.Goexit()
-	}
-	return "boom"
+func (e quoting) Error() string {
+	*e.asked = true
+	return "private"
 }
 
-// The text of a panic is taken once, so the log cannot spoil what the audit gets.
-func TestAuditGetsThePanicThatTheLogCannotFormat(t *testing.T) {
+func TestAuditOfAPanicSaysOnlyTheTypeOfItsValue(t *testing.T) {
 	audit := &recordingAudit{}
 	s := testScheduler(t, slog.New(slog.NewTextHandler(io.Discard, nil)), WithAuditLogger(audit))
-	s.runJob(t.Context(), Job{Name: "once", Fn: func(context.Context) (any, error) { panic(onceReadable{new(int)}) }})
+	asked := false
+	s.runJob(t.Context(), Job{Name: "quoting", Fn: func(context.Context) (any, error) { panic(quoting{&asked}) }})
 	assert.Equal(t, RunStatusPanic, audit.status)
-	assert.Equal(t, "panic: boom", audit.message)
-}
-
-// exiting is an error whose text ends the goroutine that asks for it.
-type exiting struct{}
-
-func (exiting) Error() string { runtime.Goexit(); return "" }
-
-func TestAPanicThatCannotBeFormattedStillEndsItsRun(t *testing.T) {
-	audit := &recordingAudit{}
-	s := testScheduler(t, slog.New(slog.NewTextHandler(io.Discard, nil)), WithAuditLogger(audit))
-	s.runJob(t.Context(), Job{Name: "exiting", Fn: func(context.Context) (any, error) { panic(exiting{}) }})
-	assert.Equal(t, RunStatusPanic, audit.status)
-	assert.Equal(t, "panic: a value that cannot be formatted", audit.message)
+	assert.Equal(t, "panic: a value of type scheduler.quoting", audit.message)
+	assert.False(t, asked)
 }

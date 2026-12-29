@@ -41,6 +41,7 @@ type Scheduler struct {
 
 	mu                sync.Mutex
 	jobs              map[string]struct{}
+	failures          map[string]int // of each job in a row
 	lockIDs           map[int64]string
 	jobDefs           []Job
 	prepared          bool
@@ -69,6 +70,7 @@ func New(logger *slog.Logger, opts ...Option) (*Scheduler, error) {
 		shutdownTimeout: defaultShutdownTimeout,
 		lockTimeout:     defaultLockTimeout,
 		jobs:            make(map[string]struct{}),
+		failures:        make(map[string]int),
 		lockIDs:         make(map[int64]string),
 		stopping:        stopping,
 		beginStop:       beginStop,
@@ -220,15 +222,7 @@ func (s *Scheduler) unregisterMetricsLocked() {
 	if s.metrics == nil || !s.metricsRegistered {
 		return
 	}
-	collectors := []prometheus.Collector{
-		s.metrics.jobDuration,
-		s.metrics.jobRunsTotal,
-		s.metrics.lastSuccess,
-		s.metrics.inProgress,
-	}
-	for _, collector := range collectors {
-		s.registerer.Unregister(collector)
-	}
+	s.metrics.unregister(s.registerer)
 	s.metricsRegistered = false
 }
 
