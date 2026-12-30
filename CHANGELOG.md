@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The package `refusal` for the errors with which an API refuses a call: a gRPC status with one `ErrorInfo`.
+  A `refusal.Domain` names the API once, and its `Rules` answer for the errors of a module without their causes.
+- `command.Main` runs a program under a context that SIGINT and SIGTERM cancel, and ends it with one line on stderr
+  and 1 when it fails. A second signal ends the process at once.
+
 ## [1.17.0] - 2026-12-29
 
 ### Added
