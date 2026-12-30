@@ -29,9 +29,10 @@ This package offers a unified approach to create and manage various server compo
 - `scheduler/pglock/` - Optional PostgreSQL advisory locks for scheduled jobs
 - `config/` - Configuration utilities
 - `clientaddr/` - The network address a call came from, for limits on callers without an account
-- `command/` - The table of the commands of a program
+- `command/` - The table of the commands of a program, and a `main` that ends on a signal
 - `errx/` - Transport-neutral error definitions and occurrences
 - `httpx/` - Middlewares for the HTTP side of a server
+- `refusal/` - The errors with which an API refuses a call
 - `ratelimit/` - Limits how often something may happen for each key, in the memory of one process
 - `rpc/` - Calls to the methods of a `connect.Server` from transports that are not HTTP
 - `transports/` - The methods of a `connect.Server` on other transports:
@@ -416,6 +417,45 @@ existing wire contracts. Metadata keys match
 2–64 ASCII letters, digits or underscores. Retry delays may be zero or
 positive; a negative delay panics while `Define` applies the option. Keep
 causes and sensitive data out of public messages and metadata.
+
+### Refusals
+
+`refusal` makes a gRPC status with one `ErrorInfo`, in the domain the program names once.
+`Rules` answers for the errors of a module: the first rule that matches gives the code, the
+reason and the metadata, and the message is the reason in words, so the cause stays private.
+A canceled context comes before the rules, a deadline after them, and anything else is
+`Internal`.
+
+```go
+const api refusal.Domain = "shop.example"
+
+var invoices = api.Rules(refusal.Rule{
+	Cause: errNoInvoice, Code: codes.NotFound, Reason: "no_such_invoice",
+	Metadata: refusal.FieldOf("invoiceId"),
+})
+
+func (s *Service) Invoice(ctx context.Context, req *pb.InvoiceRequest) (*pb.Invoice, error) {
+	if req.GetInvoiceId() == "" {
+		return nil, api.InvalidArgument("invoiceId", "an invoice has an id")
+	}
+	invoice, err := s.store.Invoice(ctx, req.GetInvoiceId())
+	return invoice, invoices.Error(err)
+}
+```
+
+### A main for programs
+
+`command.Main` gives a program a context that SIGINT and SIGTERM cancel. It returns when the
+program returns nil; otherwise it writes `name: error` as one line to stderr and exits with 1.
+A second signal ends the process at once.
+
+```go
+func main() {
+	command.Main("orders", func(ctx context.Context) error {
+		return server.NewServer(server.WithServices(orders)).Run(ctx)
+	})
+}
+```
 
 ### One method on several transports
 

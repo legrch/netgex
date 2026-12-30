@@ -3,6 +3,9 @@
 // It is for the modes of one executable, such as "serve" or a helper the program
 // starts itself, which need the streams of the process. The methods of a
 // connect.Server become commands with transports/cli, whose Run fits in a Command.
+//
+// Main runs a program under a context that ends on a termination signal, with or
+// without a Table.
 package command
 
 import (
