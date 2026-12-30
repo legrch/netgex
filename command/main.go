@@ -27,10 +27,16 @@ func Main(name string, run func(context.Context) error) {
 		stop()
 		cancel(context.Cause(signals))
 	})
-	err := run(ctx)
-	stop()
-	if err != nil {
-		_, _ = fmt.Fprintln(os.Stderr, name+": "+strings.ReplaceAll(err.Error(), "\n", "; "))
+	if err := listening(ctx, stop, run); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, oneLine.Replace(name+": "+err.Error()))
 		os.Exit(1)
 	}
 }
+
+// listening stops the notification also when run panics, for a caller that recovers.
+func listening(ctx context.Context, stop func(), run func(context.Context) error) error {
+	defer stop()
+	return run(ctx)
+}
+
+var oneLine = strings.NewReplacer("\r\n", "; ", "\n", "; ", "\r", "; ")

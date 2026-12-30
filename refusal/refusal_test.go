@@ -97,6 +97,27 @@ func TestBytesThatAreNotUTF8DoNotTakeTheReasonAway(t *testing.T) {
 		codes.Aborted, "taken\uFFFD", "bad \uFFFD", map[string]string{"k\uFFFD": "v\uFFFD"})
 }
 
+func TestAKeyThatWasValidKeepsItsValue(t *testing.T) {
+	for range 50 {
+		refused(t, api.Status(codes.Aborted, "taken", "taken", map[string]string{
+			"k\xff": "changed", "k\uFFFD": "valid", "n\xfe": "first", "n\xff": "second",
+		}), codes.Aborted, "taken", "taken", map[string]string{"k\uFFFD": "valid", "n\uFFFD": "first"})
+	}
+}
+
+// The detail is bytes, and a map written in another order would make another status.
+func TestEqualRefusalsAreEqual(t *testing.T) {
+	made := func() error {
+		return api.Status(codes.Aborted, "taken", "taken", map[string]string{
+			"a": "1", "b": "2", "c": "3", "d": "4", "e": "5", "f": "6",
+		})
+	}
+	rules := api.Rules(refusal.Rule{Cause: made(), Code: codes.NotFound, Reason: "found"})
+	for range 50 {
+		refused(t, rules.Error(made()), codes.NotFound, "found", "found", nil)
+	}
+}
+
 func TestOKRefusesNothing(t *testing.T) {
 	if err := api.Status(codes.OK, "fine", "fine", nil); err != nil {
 		t.Errorf("Status(OK) = %v", err)
@@ -110,7 +131,8 @@ func TestImports(t *testing.T) {
 	}
 	for name := range strings.FieldsSeq(string(out)) {
 		if strings.Contains(name, ".") && !strings.HasPrefix(name, "google.golang.org/grpc/") &&
-			!strings.HasPrefix(name, "google.golang.org/genproto/") {
+			!strings.HasPrefix(name, "google.golang.org/genproto/") &&
+			!strings.HasPrefix(name, "google.golang.org/protobuf/") {
 			t.Errorf("refusal imports %s", name)
 		}
 	}

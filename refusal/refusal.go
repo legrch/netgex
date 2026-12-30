@@ -10,6 +10,8 @@
 package refusal
 
 import (
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +20,8 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 // Domain is the ErrorInfo domain of the refusals of one API.
@@ -32,22 +36,26 @@ const (
 )
 
 // New is the status of a refusal, for an adapter that writes the answer itself.
-// Metadata may be nil; the status does not keep the map. Bytes that are not
-// UTF-8 are replaced, because the detail could not be sent with them. The code
-// codes.OK refuses nothing: the error of such a status is nil.
+// Metadata may be nil; the status does not keep the map. Equal arguments make
+// equal statuses, so errors.Is finds one by the other. The code codes.OK refuses
+// nothing: the error of such a status is nil.
+//
+// Bytes that are not UTF-8 are replaced, because the detail could not be sent
+// with them. When two keys become one by this, a key that was valid keeps its
+// value, and among the others the first in the order of the bytes does.
 func (d Domain) New(code codes.Code, reason, message string, metadata map[string]string) *status.Status {
-	info := &errdetails.ErrorInfo{Reason: valid(reason), Domain: valid(string(d))}
-	if len(metadata) > 0 {
-		info.Metadata = make(map[string]string, len(metadata))
-		for key, value := range metadata {
-			info.Metadata[valid(key)] = valid(value)
-		}
-	}
 	st := status.New(code, valid(message))
-	if detailed, err := st.WithDetails(info); err == nil {
-		st = detailed
+	if code == codes.OK {
+		return st
 	}
-	return st
+	info := &errdetails.ErrorInfo{Reason: valid(reason), Domain: valid(string(d)), Metadata: validMap(metadata)}
+	detail := &anypb.Any{}
+	if err := anypb.MarshalFrom(detail, info, proto.MarshalOptions{Deterministic: true}); err != nil {
+		return st
+	}
+	answer := st.Proto()
+	answer.Details = append(answer.Details, detail)
+	return status.FromProto(answer)
 }
 
 // Status is a refusal as an error. It is the error of New.
@@ -85,6 +93,24 @@ func (d Domain) Unavailable(message string) error {
 // internal. The message should name no cause.
 func (d Domain) Internal(message string) error {
 	return d.Status(codes.Internal, "internal", message, nil)
+}
+
+func validMap(metadata map[string]string) map[string]string {
+	if len(metadata) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(metadata))
+	for key, value := range metadata {
+		if utf8.ValidString(key) {
+			out[key] = valid(value)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(metadata)) {
+		if _, taken := out[valid(key)]; !taken {
+			out[valid(key)] = valid(metadata[key])
+		}
+	}
+	return out
 }
 
 func valid(text string) string {

@@ -28,6 +28,8 @@ var programs = map[string]func(context.Context) error{
 	"fails twice over": func(context.Context) error {
 		return errors.Join(errors.New("a"), fmt.Errorf("b: %w", errors.Join(errors.New("c"), errors.New("d"))))
 	},
+	"fails in lines": func(context.Context) error { return errors.New("a\r\nb\rc\nd") },
+	"panics":         func(context.Context) error { panic("lost") },
 	"stops": func(ctx context.Context) error {
 		fmt.Println("ready")
 		<-ctx.Done()
@@ -48,10 +50,28 @@ var programs = map[string]func(context.Context) error{
 	},
 }
 
+// child is the main of the other process.
+func child(name string) {
+	switch name {
+	case "fails in lines":
+		command.Main("a\r\nprog", programs[name])
+	case "panics":
+		func() {
+			defer func() { _ = recover() }()
+			command.Main("prog", programs[name])
+		}()
+		fmt.Println("recovered")
+		// The test never closes the pipe before the process has ended
+		_, _ = io.Copy(io.Discard, os.Stdin)
+	default:
+		command.Main("prog", programs[name])
+	}
+}
+
 // Main ends the process, so the test runs itself in another.
 func TestMainOfAProgram(t *testing.T) {
 	if name := os.Getenv(inChild); name != "" {
-		command.Main("prog", programs[name])
+		child(name)
 		return
 	}
 	for name, tt := range map[string]struct {
@@ -61,6 +81,7 @@ func TestMainOfAProgram(t *testing.T) {
 		"succeeds":         {0, ""},
 		"fails":            {1, "prog: no database\n"},
 		"fails twice over": {1, "prog: a; b: c; d\n"},
+		"fails in lines":   {1, "a; prog: a; b; c; d\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			start(t, name).ends(t, tt.code, tt.diagnostics)
@@ -98,16 +119,21 @@ func TestMainEndsAtOnceOnASecondSignal(t *testing.T) {
 			child.signal(t, sig)
 			child.says(t, "canceled")
 			child.signal(t, sig)
-			// Not Wait of the command, which would close the pipe the child reads
-			state, err := child.cmd.Process.Wait()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got, ok := state.Sys().(syscall.WaitStatus); !ok || !got.Signaled() || got.Signal() != sig {
-				t.Errorf("the process ended with %v, want the signal %v; stderr %q", state, sig, child.diagnostics)
-			}
+			child.endsBy(t, sig)
 		})
 	}
+}
+
+// A caller that recovers a panic of run gets the signals of its process back.
+func TestMainLetsTheSignalsGoAfterAPanic(t *testing.T) {
+	skipWithoutSignals(t)
+	if signal.Ignored(syscall.SIGTERM) {
+		t.Skip("this process ignores the signal")
+	}
+	child := start(t, "panics")
+	child.says(t, "recovered")
+	child.signal(t, syscall.SIGTERM)
+	child.endsBy(t, syscall.SIGTERM)
 }
 
 func skipWithoutSignals(t *testing.T) {
@@ -145,6 +171,13 @@ func start(t *testing.T, program string) process {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	// Runs first: a child whose test failed early is ended and waited for
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			cancel()
+			_ = cmd.Wait()
+		}
+	})
 	return process{cmd, bufio.NewReader(out), diagnostics}
 }
 
@@ -159,6 +192,17 @@ func (p process) signal(t *testing.T, sig os.Signal) {
 	t.Helper()
 	if err := p.cmd.Process.Signal(sig); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// endsBy waits for a process that a signal ended.
+func (p process) endsBy(t *testing.T, sig syscall.Signal) {
+	t.Helper()
+	// Wait closes the pipes only after the process has ended
+	_ = p.cmd.Wait()
+	state := p.cmd.ProcessState
+	if got, ok := state.Sys().(syscall.WaitStatus); !ok || !got.Signaled() || got.Signal() != sig {
+		t.Errorf("the process ended with %v, want the signal %v; stderr %q", state, sig, p.diagnostics)
 	}
 }
 
