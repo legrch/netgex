@@ -71,8 +71,9 @@ func (r Rules) Error(err error) error {
 //  2. the status Canceled for an error that wraps context.Canceled;
 //  3. the refusal of the first rule that matches;
 //  4. Unavailable("unavailable") for an error that wraps context.DeadlineExceeded,
-//     such as that of a database that did not answer in time: the client may ask
-//     again;
+//     such as that of a database that did not answer in time. It does not say
+//     whether the call changed anything; a module that must say so has a rule of
+//     its own for context.DeadlineExceeded;
 //  5. fallback, or Internal("internal error") when it is nil.
 //
 // A status error is an error like any other here: without a rule for it, it does
