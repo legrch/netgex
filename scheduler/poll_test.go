@@ -161,7 +161,8 @@ func TestPollDoesNotReportAFailureTheCancellationCaused(t *testing.T) {
 			return ctx, func(ctx context.Context) error { cancel(fence); return fmt.Errorf("claim: %w", context.Cause(ctx)) }
 		},
 		"deadline": func(t *testing.T) (context.Context, func(context.Context) error) {
-			ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+			// Long enough for the first step to start on a busy machine.
+			ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
 			t.Cleanup(cancel)
 			return ctx, func(ctx context.Context) error { <-ctx.Done(); return fmt.Errorf("claim: %w", ctx.Err()) }
 		},
