@@ -478,15 +478,20 @@ func TestFaults(t *testing.T) {
 	}
 }
 
+// An answer over the limit fails its own call, and the connection goes on.
 func TestAnswerTooLong(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := greeted(t, func(context.Context, string) (*testapi.BalanceResponse, error) {
+		p := greeted(t, func(_ context.Context, account string) (*testapi.BalanceResponse, error) {
+			if account == "short" {
+				return &testapi.BalanceResponse{Amount: 1}, nil
+			}
 			return &testapi.BalanceResponse{Note: bytes.Repeat([]byte{1}, 2000)}, nil
 		}, stream.WithMaxFrame(1024))
-		p.call("1", "balance", "a")
-		if err := p.ended(); err == nil {
-			t.Error("Serve: no error")
-		}
+		p.call("1", "balance", "long")
+		p.want(failed("1", "resource_exhausted", "the answer is too long", "true"))
+		p.call("2", "balance", "short")
+		p.want(result("2"))
+		p.done()
 	})
 }
 

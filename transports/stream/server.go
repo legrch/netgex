@@ -463,6 +463,8 @@ func (c *session) refuse(id uint64, code connect.Code, message string) {
 func (c *session) run(ctx context.Context, next *call) {
 	var started, malformed bool // written by decode, which ends before the call returns
 	var answer any
+	logger := safe.Logger(c.server.options.logger)
+	procedure := next.served.method.Spec().Procedure
 	// A method may also end its goroutine, and the call is answered then too
 	defer func() {
 		if answer == nil {
@@ -470,10 +472,15 @@ func (c *session) run(ctx context.Context, next *call) {
 		}
 		f := finished{id: next.id}
 		f.frame, f.err = frame(answer, c.server.options.maxFrame)
+		if f.err != nil {
+			// One answer too long fails its own call and leaves the others alone
+			logger.ErrorContext(ctx, "answer not sent", slog.String("procedure", procedure), slog.Any("error", f.err))
+			f.frame, f.err = frame(errorAnswer{ID: &next.id, Error: wireError{
+				Code: connect.CodeResourceExhausted.String(), Message: "the answer is too long", Started: &started,
+			}}, c.server.options.maxFrame)
+		}
 		c.done <- f
 	}()
-	logger := safe.Logger(c.server.options.logger)
-	procedure := next.served.method.Spec().Procedure
 	safe.Call(func() {
 		response, err := next.served.method.Call(ctx, &connect.CallInfo{Protocol: Protocol}, func(request proto.Message) error {
 			err := protojson.Unmarshal(next.params, request)

@@ -85,7 +85,8 @@ const (
 )
 
 // WithMaxFrame sets the longest body of a frame, sent or received. The default is
-// 4 MiB.
+// 4 MiB. A longer frame that arrives ends the connection. A request over the limit is
+// not sent, and a call whose answer is over it fails with resource_exhausted.
 func WithMaxFrame(size int) Option { return func(o *options) { o.maxFrame = size } }
 
 // WithHandshakeTimeout sets how long the handshake may take. The default is 10 s.
