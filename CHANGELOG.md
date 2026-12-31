@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.20.0] - 2026-12-31
+
 ### Added
 - The package `transports/socket`, which serves a `stream.Server` on a Unix socket in a private directory, for local
   processes of one user. Both sides check the user of the peer, and `socket.Dial` gives a connection for

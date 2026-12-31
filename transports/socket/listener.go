@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/legrch/netgex/internal/safe"
 	"github.com/legrch/netgex/transports/stream"
@@ -26,8 +27,8 @@ type Listener struct {
 }
 
 // Serve accepts connections and serves each with server.Serve until ctx ends. Then
-// it accepts no more, lets every connection drain as stream.Server.Serve does, waits
-// for all of them, removes the socket and returns nil. When accept fails otherwise,
+// it removes the socket, accepts no more, lets every connection drain as
+// stream.Server.Serve does and returns nil after the last. When accept fails otherwise,
 // it returns that error after the same end. An error or a panic of one connection is
 // logged and ends that one only.
 //
@@ -39,7 +40,8 @@ func (l *Listener) Serve(ctx context.Context, server *stream.Server) error {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stop := context.AfterFunc(ctx, func() { _ = l.net.Close() })
+	// A time that has passed ends the accept and leaves the socket open: see remove
+	stop := context.AfterFunc(ctx, func() { _ = l.net.SetDeadline(time.Unix(1, 0)) })
 	defer stop()
 
 	var connections sync.WaitGroup
@@ -70,9 +72,9 @@ func (l *Listener) Serve(ctx context.Context, server *stream.Server) error {
 		})
 	}
 	cancel()
+	l.remove()
 	_ = l.net.Close()
 	connections.Wait()
-	l.remove()
 	return failure
 }
 
@@ -98,9 +100,8 @@ func (l *Listener) Close() error {
 	if !l.take() {
 		return nil
 	}
-	err := l.net.Close()
 	l.remove()
-	if err != nil {
+	if err := l.net.Close(); err != nil {
 		return fmt.Errorf("socket: %w", err)
 	}
 	return nil
@@ -115,11 +116,12 @@ func (l *Listener) take() bool {
 	return first
 }
 
-// remove removes the socket, unless another file is at its path by now.
+// remove removes the socket, unless another file is at its path by now. The caller
+// closes the socket only after this: an open one keeps its number, by which it is told
+// from a new one that another Listener made at the same path.
 func (l *Listener) remove() {
 	now, err := os.Lstat(l.path)
-	// The type too: a new file may get the number of a removed one
-	if err != nil || now.Mode().Type() != fs.ModeSocket || !os.SameFile(l.file, now) {
+	if err != nil || !os.SameFile(l.file, now) {
 		return
 	}
 	if err := os.Remove(l.path); err != nil {

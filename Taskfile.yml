@@ -34,6 +34,13 @@ tasks:
     desc: Build everything, the examples included
     cmds:
       - go build ./...
+      - GOOS=windows go vet ./transports/socket
+
+  # GitHub runs it on macOS: the user of a peer is asked of the system.
+  test:socket:
+    desc: Run the tests of the packages that depend on the system
+    cmds:
+      - go test -race ./transports/socket ./transports/stream
 
   # Without the flag it refuses to run while it runs for another project.
   lint:

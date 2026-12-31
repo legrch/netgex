@@ -26,6 +26,20 @@ jobs:
     - name: task ci
       run: $TASK ci
 
+  macos:
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v3
+
+    - name: Set up Go
+      uses: actions/setup-go@v4
+      with:
+        go-version: '1.27'
+        check-latest: true
+
+    - name: task test:socket
+      run: $TASK test:socket
+
   # It reports breakage that depends on the version of OpenTelemetry, and does not block:
   # the supported floor is the version in go.mod.
   otel-latest:

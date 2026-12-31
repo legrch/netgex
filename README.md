@@ -836,12 +836,13 @@ client, err := stream.NewClient(ctx, conn, conn, version)
 ```
 
 - Other users cannot connect: the directory is closed to them, and both sides check the user of the peer. Another
-  program of the same user may connect and call every method served.
+  program of the same user may connect and call every method served. The directories above the private one are not
+  checked: choose a path in which no other user can rename them.
 - `Listen` never removes what is at the path: it fails with `fs.ErrExist`. A program that may have crashed makes a
   new directory with `os.MkdirTemp` at each start.
 - A `Listener` serves 32 connections at once, or as many as `socket.WithMaxConnections` says. The limits and modes of
   the `stream.Server` are of each connection alone.
-- At the end of the context `Serve` drains every connection, removes the socket and returns.
+- At the end of the context `Serve` removes the socket, drains every connection and returns.
 - It works on macOS and Linux.
 
 ### Trailers over HTTP

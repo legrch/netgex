@@ -239,6 +239,14 @@ func TestTheEndDrains(t *testing.T) {
 		t.Fatalf("Serve did not wait for the call: %v", err)
 	case <-time.After(100 * time.Millisecond):
 	}
+	gone(t, path)
+
+	// Another program takes the path while the first one drains
+	next, err := socket.Listen(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = next.Close() }()
 	close(on.release)
 	if err := <-result; err != nil {
 		t.Error(err)
@@ -246,7 +254,9 @@ func TestTheEndDrains(t *testing.T) {
 	if err := <-served; err != nil {
 		t.Error(err)
 	}
-	gone(t, path)
+	if _, err := os.Lstat(path); err != nil {
+		t.Errorf("the socket of the other program: %v", err)
+	}
 }
 
 func TestAnotherFileAtThePathStays(t *testing.T) {

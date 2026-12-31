@@ -12,13 +12,20 @@
 // connection of another user, and Dial refuses a server of another user.
 //
 // It does not guard against another program of the same user: that may connect and
-// call every method served, and may replace what is at the path.
+// call every method served, and may replace what is at the path. In a user namespace
+// of Linux, all users that the namespace does not map look like one, usually 65534: a
+// program that runs as that user there cannot tell them from itself.
 //
 // # The directory
 //
 // The parent of the path is the directory of the socket. Listen makes it with mode
 // 0700 when it is missing, though not the ones above it. It has to be a directory
-// and no symbolic link, of the current user, with permissions of exactly 0700.
+// and no symbolic link, of the current user, with permissions of exactly 0700. An
+// access control list of macOS, which may admit others all the same, is not looked at;
+// the check of the peer refuses them.
+//
+// The directories above it are not checked. The caller chooses a path in which no other
+// user can rename them, such as one in the home directory or in the temporary directory.
 //
 // # After a crash
 //
