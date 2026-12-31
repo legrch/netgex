@@ -41,6 +41,7 @@ This package offers a unified approach to create and manage various server compo
   - `inproc/` - for the other modules of the process; deprecated
   - `mcp/` - as tools of an assistant
   - `schedule/` - as scheduled jobs
+  - `stream/` - over one stream of bytes, such as stdin and stdout, with a client
 - `proto/` - The options with which a contract says how its methods open
 - `interceptors/` - Optional interceptors for a `connect.Server`
 - `splash/` - Terminal startup display
@@ -775,6 +776,44 @@ if err := transport.Open(methods); err != nil {
   neither is here. When you share one `connect.Server` with the network instead, an interceptor finds
   `inproc.Protocol` in `connect.CallInfo`.
 - `Open` works once, and a call before it fails at once. Open the transport before the program serves anything.
+
+`transports/stream` serves unary methods over one stream of bytes, for a program that has no port: a parent
+process talks to it over stdin and stdout. It has the client as well:
+
+```go
+server, err := stream.New(methods, version)
+if err != nil {
+	return err
+}
+return server.Serve(ctx, os.Stdin, os.Stdout) // nothing else may write to stdout
+```
+
+```go
+client, err := stream.NewClient(ctx, childStdout, childStdin, version) // the pipes of the process
+if err != nil {
+	return err
+}
+defer client.Close()
+err = client.Call(ctx, "describe", request, response)
+if errors.Is(err, stream.ErrOutcomeUnknown) {
+	// it was sent and no answer came: do not repeat it blindly
+}
+```
+
+- The wire is fixed and written in the documentation of the package. Both sides need the same version of the
+  application, or the handshake refuses.
+- A call that failed with `stream.ErrNotStarted` had no effect. One with `stream.ErrOutcomeUnknown` may have had
+  one: no answer came, the server itself made the error after the method began (a panic, an unclassified error, a
+  deadline, an answer too long), or the response cannot be read. A refusal that the method answered matches neither,
+  and `errx.Find` classifies it.
+- Calls run side by side. `stream.WithMode` makes a method run in order, or alone.
+- Nobody is signed in: whoever holds the stream may call every method it serves, methods marked internal included
+  (`rpc.IsInternal`). An interceptor finds `stream.Protocol` in `connect.CallInfo`.
+- At the end of the stream `Serve` lets the running calls finish and writes their answers within
+  `stream.WithDrainTimeout`. When it writes to an `*os.File`, such as `os.Stdout`, it has `SIGPIPE` notified while
+  it runs, so a peer that has gone fails the write instead of ending the program. Children do not inherit that.
+- An inherited stdin does not end a read that it blocks, so after its context ends `Serve` returns and leaves that
+  read behind. End the program then.
 
 ### Trailers over HTTP
 

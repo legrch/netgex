@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.19.0] - 2026-12-31
+
+### Added
+- The package `transports/stream` with a server and its client for unary methods over one framed stream, such as
+  the stdin and stdout of a program that has no port. A call that the connection broke under says whether it never
+  started (`stream.ErrNotStarted`) or its outcome is unknown (`stream.ErrOutcomeUnknown`), and so does an error that
+  the server made after the method began. At the end of a stream the server drains its calls and their answers, also
+  when it serves stdin and stdout and the peer has gone.
+
 ## [1.18.0] - 2026-12-30
 
 ### Added

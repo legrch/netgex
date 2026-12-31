@@ -107,6 +107,7 @@ tasks:
     cmds:
       - ./scripts/fuzz.sh ./rpc FuzzCallJSON {{.TIME}}
       - ./scripts/fuzz.sh ./transports/cli FuzzRun {{.TIME}}
+      - ./scripts/fuzz.sh ./transports/stream FuzzReadFrame {{.TIME}}
 
   # Release tasks
   prepare-release:
