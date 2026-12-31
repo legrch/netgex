@@ -802,11 +802,16 @@ if errors.Is(err, stream.ErrOutcomeUnknown) {
 
 - The wire is fixed and written in the documentation of the package. Both sides need the same version of the
   application, or the handshake refuses.
-- A call that failed with `stream.ErrNotStarted` had no effect. An answer of the method itself is an error that
-  `errx.Find` classifies.
+- A call that failed with `stream.ErrNotStarted` had no effect. One with `stream.ErrOutcomeUnknown` may have had
+  one: no answer came, the server itself made the error after the method began (a panic, an unclassified error, a
+  deadline, an answer too long), or the response cannot be read. A refusal that the method answered matches neither,
+  and `errx.Find` classifies it.
 - Calls run side by side. `stream.WithMode` makes a method run in order, or alone.
-- Nobody is signed in: whoever holds the stream may call every method it serves. An interceptor finds
-  `stream.Protocol` in `connect.CallInfo`.
+- Nobody is signed in: whoever holds the stream may call every method it serves, methods marked internal included
+  (`rpc.IsInternal`). An interceptor finds `stream.Protocol` in `connect.CallInfo`.
+- At the end of the stream `Serve` lets the running calls finish and writes their answers within
+  `stream.WithDrainTimeout`. When it writes to an `*os.File`, such as `os.Stdout`, it has `SIGPIPE` notified while
+  it runs, so a peer that has gone fails the write instead of ending the program. Children do not inherit that.
 - An inherited stdin does not end a read that it blocks, so after its context ends `Serve` returns and leaves that
   read behind. End the program then.
 

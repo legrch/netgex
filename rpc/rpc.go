@@ -42,10 +42,12 @@ func (m Method) Descriptor() protoreflect.MethodDescriptor { return m.desc }
 // agree: the contract names it and the application lists it.
 //
 // Command and Tool read the names in the options of netgex.api. Bind does not know the
-// transport, so it cannot check that the options open a method there. The transports of
-// netgex do that themselves, whatever name returned. A transport of your own, such as a
-// JSON-RPC loop over CallJSON, has only name for it, and should refuse a method that
-// IsInternal when strangers can call.
+// transport, so it cannot check that the options open a method there. transports/cli,
+// transports/mcp and transports/schedule check that themselves, whatever name returned,
+// and transports/grpc, which serves a service whole, refuses options that contradict
+// each other. transports/stream and transports/inproc open whatever they are given. There,
+// as in a transport of your own, such as a JSON-RPC loop over CallJSON, only name keeps
+// a method off: refuse one that IsInternal when strangers can call.
 //
 // Bind fails, naming the method, when a procedure is not registered on srv, is
 // not a unary protobuf method, has no name, or shares its name with another. Call

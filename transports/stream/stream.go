@@ -22,11 +22,16 @@
 // and the server answers each call once, in any order, with
 //
 //	{"id":<id>,"result":{...}}
-//	{"id":<id>,"error":{"code":"<connect code>","reason":"...","message":"...","metadata":{...},"started":true}}
+//	{"id":<id>,"error":{"code":"<connect code>","reason":"...","message":"...","metadata":{...},"outcome":"unknown"}}
 //
-// Reason and metadata are left out when there are none. "started":false promises
-// that the method did not begin. Params and result are protobuf JSON. An id that is
-// in use twice, an object of another shape or broken JSON ends the connection.
+// Reason and metadata are left out when there are none. "outcome" says what the
+// error tells of the effect of the call: "not_started" promises that the method did
+// not begin, and "unknown" that it began and the server made the error itself, for a
+// panic, an error that nothing classifies, a deadline, the end of the stream or an
+// answer too long, so it may have taken effect. An error without it is a refusal
+// that the method answered. Another word is a malformed frame. Params and result
+// are protobuf JSON. An id that is in use twice, an object of another shape or
+// broken JSON ends the connection.
 //
 // Nothing here authenticates: whoever holds the stream may call every method it
 // serves.
@@ -104,8 +109,10 @@ func WithMaxWaiting(calls int) Option { return func(o *options) { o.waiting = ca
 // method. Without it every method is Parallel. A Client ignores it.
 func WithMode(mode func(name string) Mode) Option { return func(o *options) { o.mode = mode } }
 
-// WithDrainTimeout sets how long Server.Serve lets the running calls finish at its
-// end before it cancels them. The default is 10 s. A Client ignores it.
+// WithDrainTimeout sets how long Server.Serve lets the running calls finish, and
+// writes their answers, at its end before it cancels them. What is not written by
+// then, the answers of the canceled calls among it, gets one more second. The
+// default is 10 s. A Client ignores it.
 func WithDrainTimeout(d time.Duration) Option { return func(o *options) { o.drain = d } }
 
 // WithLogger sets where a Server writes the causes of internal errors and the
@@ -218,13 +225,20 @@ type wireError struct {
 	Reason   string            `json:"reason,omitempty"`
 	Message  string            `json:"message"`
 	Metadata map[string]string `json:"metadata,omitempty"`
-	Started  *bool             `json:"started"`
+	Outcome  *string           `json:"outcome,omitempty"`
 }
+
+// The words of wireError.Outcome.
+const (
+	outcomeNotStarted = "not_started"
+	outcomeUnknown    = "unknown"
+)
 
 func readError(value json.RawMessage) (e wireError, err error) {
 	decoder := json.NewDecoder(bytes.NewReader(value))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&e) != nil || e.Code == "" || e.Started == nil {
+	if decoder.Decode(&e) != nil || e.Code == "" ||
+		e.Outcome != nil && *e.Outcome != outcomeNotStarted && *e.Outcome != outcomeUnknown {
 		return e, errShape
 	}
 	return e, nil

@@ -226,8 +226,11 @@ func TestBrokenAfterTheWrite(t *testing.T) {
 	for name, after := range map[string]func(s *script){
 		"the end of the stream": func(s *script) { _ = s.out.Close() },
 		"a broken frame":        func(s *script) { _, _ = s.out.Write(framed(`{"id":1}`)) },
-		"an error of no shape":  func(s *script) { _, _ = s.out.Write(framed(`{"id":1,"error":{"code":"internal"}}`)) },
-		"a frame too long":      func(s *script) { _, _ = s.out.Write(binary.BigEndian.AppendUint32(nil, 1<<30)) },
+		"an error of no shape":  func(s *script) { _, _ = s.out.Write(framed(`{"id":1,"error":{"message":"no code"}}`)) },
+		"an unknown outcome": func(s *script) {
+			_, _ = s.out.Write(framed(`{"id":1,"error":{"code":"internal","outcome":"maybe"}}`))
+		},
+		"a frame too long": func(s *script) { _, _ = s.out.Write(binary.BigEndian.AppendUint32(nil, 1<<30)) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -443,4 +446,96 @@ func TestManyGoroutines(t *testing.T) {
 	}
 	calls.Wait()
 	end()
+}
+
+// What the server says of the outcome of a call is what the error matches, and a
+// response that cannot be read means that the method ran.
+func TestOutcomeOfAnAnswer(t *testing.T) {
+	for name, tt := range map[string]struct {
+		answer string
+		want   error // nil for neither of the two
+	}{
+		"not started":  {`"error":{"code":"internal","message":"m","outcome":"not_started"}`, stream.ErrNotStarted},
+		"unknown":      {`"error":{"code":"internal","message":"m","outcome":"unknown"}`, stream.ErrOutcomeUnknown},
+		"a refusal":    {`"error":{"code":"not_found","message":"m"}`, nil},
+		"not readable": {`"result":{"nothing":1}`, stream.ErrOutcomeUnknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, client := scripted(t)
+				go func() {
+					_, _ = next(s.in)
+					_, _ = s.out.Write(framed(`{"id":1,` + tt.answer + `}`))
+				}()
+				outcome(t, call(t.Context(), client, "a"), tt.want)
+				_ = client.Close()
+			})
+		})
+	}
+}
+
+// halfBroken is a client of a server by hand that has read the calls "a" and "b",
+// numbered 1 and 2, when the write of the call "c" fails.
+func halfBroken(t *testing.T) (s *script, client *stream.Client, a, b chan error) {
+	t.Helper()
+	s, client = scripted(t)
+	sent := func(account string) chan error {
+		got := make(chan error, 1)
+		go func() { got <- call(t.Context(), client, account) }()
+		if _, err := next(s.in); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	a, b = sent("a"), sent("b")
+	s.w.set(func(*io.PipeWriter, []byte) (int, error) { return 0, io.ErrClosedPipe })
+	outcome(t, call(t.Context(), client, "c"), stream.ErrNotStarted)
+	outcome(t, call(t.Context(), client, "d"), stream.ErrNotStarted)
+	return s, client, a, b
+}
+
+// The answers that have arrived when a write fails are not thrown away.
+func TestAnswersAfterAFailedWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, client, a, b := halfBroken(t)
+		begun := time.Now()
+		synctest.Wait()
+		if _, err := s.out.Write(framed(`{"id":1,"result":{"amount":"1"}}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-a; err != nil {
+			t.Errorf("a: %v", err)
+		}
+		outcome(t, <-b, stream.ErrOutcomeUnknown)
+		if time.Since(begun) != time.Second {
+			t.Errorf("after %v", time.Since(begun))
+		}
+		synctest.Wait()
+		if _, err := s.out.Write(framed(`{}`)); !errors.Is(err, io.ErrClosedPipe) {
+			t.Errorf("r is open: %v", err)
+		}
+		_ = client.Close()
+	})
+}
+
+// Close and the end of r do not wait for the rest of that time.
+func TestEndAfterAFailedWrite(t *testing.T) {
+	for name, end := range map[string]func(s *script, client *stream.Client){
+		"close":             func(_ *script, client *stream.Client) { _ = client.Close() },
+		"the end of stream": func(s *script, _ *stream.Client) { _ = s.out.Close() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, client, a, b := halfBroken(t)
+				begun := time.Now()
+				end(s, client)
+				outcome(t, <-a, stream.ErrOutcomeUnknown)
+				outcome(t, <-b, stream.ErrOutcomeUnknown)
+				if time.Since(begun) != 0 {
+					t.Errorf("after %v", time.Since(begun))
+				}
+				_ = client.Close()
+			})
+		})
+	}
 }

@@ -25,8 +25,9 @@ var (
 	// ErrNotStarted is in the error of a call whose method did not begin, so it had
 	// no effect: the call was not written whole, or the server said so.
 	ErrNotStarted = errors.New("stream: the call did not start")
-	// ErrOutcomeUnknown is in the error of a call that was sent and not answered: the
-	// method may have taken effect, or may yet.
+	// ErrOutcomeUnknown is in the error of a call that was sent and whose effect
+	// nothing says: the method may have taken effect, or may yet. No answer came, the
+	// server made the error after the method began, or the response cannot be read.
 	ErrOutcomeUnknown = errors.New("stream: the outcome of the call is unknown")
 
 	errClosed = errors.New("stream: the client is closed")
@@ -51,7 +52,8 @@ type Client struct {
 	options options
 
 	wake    chan struct{} // the queue grew
-	quit    chan struct{} // the connection broke
+	quit    chan struct{} // no more calls are written
+	drop    chan struct{} // nothing more is waited for
 	read    chan struct{} // the reader has returned
 	written chan struct{} // the writer has returned
 
@@ -59,7 +61,8 @@ type Client struct {
 	last    uint64
 	pending map[uint64]*pending
 	queue   []*job // to write
-	broken  error
+	broken  error  // why no more calls are taken
+	dropped bool   // r is let go of, and the calls are answered
 }
 
 type pending struct {
@@ -82,8 +85,9 @@ type answer struct {
 // NewClient makes the handshake on a stream to a Server, whose version has to be
 // version, within the handshake timeout and ctx. The client then reads r and writes
 // w until Close, which the end of ctx does not do for it. When r and w are
-// io.Closers it closes them when the connection breaks; a read or a write that this
-// does not end stays behind on its goroutine. w must not keep back what was written
+// io.Closers it closes them when the connection breaks, r up to a second later than
+// w after a failed write, so that answers that have arrived are still read; a read or
+// a write that this does not end stays behind on its goroutine. w must not keep back what was written
 // to it, as a bufio.Writer does.
 //
 // A server that refuses the client is an error like that of a refused call, see
@@ -100,7 +104,8 @@ func NewClient(ctx context.Context, r io.Reader, w io.Writer, version string, op
 	}
 	c := &Client{
 		r: r, w: w, options: o, pending: map[uint64]*pending{},
-		wake: make(chan struct{}, 1), quit: make(chan struct{}), read: make(chan struct{}), written: make(chan struct{}),
+		wake: make(chan struct{}, 1), quit: make(chan struct{}), drop: make(chan struct{}),
+		read: make(chan struct{}), written: make(chan struct{}),
 	}
 	go c.reader()
 	go c.writer()
@@ -175,8 +180,10 @@ func greet(r io.Reader, w io.Writer, ours hello, limit int) error {
 // When the method did not begin, the error matches ErrNotStarted. When the call was
 // sent and no answer came, because the connection broke or ctx ended first, it
 // matches ErrOutcomeUnknown; the error of ctx is in it too, and the server is told
-// of the cancellation. The two exclude each other, and an error that the method
-// itself answered matches neither.
+// of the cancellation. It matches ErrOutcomeUnknown too when the method began and
+// the server made the error itself, such as for a panic or an error that nothing
+// classifies, and when the answer of the method does not fill resp. The two exclude
+// each other, and a refusal that the method itself answered matches neither.
 func (c *Client) Call(ctx context.Context, method string, req, resp proto.Message) error {
 	if err := ctx.Err(); err != nil {
 		return notStarted(err)
@@ -202,7 +209,7 @@ func (c *Client) Call(ctx context.Context, method string, req, resp proto.Messag
 		return got.err
 	}
 	if err := protojson.Unmarshal(got.result, resp); err != nil {
-		return fmt.Errorf("stream: the response of %s: %w", method, err)
+		return unknown(fmt.Errorf("stream: the response of %s: %w", method, err))
 	}
 	return nil
 }
@@ -302,46 +309,78 @@ func (c *Client) write(next *job) {
 	if err == nil && n < len(next.data) {
 		err = io.ErrShortWrite
 	}
+	var cause error
+	if err != nil {
+		cause = fmt.Errorf("stream: write: %w", err)
+	}
+	whole := n >= len(next.data) // else the peer cannot have the frame
 	c.mu.Lock()
-	next.written = err == nil
+	next.written = whole
 	if next.call != nil {
 		switch {
-		case err != nil && n < len(next.data): // the peer cannot have the whole frame
-			c.deliver(next.call, answer{err: notStarted(fmt.Errorf("stream: write: %w", err))})
-		case err != nil:
-			c.deliver(next.call, answer{err: unknown(fmt.Errorf("stream: write: %w", err))})
-		case c.broken != nil:
+		case !whole:
+			c.deliver(next.call, answer{err: notStarted(cause)})
+		case c.dropped:
 			c.deliver(next.call, answer{err: unknown(c.broken)})
 		}
 	}
+	first := cause != nil && c.stop(cause)
 	c.mu.Unlock()
-	if err != nil {
-		c.fail(fmt.Errorf("stream: write: %w", err))
+	if cause == nil {
+		return
 	}
+	if first {
+		closeIf(c.w)
+	}
+	// Answers that have arrived may stand in r yet: the reader goes on for a while
+	timer := time.NewTimer(patience)
+	defer timer.Stop()
+	select {
+	case <-c.read:
+	case <-c.drop:
+	case <-timer.C:
+	}
+	c.fail(cause)
+}
+
+// stop takes no more calls and answers those that were not taken. It needs the
+// lock, and reports whether it was the first, who has to close w.
+func (c *Client) stop(cause error) bool {
+	if c.broken != nil {
+		return false
+	}
+	c.broken = cause
+	for _, p := range slices.Collect(maps.Values(c.pending)) {
+		if !p.job.taken {
+			c.deliver(p, answer{err: notStarted(cause)})
+		}
+	}
+	c.queue = nil
+	close(c.quit)
+	return true
 }
 
 // fail breaks the connection and answers every call that waits.
 func (c *Client) fail(cause error) {
 	c.mu.Lock()
-	if c.broken != nil {
+	if c.dropped {
 		c.mu.Unlock()
 		return
 	}
-	c.broken = cause
+	first := c.stop(cause)
+	c.dropped = true
+	close(c.drop)
 	_, closable := c.w.(io.Closer)
 	for _, p := range slices.Collect(maps.Values(c.pending)) {
-		switch {
-		case !p.job.taken:
-			c.deliver(p, answer{err: notStarted(cause)})
-		case !p.job.written && closable: // the writer knows how much was written
-		default:
-			c.deliver(p, answer{err: unknown(cause)})
+		// Of a write that has not ended, the writer knows how much was written
+		if p.job.written || !closable {
+			c.deliver(p, answer{err: unknown(c.broken)})
 		}
 	}
-	c.queue = nil
-	close(c.quit)
 	c.mu.Unlock()
-	closeIf(c.w)
+	if first {
+		closeIf(c.w)
+	}
 	closeIf(c.r)
 }
 
@@ -376,8 +415,10 @@ func (c *Client) receive(body []byte) error {
 			return err
 		}
 		got.err = refused(failure)
-		if !*failure.Started {
+		if word := failure.Outcome; word != nil && *word == outcomeNotStarted {
 			got.err = notStarted(got.err)
+		} else if word != nil {
+			got.err = unknown(got.err)
 		}
 	} else if got.result = fields["result"]; got.result == nil {
 		return errShape

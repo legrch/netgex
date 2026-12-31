@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"os/signal"
 	"slices"
+	"syscall"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -33,6 +36,10 @@ type served struct {
 
 // New returns a server of methods, bound by rpc.Bind, under the names they are
 // called by. version is the text of the application that a client has to have too.
+//
+// Every method given is served, whatever the options of its contract, one marked
+// internal too: rpc.IsInternal tells which that is, so leave it out of methods, or
+// refuse its callers in an interceptor, when strangers can hold the stream.
 func New(methods map[string]rpc.Method, version string, opts ...Option) (*Server, error) {
 	o, err := newOptions(opts)
 	if err != nil {
@@ -65,8 +72,9 @@ func New(methods map[string]rpc.Method, version string, opts ...Option) (*Server
 // that still waits never runs.
 //
 // At the end of the stream or of ctx Serve takes no more calls, answers the waiting
-// ones unavailable and not started, lets the running ones finish within the drain
-// timeout, cancels them then, and returns when they have returned. It returns nil
+// ones unavailable and not started, lets the running ones finish and writes the
+// answers within the drain timeout, cancels what still runs then, and returns when
+// that has returned. It returns nil
 // when the stream ended between two frames, the cause of ctx when that ended first,
 // and else the fault.
 //
@@ -77,12 +85,23 @@ func New(methods map[string]rpc.Method, version string, opts ...Option) (*Server
 // something or ends. So does a write to a w that the peer does not read and that
 // cannot be closed. w must not keep back what was written to it, as a bufio.Writer
 // does.
+//
+// A write to the stdout or stderr of the program whose reader has gone raises
+// SIGPIPE, which ends the program before anything is drained. So while Serve runs
+// and w is an *os.File it has that signal notified, and the write fails instead.
+// Children of the program do not inherit that.
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	c := &session{
 		server: s, base: context.WithoutCancel(ctx), running: map[uint64]*call{},
 		in: make(chan incoming), out: make(chan []byte), failed: make(chan error, 1), done: make(chan finished),
 		stop: make(chan struct{}), read: make(chan struct{}), written: make(chan struct{}),
 		r: r, w: w,
+	}
+	if _, file := w.(*os.File); file {
+		// Nothing reads the channel: the failed write says all
+		broken := make(chan os.Signal, 1)
+		signal.Notify(broken, syscall.SIGPIPE)
+		defer signal.Stop(broken)
 	}
 	go c.reader()
 	go c.writer()
@@ -117,6 +136,7 @@ type session struct {
 	running        map[uint64]*call
 	ordered, alone bool // one such call runs
 	outbox         [][]byte
+	writing        bool // the writer may still write what it took last
 }
 
 type incoming struct {
@@ -178,9 +198,9 @@ func (c *session) loop(ctx context.Context) {
 	drain := time.NewTimer(c.server.options.drain)
 	drain.Stop() // until the end begins
 	defer drain.Stop()
-	draining := false
+	draining, expired := false, false
 	over := ctx.Done()
-	for !c.ending || len(c.running) > 0 {
+	for c.busy(expired) {
 		in, out, next := c.ready()
 		late := handshake.C
 		if c.shaken || c.ending {
@@ -193,7 +213,10 @@ func (c *session) loop(ctx context.Context) {
 		case got := <-in:
 			c.receive(got)
 		case out <- next:
-			c.outbox = c.outbox[1:]
+			// An empty one is taken only when the write before it has ended
+			if c.writing = next != nil; c.writing {
+				c.outbox = c.outbox[1:]
+			}
 		case err := <-c.failed:
 			c.silence(fmt.Errorf("stream: write: %w", err))
 		case f := <-c.done:
@@ -202,9 +225,8 @@ func (c *session) loop(ctx context.Context) {
 			c.deaf = true
 			c.end(errors.New("stream: the handshake took too long"))
 		case <-drain.C:
-			for _, running := range c.running {
-				running.cancel()
-			}
+			expired = true
+			c.cancelAll()
 		}
 		if c.ending && !draining {
 			draining = true
@@ -213,13 +235,28 @@ func (c *session) loop(ctx context.Context) {
 	}
 }
 
+// busy reports whether the loop goes on: its end waits for the running calls, and
+// until the drain timeout has expired for the answers.
+func (c *session) busy(expired bool) bool {
+	return !c.ending || len(c.running) > 0 || !expired && (len(c.outbox) > 0 || c.writing)
+}
+
+func (c *session) cancelAll() {
+	for _, running := range c.running {
+		running.cancel()
+	}
+}
+
 // ready returns the channels that loop may use now: a nil one is never ready.
 func (c *session) ready() (in <-chan incoming, out chan<- []byte, next []byte) {
 	if !c.deaf && len(c.outbox) <= outboxLimit {
 		in = c.in
 	}
-	if len(c.outbox) > 0 {
+	switch {
+	case len(c.outbox) > 0:
 		out, next = c.out, c.outbox[0]
+	case c.ending && c.writing:
+		out = c.out
 	}
 	return in, out, next
 }
@@ -244,6 +281,7 @@ func (c *session) close() {
 	}
 }
 
+// flush has a short patience for what the loop did not write.
 func (c *session) flush() {
 	timer := time.NewTimer(patience)
 	defer timer.Stop()
@@ -286,7 +324,7 @@ func (c *session) end(cause error) {
 
 // silence is the end of a stream that cannot be written any more.
 func (c *session) silence(cause error) {
-	c.mute, c.outbox = true, nil
+	c.mute, c.outbox, c.writing = true, nil, false
 	closeIf(c.w)
 	c.end(cause)
 }
@@ -332,7 +370,7 @@ func (c *session) greet(body []byte) {
 			reason, message = "protocol_mismatch", "the peer speaks another protocol"
 		}
 		c.send(errorAnswer{Error: wireError{
-			Code: connect.CodeFailedPrecondition.String(), Reason: reason, Message: message, Started: new(false),
+			Code: connect.CodeFailedPrecondition.String(), Reason: reason, Message: message, Outcome: new(outcomeNotStarted),
 		}})
 		c.fault(fmt.Errorf("stream: the client was refused: %s", message))
 		return
@@ -456,7 +494,7 @@ func (c *session) send(message any) {
 
 // refuse answers a call whose method did not start.
 func (c *session) refuse(id uint64, code connect.Code, message string) {
-	c.send(errorAnswer{ID: &id, Error: wireError{Code: code.String(), Message: message, Started: new(false)}})
+	c.send(errorAnswer{ID: &id, Error: wireError{Code: code.String(), Message: message, Outcome: new(outcomeNotStarted)}})
 }
 
 // run is one call, on a goroutine of its own.
@@ -476,7 +514,7 @@ func (c *session) run(ctx context.Context, next *call) {
 			// One answer too long fails its own call and leaves the others alone
 			logger.ErrorContext(ctx, "answer not sent", slog.String("procedure", procedure), slog.Any("error", f.err))
 			f.frame, f.err = frame(errorAnswer{ID: &next.id, Error: wireError{
-				Code: connect.CodeResourceExhausted.String(), Message: "the answer is too long", Started: &started,
+				Code: connect.CodeResourceExhausted.String(), Message: "the answer is too long", Outcome: serverMade(started),
 			}}, c.server.options.maxFrame)
 		}
 		c.done <- f
@@ -494,7 +532,7 @@ func (c *session) run(ctx context.Context, next *call) {
 		switch {
 		case malformed:
 			answer = errorAnswer{ID: &next.id, Error: wireError{
-				Code: connect.CodeInvalidArgument.String(), Message: "invalid arguments", Started: new(false),
+				Code: connect.CodeInvalidArgument.String(), Message: "invalid arguments", Outcome: new(outcomeNotStarted),
 			}}
 		case err == nil:
 			answer = resultAnswer{next.id, result}
@@ -527,8 +565,16 @@ var codes = map[errx.Kind]connect.Code{
 	errx.Internal:        connect.CodeInternal,
 }
 
+// serverMade is the outcome of an error that the server itself made.
+func serverMade(started bool) *string {
+	if started {
+		return new(outcomeUnknown)
+	}
+	return new(outcomeNotStarted)
+}
+
 func internal(started bool) wireError {
-	return wireError{Code: connect.CodeInternal.String(), Message: "internal error", Started: &started}
+	return wireError{Code: connect.CodeInternal.String(), Message: "internal error", Outcome: serverMade(started)}
 }
 
 // classify is what the client is told of the error of a method: a refusal of the
@@ -540,14 +586,18 @@ func classify(ctx context.Context, logger *slog.Logger, procedure string, err er
 		if !known {
 			code = connect.CodeInternal
 		}
-		return wireError{
+		refusal := wireError{
 			Code: code.String(), Reason: failure.Reason(), Message: failure.Message(),
-			Metadata: failure.Metadata(), Started: &started,
+			Metadata: failure.Metadata(),
 		}
+		if !started {
+			refusal.Outcome = new(outcomeNotStarted)
+		}
+		return refusal
 	}
 	// The client canceled, or the drain ended, before the method had its request
 	if !started && ctx.Err() != nil && errors.Is(err, context.Canceled) {
-		return wireError{Code: connect.CodeCanceled.String(), Message: "canceled", Started: &started}
+		return wireError{Code: connect.CodeCanceled.String(), Message: "canceled", Outcome: new(outcomeNotStarted)}
 	}
 	logger.ErrorContext(ctx, "call failed", slog.String("procedure", procedure), slog.Any("error", err))
 	return internal(started)
