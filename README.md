@@ -42,6 +42,7 @@ This package offers a unified approach to create and manage various server compo
   - `mcp/` - as tools of an assistant
   - `schedule/` - as scheduled jobs
   - `stream/` - over one stream of bytes, such as stdin and stdout, with a client
+  - `socket/` - over a private Unix socket, for processes of one user
 - `proto/` - The options with which a contract says how its methods open
 - `interceptors/` - Optional interceptors for a `connect.Server`
 - `splash/` - Terminal startup display
@@ -814,6 +815,34 @@ if errors.Is(err, stream.ErrOutcomeUnknown) {
   it runs, so a peer that has gone fails the write instead of ending the program. Children do not inherit that.
 - An inherited stdin does not end a read that it blocks, so after its context ends `Serve` returns and leaves that
   read behind. End the program then.
+
+`transports/socket` serves the same `stream.Server` on a Unix socket, for local processes of one user that call a
+program which has no port:
+
+```go
+listener, err := socket.Listen(filepath.Join(dir, "socket")) // dir is private: mode 0700, of the current user
+if err != nil {
+	return err
+}
+return listener.Serve(ctx, server) // until ctx ends
+```
+
+```go
+conn, err := socket.Dial(ctx, path)
+if err != nil {
+	return err
+}
+client, err := stream.NewClient(ctx, conn, conn, version)
+```
+
+- Other users cannot connect: the directory is closed to them, and both sides check the user of the peer. Another
+  program of the same user may connect and call every method served.
+- `Listen` never removes what is at the path: it fails with `fs.ErrExist`. A program that may have crashed makes a
+  new directory with `os.MkdirTemp` at each start.
+- A `Listener` serves 32 connections at once, or as many as `socket.WithMaxConnections` says. The limits and modes of
+  the `stream.Server` are of each connection alone.
+- At the end of the context `Serve` drains every connection, removes the socket and returns.
+- It works on macOS and Linux.
 
 ### Trailers over HTTP
 
